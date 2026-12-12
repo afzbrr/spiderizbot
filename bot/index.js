@@ -288,31 +288,58 @@ function wrapTextLines(text, maxChars = 18, maxLines = 8) {
 }
 
 // WhatsApp-style .brat sticker (white square, tight condensed lowercase left-aligned text + subtle brat blur)
-function buildBratSvg(text) {
+function buildBratLayout(text) {
   const clean = String(text || '').trim().toLowerCase();
   const charLen = clean.length;
-  const maxChars = charLen <= 12 ? 9 : (charLen <= 32 ? 12 : (charLen <= 64 ? 15 : 18));
+  const maxChars = charLen <= 14 ? 10 : (charLen <= 32 ? 12 : (charLen <= 64 ? 15 : 18));
   const lines = wrapTextLines(clean, maxChars, 8);
   const maxLineLen = Math.max(...lines.map(l => l.length), 1);
 
-  let fontSize = Math.floor(440 / Math.max(maxLineLen * 0.56, lines.length * 1.05));
-  fontSize = Math.max(36, Math.min(115, fontSize));
+  let fontSize = Math.floor(
+    Math.min(450 / Math.max(maxLineLen * 0.48, 1), 430 / Math.max(lines.length * 1.15, 1))
+  );
+  fontSize = Math.max(38, Math.min(112, fontSize));
   const lineHeight = Math.round(fontSize * 1.12);
-  const startY = 44 + fontSize * 0.85;
+  const startY = 30 + fontSize * 0.85;
+  return { lines, fontSize, lineHeight, startY };
+}
+
+function buildBratSvg(text, layoutOverride = null, linesOverride = null) {
+  const layout = layoutOverride || buildBratLayout(text);
+  const lines = linesOverride || layout.lines;
 
   const tspans = lines
-    .map((line, i) => `<text x="34" y="${startY + i * lineHeight}" text-anchor="start" font-family="Arial Narrow, Helvetica Neue, Arial, sans-serif" font-weight="600" letter-spacing="-1.5" font-size="${fontSize}" fill="#050505" filter="url(#bratBlur)">${escapeXml(line)}</text>`)
+    .map((line, i) => `<text x="28" y="${layout.startY + i * layout.lineHeight}" text-anchor="start" font-family="Liberation Sans Narrow, Arial Narrow, Liberation Sans, Noto Sans, sans-serif" font-weight="600" letter-spacing="-1.2" font-size="${layout.fontSize}" fill="#050505" filter="url(#bratBlur)">${escapeXml(line)}</text>`)
     .join('');
 
   return `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">
     <defs>
       <filter id="bratBlur">
-        <feGaussianBlur stdDeviation="0.95"/>
+        <feGaussianBlur stdDeviation="0.8"/>
       </filter>
     </defs>
     <rect width="512" height="512" fill="#ffffff"/>
     ${tspans}
   </svg>`;
+}
+
+function sliceLinesByWordCount(fullLines, wordLimit) {
+  const out = [];
+  let count = 0;
+  for (const line of fullLines) {
+    const words = line.split(/\s+/).filter(Boolean);
+    const taken = [];
+    for (const w of words) {
+      if (count >= wordLimit) break;
+      taken.push(w);
+      count++;
+    }
+    if (taken.length > 0) {
+      out.push(taken.join(' '));
+    }
+    if (count >= wordLimit) break;
+  }
+  return out;
 }
 
 async function createBratSticker(text, user) {
@@ -321,7 +348,7 @@ async function createBratSticker(text, user) {
   return applyStickerWatermark(rawWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
 }
 
-async function encodeFramesToWebmSticker(pngBuffers, fps = 4, transparent = false) {
+async function encodeFramesToWebmSticker(pngBuffers, inputFps = 4, transparent = false) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sp_stk_'));
   const outPath = path.join(tmpDir, 'out.webm');
   try {
@@ -332,11 +359,11 @@ async function encodeFramesToWebmSticker(pngBuffers, fps = 4, transparent = fals
 
     const args = [
       '-y',
-      '-framerate', String(fps),
+      '-framerate', String(inputFps),
       '-i', path.join(tmpDir, 'frame_%03d.png'),
       '-c:v', 'libvpx-vp9',
       '-pix_fmt', transparent ? 'yuva420p' : 'yuv420p',
-      '-vf', 'scale=512:512',
+      '-vf', 'scale=512:512,fps=15',
       '-b:v', '180k',
       '-crf', '33',
       '-an',
@@ -358,7 +385,6 @@ async function encodeFramesToWebmSticker(pngBuffers, fps = 4, transparent = fals
     if (webmBuf && webmBuf.length > 0 && webmBuf.length <= 255 * 1024) {
       return webmBuf;
     }
-    // Retry at higher compression if above Telegram 256KB video sticker limit
     await new Promise((resolve, reject) => {
       const retryArgs = args.map(a => (a === '180k' ? '95k' : a === '33' ? '40' : a));
       execFile('ffmpeg', retryArgs, { timeout: 20000 }, (err) => {
@@ -372,42 +398,48 @@ async function encodeFramesToWebmSticker(pngBuffers, fps = 4, transparent = fals
   }
 }
 
-// WhatsApp-style .bratvid animated WebM video sticker (word-by-word or typing reveal on white canvas)
+// WhatsApp-style .bratvid animated WebM video sticker (fixed final fontSize, word-by-word reveal)
 async function createBratVidSticker(text, user) {
   const clean = String(text || '').trim().toLowerCase();
-  const words = clean.split(/\s+/).filter(Boolean).slice(0, 12);
-  const steps = [];
+  const fullLayout = buildBratLayout(clean);
+  const totalWords = fullLayout.lines.join(' ').split(/\s+/).filter(Boolean).length;
+  const frameSvgs = [];
 
-  if (words.length > 1) {
-    for (let i = 1; i <= words.length; i++) {
-      steps.push(words.slice(0, i).join(' '));
+  if (totalWords > 1) {
+    for (let k = 1; k <= totalWords; k++) {
+      const partialLines = sliceLinesByWordCount(fullLayout.lines, k);
+      frameSvgs.push(buildBratSvg(clean, fullLayout, partialLines));
     }
   } else {
-    const single = words[0] || 'brat';
-    const maxStep = Math.min(single.length, 10);
+    const single = fullLayout.lines[0] || 'brat';
+    const maxStep = Math.min(single.length, 8);
     if (single.length <= 2) {
-      steps.push(single[0], single, ' ', single);
+      frameSvgs.push(buildBratSvg(clean, fullLayout, [single[0]]));
+      frameSvgs.push(buildBratSvg(clean, fullLayout, [single]));
     } else {
+      let prev = '';
       for (let i = 1; i <= maxStep; i++) {
         const idx = Math.ceil((i / maxStep) * single.length);
         const slice = single.slice(0, idx);
-        if (steps[steps.length - 1] !== slice) steps.push(slice);
+        if (slice !== prev) {
+          frameSvgs.push(buildBratSvg(clean, fullLayout, [slice]));
+          prev = slice;
+        }
       }
     }
   }
 
-  // Repeat final frame so viewers can read the completed text cleanly before loop
-  const finalStep = steps[steps.length - 1] || clean;
-  steps.push(finalStep, finalStep, finalStep);
+  // Hold final completed frame cleanly (~1.1s) before looping
+  const finalSvg = buildBratSvg(clean, fullLayout, fullLayout.lines);
+  frameSvgs.push(finalSvg, finalSvg, finalSvg);
 
   try {
     const pngFrames = [];
-    for (const part of steps) {
-      const svg = buildBratSvg(part);
+    for (const svg of frameSvgs) {
       pngFrames.push(await sharp(Buffer.from(svg)).png().toBuffer());
     }
-    const fps = Math.max(2, Math.min(5, Number((pngFrames.length / 2.4).toFixed(2))));
-    const webmBuf = await encodeFramesToWebmSticker(pngFrames, fps, false);
+    const inputFps = Math.max(2, Math.min(5, Number((pngFrames.length / 2.4).toFixed(2))));
+    const webmBuf = await encodeFramesToWebmSticker(pngFrames, inputFps, false);
     return { buffer: webmBuf, filename: 'bratvid.webm' };
   } catch (err) {
     console.error(`[${formatWib()}] createBratVidSticker ffmpeg fallback:`, err.message);
@@ -605,39 +637,104 @@ async function createIphoneTextSticker(text, senderName, user) {
   return applyStickerWatermark(rawWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
 }
 
-// iPhone Notes / Catatan Screenshot Sticker (.stikerteksip2 - clean iOS text screenshot, NOT a notification)
-async function createIphoneNotesSticker(text, user) {
-  const lines = wrapTextLines(text, 25, 10);
+// iPhone Long-Press Chat Quote Screenshot Sticker (.stikerteksip2 - blurred chat bg + reaction pill + crisp bubble + iOS menu)
+async function createIphoneChatQuoteSticker(text, senderName, user) {
+  const lines = wrapTextLines(text, 24, 5);
   const wib = getWibParts();
-  const months = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
-  const monthLabel = months[Math.max(0, Number(wib.month) - 1)] || wib.month;
-  const dateHeader = `${Number(wib.day)} ${monthLabel} ${wib.year} pukul ${wib.hour}.${wib.minute}`;
+  const timeText = `${wib.hour}.${wib.minute}`;
 
-  const cardWidth = 446;
-  const cardX = 33;
-  const cardHeight = Math.max(185, 118 + lines.length * 31);
-  const cardY = Math.max(24, Math.floor((512 - cardHeight) / 2));
+  const maxLineLen = Math.max(...lines.map(l => l.length), 6);
+  const bubbleW = Math.min(360, Math.max(178, Math.round(maxLineLen * 11.4 + 78)));
+  const bubbleH = Math.max(54, 28 + lines.length * 25 + 16);
 
-  const bodyTags = lines
-    .map((line, i) => `<text x="${cardX + 26}" y="${cardY + 114 + i * 31}" font-family="-apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="24" font-weight="400" fill="#1c1c1e">${escapeXml(line)}</text>`)
+  const reactionW = 286;
+  const reactionH = 44;
+  const menuW = 224;
+  const rowH = 38;
+  const menuRows = [
+    { label: 'Beri Bintang', icon: '★', color: '#f4f4f5' },
+    { label: 'Balas', icon: '↩', color: '#f4f4f5' },
+    { label: 'Teruskan', icon: '↪', color: '#f4f4f5' },
+    { label: 'Salin', icon: '❐', color: '#f4f4f5' },
+    { label: 'Hapus', icon: '🗑', color: '#ff453a' }
+  ];
+  const menuH = menuRows.length * rowH;
+
+  const totalStackH = reactionH + 10 + bubbleH + 10 + menuH;
+  const topY = Math.max(22, Math.floor((512 - totalStackH) / 2));
+
+  const rightEdge = 468;
+  const reactionX = rightEdge - reactionW;
+  const reactionY = topY;
+
+  const bubbleX = rightEdge - bubbleW;
+  const bubbleY = reactionY + reactionH + 10;
+
+  const menuX = rightEdge - menuW;
+  const menuY = bubbleY + bubbleH + 10;
+
+  const msgLines = lines
+    .map((line, i) => `<text x="${bubbleX + 16}" y="${bubbleY + 28 + i * 25}" font-family="Noto Sans, Liberation Sans, Arial, sans-serif" font-size="19" fill="#e9edef">${escapeXml(line)}</text>`)
     .join('');
+
+  const menuItemsSvg = menuRows
+    .map((r, i) => {
+      const y = menuY + i * rowH;
+      const divider = i > 0 ? `<line x1="${menuX}" y1="${y}" x2="${menuX + menuW}" y2="${y}" stroke="rgba(255,255,255,0.12)" stroke-width="1"/>` : '';
+      return `${divider}
+        <text x="${menuX + 16}" y="${y + 24}" font-family="Noto Sans, Liberation Sans, Arial, sans-serif" font-size="15" font-weight="500" fill="${r.color}">${escapeXml(r.label)}</text>
+        <text x="${menuX + menuW - 18}" y="${y + 24}" text-anchor="end" font-family="Noto Color Emoji, Noto Sans, sans-serif" font-size="15" fill="${r.color}">${escapeXml(r.icon)}</text>`;
+    })
+    .join('');
+
+  const cleanHeaderName = String(senderName || 'Spideriz').slice(0, 18);
 
   const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">
     <defs>
-      <filter id="notesShadow" x="-10%" y="-10%" width="120%" height="120%">
-        <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#000000" flood-opacity="0.22"/>
+      <clipPath id="phoneScreen">
+        <rect x="16" y="10" width="480" height="492" rx="34"/>
+      </clipPath>
+      <filter id="chatBlur" x="-15%" y="-15%" width="130%" height="130%">
+        <feGaussianBlur stdDeviation="8.5"/>
+      </filter>
+      <filter id="cardShadow" x="-15%" y="-15%" width="130%" height="130%">
+        <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#000000" flood-opacity="0.48"/>
       </filter>
     </defs>
-    <rect x="${cardX}" y="${cardY}" width="${cardWidth}" height="${cardHeight}" rx="24" fill="#ffffff" stroke="#e5e5ea" stroke-width="1.5" filter="url(#notesShadow)"/>
-    <path d="M${cardX + 28} ${cardY + 28} l-9 9 l9 9" fill="none" stroke="#e0a526" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-    <text x="${cardX + 38}" y="${cardY + 43}" font-family="-apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="18" font-weight="500" fill="#e0a526">Catatan</text>
-    <circle cx="${cardX + cardWidth - 34}" cy="${cardY + 37}" r="12" fill="none" stroke="#e0a526" stroke-width="1.8"/>
-    <circle cx="${cardX + cardWidth - 39}" cy="${cardY + 37}" r="1.5" fill="#e0a526"/>
-    <circle cx="${cardX + cardWidth - 34}" cy="${cardY + 37}" r="1.5" fill="#e0a526"/>
-    <circle cx="${cardX + cardWidth - 29}" cy="${cardY + 37}" r="1.5" fill="#e0a526"/>
-    <line x1="${cardX + 18}" y1="${cardY + 58}" x2="${cardX + cardWidth - 18}" y2="${cardY + 58}" stroke="#f2f2f7" stroke-width="1.2"/>
-    <text x="256" y="${cardY + 78}" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="13" fill="#8e8e93">${escapeXml(dateHeader)}</text>
-    ${bodyTags}
+
+    <g clip-path="url(#phoneScreen)">
+      <!-- Dark WhatsApp iOS screen behind blur -->
+      <rect x="16" y="10" width="480" height="492" fill="#0b141a"/>
+      <g filter="url(#chatBlur)">
+        <rect x="16" y="10" width="480" height="72" fill="#1f2c34"/>
+        <circle cx="72" cy="50" r="18" fill="#0ea5e9"/>
+        <text x="102" y="55" font-family="Noto Sans, sans-serif" font-size="16" font-weight="700" fill="#ffffff">${escapeXml(cleanHeaderName)}</text>
+        <rect x="44" y="102" width="230" height="48" rx="14" fill="#202c33"/>
+        <rect x="210" y="164" width="248" height="52" rx="14" fill="#005c4b"/>
+        <rect x="44" y="232" width="195" height="44" rx="14" fill="#202c33"/>
+        <rect x="180" y="294" width="280" height="54" rx="14" fill="#005c4b"/>
+        <rect x="44" y="366" width="260" height="46" rx="14" fill="#202c33"/>
+        <rect x="16" y="446" width="480" height="56" fill="#1f2c34"/>
+      </g>
+      <!-- Frosted dark dim overlay -->
+      <rect x="16" y="10" width="480" height="492" fill="#05080c" fill-opacity="0.56"/>
+
+      <!-- Floating iOS Emoji Reaction Bar -->
+      <rect x="${reactionX}" y="${reactionY}" width="${reactionW}" height="${reactionH}" rx="22" fill="#242c33" stroke="rgba(255,255,255,0.12)" stroke-width="1" filter="url(#cardShadow)"/>
+      <text x="${reactionX + reactionW / 2}" y="${reactionY + 29}" text-anchor="middle" font-family="Noto Color Emoji, Noto Sans, sans-serif" font-size="21" letter-spacing="4" fill="#ffffff">👍 ❤️ 😂 😮 😢 🙏 +</text>
+
+      <!-- Focused Crisp WhatsApp iOS Outgoing Chat Bubble -->
+      <polygon points="${bubbleX + bubbleW - 4},${bubbleY + 4} ${bubbleX + bubbleW + 10},${bubbleY + 4} ${bubbleX + bubbleW - 2},${bubbleY + 18}" fill="#005c4b"/>
+      <rect x="${bubbleX}" y="${bubbleY}" width="${bubbleW}" height="${bubbleH}" rx="15" fill="#005c4b" filter="url(#cardShadow)"/>
+      ${msgLines}
+      <text x="${bubbleX + bubbleW - 14}" y="${bubbleY + bubbleH - 10}" text-anchor="end" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="11" fill="rgba(233,237,239,0.72)">${escapeXml(timeText)} <tspan fill="#53bdeb">✓✓</tspan></text>
+
+      <!-- Floating iOS Context Menu -->
+      <rect x="${menuX}" y="${menuY}" width="${menuW}" height="${menuH}" rx="15" fill="#1f2428" fill-opacity="0.96" stroke="rgba(255,255,255,0.12)" stroke-width="1" filter="url(#cardShadow)"/>
+      ${menuItemsSvg}
+    </g>
+    <!-- Subtle iPhone screen bezel outline -->
+    <rect x="16" y="10" width="480" height="492" rx="34" fill="none" stroke="rgba(255,255,255,0.16)" stroke-width="2"/>
   </svg>`;
 
   const rawWebp = await sharp(Buffer.from(svg)).webp({ quality: 94 }).toBuffer();
@@ -1100,7 +1197,7 @@ if (bot) {
     await ctx.answerCbQuery('Pesanan dikonfirmasi & otomatis terkirim!', { show_alert: true });
 
     const buyerLabel = order.username ? `@${order.username}` : `${order.user_name} (ID: ${order.user_id})`;
-    const doneText = `✅ ORDER #${order.id} DIKONFIRMASI\n\nPembeli: ${order.user_name} (${buyerLabel})\nItem: ${order.amount} ${order.item_type.toUpperCase()}\nHarga: ${order.price}p\nTotal Baru Pembeli: ${nextTotal} ${order.item_type}\nWaktu: ${formatWib()}`;
+    const doneText = `✅ ORDER #${order.id} DIKONFIRMASI\n\nPembeli: ${order.user_name} (${buyerLabel})\nItem: ${order.amount} ${order.item_type.toUpperCase()}\nHarga: Rp ${Number(order.price).toLocaleString('id-ID')}\nTotal Baru Pembeli: ${nextTotal} ${order.item_type}\nWaktu: ${formatWib()}`;
     try {
       await ctx.editMessageCaption(doneText);
     } catch (_) {
@@ -1131,7 +1228,7 @@ if (bot) {
     await ctx.answerCbQuery('Pesanan ditolak.', { show_alert: true });
 
     const buyerLabel = order.username ? `@${order.username}` : `${order.user_name} (ID: ${order.user_id})`;
-    const rejText = `❌ ORDER #${order.id} DITOLAK\n\nPembeli: ${order.user_name} (${buyerLabel})\nItem: ${order.amount} ${order.item_type.toUpperCase()}\nHarga: ${order.price}p\nWaktu: ${formatWib()}`;
+    const rejText = `❌ ORDER #${order.id} DITOLAK\n\nPembeli: ${order.user_name} (${buyerLabel})\nItem: ${order.amount} ${order.item_type.toUpperCase()}\nHarga: Rp ${Number(order.price).toLocaleString('id-ID')}\nWaktu: ${formatWib()}`;
     try {
       await ctx.editMessageCaption(rejText);
     } catch (_) {
@@ -1143,7 +1240,7 @@ if (bot) {
     try {
       await ctx.telegram.sendMessage(
         order.user_id,
-        `❌ Maaf, pesanan #${order.id} (${order.amount} ${order.item_type} - ${order.price}p) ditolak.`
+        `❌ Maaf, pesanan #${order.id} (${order.amount} ${order.item_type} - Rp ${Number(order.price).toLocaleString('id-ID')}) ditolak.`
       );
     } catch (_) {}
   });
@@ -1253,7 +1350,7 @@ if (bot) {
                 caption:
                   `🧾 BUKTI QRIS ORDER #${pendingOrder.id}\n` +
                   `Pembeli: ${pendingOrder.user_name} (${buyerLabel})\n` +
-                  `Item: ${pendingOrder.amount} ${pendingOrder.item_type.toUpperCase()} (${pendingOrder.price}p)`,
+                  `Item: ${pendingOrder.amount} ${pendingOrder.item_type.toUpperCase()} (Rp ${Number(pendingOrder.price).toLocaleString('id-ID')})`,
                 ...Markup.inlineKeyboard([
                   [
                     Markup.button.callback('✅ Konfirmasi & Kirim', `approve_order:${pendingOrder.id}`),
@@ -1567,9 +1664,9 @@ if (bot) {
           return ctx.reply(
             `🛒 BELI ${itemType.toUpperCase()} SPIDERIZ BOT (QRIS OTOMATIS)\n\n` +
             `Pilih paket yang tersedia (maksimal 1000):\n` +
-            `• 200 ${itemType} = Rp 200 (200p)\n` +
-            `• 500 ${itemType} = Rp 500 (500p)\n` +
-            `• 1000 ${itemType} = Rp 1.000 (1000p)\n\n` +
+            `• 200 ${itemType} = 200\n` +
+            `• 500 ${itemType} = 500\n` +
+            `• 1000 ${itemType} = 1.000\n\n` +
             `Contoh: .${cmd} 200 atau .${cmd} 500 atau .${cmd} 1000`
           );
         }
@@ -1589,7 +1686,7 @@ if (bot) {
           `🧾 PESANAN #${order.id}\n` +
           `Akun Tujuan: ${buyerLabel}\n` +
           `Item: ${amount} ${itemType.toUpperCase()}\n` +
-          `Total Bayar: Rp ${price.toLocaleString('id-ID')} (${price}p)\n\n` +
+          `Total Bayar: ${price.toLocaleString('id-ID')}\n\n` +
           `📲 Scan QRIS di atas untuk membayar (tanpa perlu chat owner).\n` +
           `Setelah bayar, kirim foto / screenshot bukti transfer ke bot ini ` +
           (isGroupChat(ctx) ? `(reply pesan ini dengan foto + caption .bayar)` : `(langsung kirim fotonya di chat ini)`) +
@@ -2062,7 +2159,10 @@ if (bot) {
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
 
-        const webp = await createIphoneNotesSticker(targetText, freshUser);
+        const sender = replyMsg && replyMsg.from
+          ? displayNameWithOwner(getUser(replyMsg.from.id, replyMsg.from))
+          : displayNameWithOwner(freshUser);
+        const webp = await createIphoneChatQuoteSticker(targetText, sender, freshUser);
         return ctx.replyWithSticker({ source: webp });
       }
 

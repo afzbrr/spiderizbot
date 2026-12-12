@@ -170,9 +170,9 @@ const MENU_RANDOM = `MENU RANDOM
 .buycoin
 
 Harga Limit / Coin (QRIS Otomatis):
-200 = 200p
-500 = 500p
-1000 = 1000p (Max 1000)
+200 = 200
+500 = 500
+1000 = 1.000 (Max 1000)
 
 Cara pakai:
 Ketik .buylimit 200 atau .buycoin 500
