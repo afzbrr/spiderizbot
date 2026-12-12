@@ -177,8 +177,11 @@ Harga Limit / Coin (QRIS Otomatis):
 
 Cara pakai:
 • Ketik .buylimit 200 atau .buycoin 500 -> kirim bukti bayar QRIS untuk dicek otomatis!
-• Ketik .ssip @username -> screenshot akun Telegram tampilan iPhone 17 Pro Max & 18 Pro.
-  (Bisa pilih model: .ssip @username 17 atau .ssip @username 18, atau reply chat dengan .ssip)`;
+• Ketik .ssip (username) (warna) (hp) (nz/z)
+  Warna: dark / hitam, putih, pink
+  HP: 17 (17 Pro Max) / 18 (18 Pro)
+  Mode: nz (no zoom) / z (zoom)
+  Contoh: .ssip @istamina dark 18 z`;
 
 const MENU_AI = `MENU AI
 .ngobrolai
