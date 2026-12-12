@@ -3,23 +3,25 @@ bot dibuat oleh faiz @istamina`;
 
 const LIMIT_EXHAUSTED_TEXT = 'maaf limit kamu sudah habis, tunggu 24 jam untuk riset limit atau beli limit ke owner faiz @istamina';
 
-function formatMeText(user, isOwnerFlag) {
+function formatMeText(user, isOwnerFlag, telegramCounts = {}) {
   const name = isOwnerFlag ? 'Faiz' : (user.name || 'Pengguna');
   const uname = isOwnerFlag
     ? '@istamina'
     : (user.push_name ? `@${user.push_name}` : '-');
-  const limitVal = Number(user.limit_count ?? 100);
-  const coinVal = Number(user.coin ?? 0);
-  const postinganVal = Number(user.total_postingan ?? 0);
-  const giftVal = Number(user.total_gift ?? 0);
+  const limitDisplay = isOwnerFlag ? 'Unlimited' : `${Number(user.limit_count ?? 100)} limit`;
+  const coinDisplay = isOwnerFlag ? 'Unlimited' : `${Number(user.coin ?? 0)} coin`;
+  const postinganVal = Number(telegramCounts.postingan ?? user.total_postingan ?? 0);
+  const giftVal = Number(telegramCounts.gift ?? user.total_gift ?? 0);
   const roleVal = isOwnerFlag ? 'OWNER' : 'MEMBER';
 
-  return `👤 ${name}
-🕸 ${uname}
-🔥 ${limitVal} limit
-🪙 ${coinVal} coin
-💥 ${postinganVal}
-🎁 ${giftVal}
+  return `🕸️ PROFIL BOT
+
+👤 nama: ${name}
+🕸 username: ${uname}
+🔥 limit: ${limitDisplay}
+🪙 coin: ${coinDisplay}
+💥 postingan: ${postinganVal}
+🎁 gift: ${giftVal}
 👑 ${roleVal}`;
 }
 
@@ -28,16 +30,16 @@ function getMainMenu(user, isOwnerFlag) {
   const uname = isOwnerFlag
     ? '@istamina'
     : (user.push_name ? `@${user.push_name}` : '-');
-  const limitVal = Number(user.limit_count ?? 100);
-  const coinVal = Number(user.coin ?? 0);
+  const limitDisplay = isOwnerFlag ? 'Unlimited' : `${Number(user.limit_count ?? 100)} limit`;
+  const coinDisplay = isOwnerFlag ? 'Unlimited' : `${Number(user.coin ?? 0)} coin`;
   const roleVal = isOwnerFlag ? 'OWNER' : 'MEMBER';
 
   return `🕸️ PROFIL BOT
 
-👤 ${name}
-🕸 ${uname}
-🔥 ${limitVal} limit
-🪙 ${coinVal} coin
+👤 nama: ${name}
+🕸 username: ${uname}
+🔥 limit: ${limitDisplay}
+🪙 coin: ${coinDisplay}
 👑 ${roleVal}
 
 DAFTAR MENU SPIDERIZ BOT:
@@ -47,6 +49,7 @@ DAFTAR MENU SPIDERIZ BOT:
 .menu fun
 .menu stiker
 .menu anonymous
+.menu random
 .menu ai
 .menu owner
 
@@ -159,6 +162,24 @@ Khusus chat pribadi bot aja.
 Ketik .start untuk cari pasangan, chat kamu diteruskan tanpa nama.
 Ketik .leave / .stop untuk berhenti, .next untuk ganti pasangan.`;
 
+const MENU_RANDOM = `MENU RANDOM
+.buylimit
+.buycoin
+
+Harga Limit / Coin:
+100 = 200p
+200 = 300p
+300 = 400p
+400 = 500p
+500 = 600p
+600 = 700p
+700 = 800p
+800 = 900p
+900 = 1000p
+1000 = 1100p (Max 1000)
+
+Cara pakai: .buylimit 100 atau .buycoin 100`;
+
 const MENU_AI = `MENU AI
 .ngobrolai
 .buatlagu`;
@@ -168,7 +189,13 @@ const MENU_OWNER = `MENU OWNER
 .broadcastgrup
 .leaderboarduser
 .leaderboardgrup
-.tflimit`;
+.leaderboardlimit
+.leaderboardcoin
+.tflimit
+.tfcoin
+.delete
+.pribadibot
+.publicbot`;
 
 module.exports = {
   WELCOME_TEXT,
@@ -181,6 +208,7 @@ module.exports = {
   MENU_FUN,
   MENU_STIKER,
   MENU_ANONYMOUS,
+  MENU_RANDOM,
   MENU_AI,
   MENU_OWNER
 };

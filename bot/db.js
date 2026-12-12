@@ -153,6 +153,30 @@ function initDb() {
       message_count INTEGER DEFAULT 0,
       PRIMARY KEY (group_id, user_id)
     );
+
+    CREATE TABLE IF NOT EXISTS group_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id TEXT NOT NULL,
+      group_name TEXT,
+      requester_id TEXT NOT NULL,
+      requester_name TEXT,
+      requester_username TEXT,
+      bot_is_admin INTEGER DEFAULT 0,
+      status TEXT DEFAULT 'pending',
+      created_at INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS orders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id TEXT NOT NULL,
+      user_name TEXT,
+      username TEXT,
+      item_type TEXT NOT NULL,
+      amount INTEGER NOT NULL,
+      price INTEGER NOT NULL,
+      status TEXT DEFAULT 'pending',
+      created_at INTEGER
+    );
   `);
 
   const ensureColumn = (table, col, def) => {
@@ -167,6 +191,7 @@ function initDb() {
   ensureColumn('users', 'limit_reset_at', 'INTEGER DEFAULT 0');
   ensureColumn('groups', 'link', 'TEXT');
   ensureColumn('groups', 'member_count', 'INTEGER DEFAULT 0');
+  ensureColumn('groups', 'is_approved', 'INTEGER DEFAULT 0');
   ensureColumn('hbd', 'last_wished_year', 'INTEGER DEFAULT 0');
 
   const now = Date.now();
@@ -302,6 +327,14 @@ function addLimit(userId, amount) {
   return next;
 }
 
+function addCoinDirect(userId, amount) {
+  const uid = String(userId);
+  const user = getUser(uid);
+  const next = Math.max(0, Number(user.coin ?? 0) + Number(amount));
+  db.prepare('UPDATE users SET coin = ? WHERE id = ?').run(next, uid);
+  return next;
+}
+
 function incrementPostingan(userId, profile = {}) {
   getUser(userId, profile);
   db.prepare('UPDATE users SET total_postingan = COALESCE(total_postingan, 0) + 1 WHERE id = ?').run(String(userId));
@@ -392,7 +425,31 @@ function getAllGroups() {
 }
 
 function getTopUsers(limit = 20) {
-  return db.prepare('SELECT * FROM users ORDER BY coin DESC, level DESC, total_postingan DESC LIMIT ?').all(limit);
+  return db.prepare('SELECT * FROM users ORDER BY is_owner DESC, coin DESC, level DESC LIMIT ?').all(limit);
+}
+
+function getTopLimitUsers(limit = 20) {
+  return db.prepare('SELECT * FROM users WHERE id != ? AND is_owner != 1 ORDER BY limit_count DESC, level DESC LIMIT ?').all(OWNER_ID, limit);
+}
+
+function getTopCoinUsers(limit = 20) {
+  return db.prepare('SELECT * FROM users WHERE id != ? AND is_owner != 1 ORDER BY coin DESC, level DESC LIMIT ?').all(OWNER_ID, limit);
+}
+
+function createOrder(userId, userName, username, itemType, amount, price) {
+  const res = db.prepare(`
+    INSERT INTO orders (user_id, user_name, username, item_type, amount, price, status, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+  `).run(String(userId), userName || 'Pengguna', username || '', itemType, amount, price, Date.now());
+  return db.prepare('SELECT * FROM orders WHERE id = ?').get(res.lastInsertRowid);
+}
+
+function getOrder(orderId) {
+  return db.prepare('SELECT * FROM orders WHERE id = ?').get(Number(orderId));
+}
+
+function updateOrderStatus(orderId, status) {
+  db.prepare('UPDATE orders SET status = ? WHERE id = ?').run(status, Number(orderId));
 }
 
 function getTopGroups(limit = 20) {
@@ -420,6 +477,22 @@ function setSetting(key, value) {
   `).run(key, String(value), Date.now());
 }
 
+function setGroupApproved(groupId, approved) {
+  getGroup(groupId);
+  db.prepare('UPDATE groups SET is_approved = ? WHERE id = ?').run(approved ? 1 : 0, String(groupId));
+}
+
+function createGroupRequest(groupId, groupName, requesterId, requesterName, requesterUsername, botIsAdmin = false) {
+  db.prepare(`
+    INSERT INTO group_requests (group_id, group_name, requester_id, requester_name, requester_username, bot_is_admin, status, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+  `).run(String(groupId), groupName || 'Grup Telegram', String(requesterId), requesterName || 'Pengguna', requesterUsername || '', botIsAdmin ? 1 : 0, Date.now());
+}
+
+function updateGroupRequestStatus(groupId, status) {
+  db.prepare('UPDATE group_requests SET status = ? WHERE group_id = ?').run(status, String(groupId));
+}
+
 module.exports = {
   db,
   OWNER_ID,
@@ -428,6 +501,7 @@ module.exports = {
   formatWib,
   getUser,
   addCoin,
+  addCoinDirect,
   useLimit,
   addLimit,
   incrementPostingan,
@@ -436,11 +510,19 @@ module.exports = {
   setUserWm,
   getGroup,
   updateGroupField,
+  setGroupApproved,
+  createGroupRequest,
+  updateGroupRequestStatus,
   trackGroupMember,
   getGroupMembers,
   getAllUsers,
   getAllGroups,
   getTopUsers,
+  getTopLimitUsers,
+  getTopCoinUsers,
+  createOrder,
+  getOrder,
+  updateOrderStatus,
   getTopGroups,
   getStats,
   getSetting,

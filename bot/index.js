@@ -7,7 +7,7 @@ const { execFile } = require('child_process');
 const express = require('express');
 const axios = require('axios');
 const sharp = require('sharp');
-const { Telegraf } = require('telegraf');
+const { Telegraf, Markup } = require('telegraf');
 const { GoogleGenAI } = require('@google/genai');
 
 const {
@@ -17,6 +17,7 @@ const {
   formatWib,
   getUser,
   addCoin,
+  addCoinDirect,
   useLimit,
   addLimit,
   incrementPostingan,
@@ -25,13 +26,23 @@ const {
   setUserWm,
   getGroup,
   updateGroupField,
+  setGroupApproved,
+  createGroupRequest,
+  updateGroupRequestStatus,
   trackGroupMember,
   getGroupMembers,
   getAllUsers,
   getAllGroups,
   getTopUsers,
+  getTopLimitUsers,
+  getTopCoinUsers,
+  createOrder,
+  getOrder,
+  updateOrderStatus,
   getTopGroups,
-  getStats
+  getStats,
+  getSetting,
+  setSetting
 } = require('./db');
 
 const {
@@ -45,6 +56,7 @@ const {
   MENU_FUN,
   MENU_STIKER,
   MENU_ANONYMOUS,
+  MENU_RANDOM,
   MENU_AI,
   MENU_OWNER
 } = require('./menus');
@@ -61,6 +73,7 @@ const {
 const { downloadMedia } = require('./downloader');
 
 const DEFAULT_WM = 'SPIDERIZ BOT ON TELEGRAM @spideriz_bot';
+const GROUP_REJECT_TEXT = 'halo kak maaf permintaan masukin bot ke grup di tolak, silahkan kirim permintaan masukin bot lagi';
 const PORT = Number(process.env.PORT || 3000);
 const BOT_TOKEN = (process.env.BOT_TOKEN || '').trim();
 const START_TIME = Date.now();
@@ -83,6 +96,13 @@ function isOwner(ctx) {
 function isGroupChat(ctx) {
   return Boolean(ctx && ctx.chat && (ctx.chat.type === 'group' || ctx.chat.type === 'supergroup'));
 }
+
+function isPrivateBotBlocked(ctx) {
+  if (isGroupChat(ctx) || isOwner(ctx)) return false;
+  return getSetting('private_bot_mode', '0') === '1';
+}
+
+const PRIVATE_BOT_BLOCKED_TEXT = '🔒 Bot sedang dalam mode pribadi (.pribadibot). Saat ini hanya Owner Faiz (@istamina) yang bisa memakai bot di chat pribadi.';
 
 function escapeHtml(str) {
   return String(str || '')
@@ -565,6 +585,17 @@ async function isGroupAdmin(ctx, userId = null) {
   }
 }
 
+async function isBotAdminInGroup(ctx) {
+  if (!isGroupChat(ctx)) return true;
+  try {
+    const me = ctx.botInfo || (await ctx.telegram.getMe());
+    const member = await ctx.telegram.getChatMember(ctx.chat.id, me.id);
+    return Boolean(member && (member.status === 'administrator' || member.status === 'creator'));
+  } catch (_) {
+    return false;
+  }
+}
+
 async function syncGroupMetadata(ctx) {
   if (!isGroupChat(ctx)) return null;
   const chatId = String(ctx.chat.id);
@@ -599,16 +630,20 @@ async function findGroupTargetUser(ctx, argText = '') {
       const uname = ctx.message.text.slice(ent.offset + 1, ent.offset + ent.length).toLowerCase();
       const row = db.prepare('SELECT * FROM users WHERE LOWER(push_name) = ?').get(uname);
       if (row) return row;
+      const gm = db.prepare('SELECT * FROM group_members WHERE LOWER(username) = ? ORDER BY last_seen DESC LIMIT 1').get(uname);
+      if (gm) return getUser(gm.user_id, { name: gm.name, username: gm.username });
     }
   }
   const tokens = String(argText || '').trim().split(/\s+/);
   for (const tok of tokens) {
-    const clean = tok.replace('@', '').trim().toLowerCase();
+    const clean = tok.replace(/^@/, '').trim().toLowerCase();
     if (!clean) continue;
     const byId = db.prepare('SELECT * FROM users WHERE id = ?').get(clean);
     if (byId) return byId;
     const byUsername = db.prepare('SELECT * FROM users WHERE LOWER(push_name) = ?').get(clean);
     if (byUsername) return byUsername;
+    const gm = db.prepare('SELECT * FROM group_members WHERE LOWER(username) = ? ORDER BY last_seen DESC LIMIT 1').get(clean);
+    if (gm) return getUser(gm.user_id, { name: gm.name, username: gm.username });
   }
   return null;
 }
@@ -687,7 +722,6 @@ if (bot) {
       if (ctx.from) {
         getUser(ctx.from.id, ctx.from);
         if (ctx.message) {
-          incrementPostingan(ctx.from.id, ctx.from);
           const chatLabel = isGroupChat(ctx) ? `GRUP:${ctx.chat.title || ctx.chat.id}` : 'PRIBADI';
           console.log(`[${formatWib()}] [${chatLabel}] ${displayNameWithOwner(ctx.from)} (${ctx.from.id}): ${ctx.message.text || ctx.message.caption || ctx.updateType}`);
         }
@@ -703,7 +737,226 @@ if (bot) {
   });
 
   bot.start(async (ctx) => {
+    if (isPrivateBotBlocked(ctx)) {
+      return ctx.reply(PRIVATE_BOT_BLOCKED_TEXT);
+    }
     return ctx.reply(WELCOME_TEXT);
+  });
+
+  // Group Add / Admin Promotion Approval Flow
+  bot.on('my_chat_member', async (ctx) => {
+    try {
+      const update = ctx.myChatMember;
+      if (!update || !update.chat) return;
+      const chat = update.chat;
+      if (chat.type !== 'group' && chat.type !== 'supergroup') return;
+
+      const newStatus = update.new_chat_member && update.new_chat_member.status;
+      const oldStatus = update.old_chat_member && update.old_chat_member.status;
+      const fromUser = update.from;
+
+      if (!newStatus || newStatus === 'left' || newStatus === 'kicked') return;
+
+      const groupRow = getGroup(chat.id, chat.title || 'Grup Telegram');
+      const botIsAdmin = newStatus === 'administrator' || newStatus === 'creator';
+
+      // Owner Faiz adds bot -> auto-approve
+      if (fromUser && String(fromUser.id) === OWNER_ID) {
+        setGroupApproved(chat.id, true);
+        if (!botIsAdmin) {
+          return ctx.reply('👑 Halo Owner Faiz! Jadikan bot sebagai Admin grup dulu ya agar semua fitur aktif.');
+        }
+        if (oldStatus !== 'administrator') {
+          return ctx.reply('👑 SPIDERIZ BOT aktif di grup ini (Ditambahkan oleh Owner Faiz). Ketik .menu untuk mulai!');
+        }
+        return;
+      }
+
+      // Already approved earlier
+      if (groupRow.is_approved === 1) {
+        if (!botIsAdmin) {
+          return ctx.reply('⚠️ Bot wajib dijadikan Admin grup terlebih dahulu agar semua fitur SPIDERIZ BOT berjalan!');
+        }
+        if (oldStatus !== 'administrator') {
+          return ctx.reply('✅ Bot sudah menjadi Admin grup dan aktif! Ketik .menu untuk mulai.');
+        }
+        return;
+      }
+
+      // Pending Owner Faiz approval
+      const reqId = fromUser ? String(fromUser.id) : '0';
+      const reqName = fromUser
+        ? ([fromUser.first_name, fromUser.last_name].filter(Boolean).join(' ') || fromUser.username || 'Pengguna')
+        : 'Pengguna';
+      const reqUsername = fromUser && fromUser.username ? fromUser.username : '';
+
+      createGroupRequest(chat.id, chat.title || 'Grup Telegram', reqId, reqName, reqUsername, botIsAdmin);
+
+      const unameLabel = reqUsername ? `@${reqUsername}` : `ID: ${reqId}`;
+      const notifText = `📩 PERMINTAAN MASUKIN BOT KE GRUP\n\nGrup: ${chat.title || 'Grup Telegram'}\nID Grup: ${chat.id}\nPengaju: ${reqName} (${unameLabel})\nStatus Bot: ${botIsAdmin ? '✅ Sudah Admin' : '⚠️ Belum Admin'}\nWaktu: ${formatWib()}\n\nSetujui bot masuk & aktif di grup ini?`;
+
+      try {
+        await ctx.telegram.sendMessage(
+          OWNER_ID,
+          notifText,
+          Markup.inlineKeyboard([
+            [
+              Markup.button.callback('✅ Setuju', `approve_grp:${chat.id}:${reqId}`),
+              Markup.button.callback('❌ Tolak', `reject_grp:${chat.id}:${reqId}`)
+            ]
+          ])
+        );
+      } catch (err) {
+        console.error(`[${formatWib()}] Gagal kirim notif persetujuan ke owner:`, err.message);
+      }
+
+      if (!botIsAdmin) {
+        return ctx.reply('⚠️ Bot wajib dijadikan Admin grup dulu ya! Permintaan masukin bot sudah dikirim ke Owner Faiz (@istamina) untuk persetujuan.');
+      }
+      return ctx.reply('⏳ Bot sudah jadi Admin! Menunggu persetujuan Owner Faiz (@istamina) untuk aktif di grup ini.');
+    } catch (e) {
+      console.error(`[${formatWib()}] my_chat_member error:`, e.message);
+    }
+  });
+
+  bot.action(/^approve_grp:([^:]+):([^:]+)$/, async (ctx) => {
+    if (!isOwner(ctx)) {
+      return ctx.answerCbQuery('Khusus owner!', { show_alert: true });
+    }
+    const groupId = ctx.match[1];
+    const requesterId = ctx.match[2];
+
+    setGroupApproved(groupId, true);
+    updateGroupRequestStatus(groupId, 'approved');
+
+    let groupTitle = 'Grup Telegram';
+    let botIsAdmin = false;
+    try {
+      const ch = await ctx.telegram.getChat(groupId);
+      groupTitle = ch.title || groupTitle;
+      const me = ctx.botInfo || (await ctx.telegram.getMe());
+      const member = await ctx.telegram.getChatMember(groupId, me.id);
+      botIsAdmin = Boolean(member && (member.status === 'administrator' || member.status === 'creator'));
+    } catch (_) {}
+
+    await ctx.answerCbQuery('Permintaan disetujui!');
+    try {
+      await ctx.editMessageText(
+        `✅ PERMINTAAN DISETUJUI\n\nGrup: ${groupTitle}\nID Grup: ${groupId}\nStatus Bot: ${botIsAdmin ? 'Sudah Admin & Aktif' : 'Belum Admin'}\nWaktu: ${formatWib()}`
+      );
+    } catch (_) {}
+
+    try {
+      if (botIsAdmin) {
+        await ctx.telegram.sendMessage(groupId, '✅ Permintaan masukin bot disetujui oleh Owner Faiz (@istamina)! SPIDERIZ BOT sekarang aktif di grup ini. Ketik .menu untuk mulai.');
+      } else {
+        await ctx.telegram.sendMessage(groupId, '✅ Disetujui oleh Owner Faiz (@istamina)! Bot wajib dijadikan Admin grup dulu agar fitur aktif.');
+      }
+    } catch (_) {}
+
+    if (requesterId && requesterId !== '0') {
+      try {
+        await ctx.telegram.sendMessage(requesterId, `✅ Permintaan memasukkan SPIDERIZ BOT ke grup "${groupTitle}" telah DISETUJUI oleh Owner Faiz (@istamina)!`);
+      } catch (_) {}
+    }
+  });
+
+  bot.action(/^reject_grp:([^:]+):([^:]+)$/, async (ctx) => {
+    if (!isOwner(ctx)) {
+      return ctx.answerCbQuery('Khusus owner!', { show_alert: true });
+    }
+    const groupId = ctx.match[1];
+    const requesterId = ctx.match[2];
+
+    setGroupApproved(groupId, false);
+    updateGroupRequestStatus(groupId, 'rejected');
+
+    await ctx.answerCbQuery('Permintaan ditolak!');
+    try {
+      await ctx.editMessageText(`❌ PERMINTAAN DITOLAK\n\nID Grup: ${groupId}\nBot keluar dari grup tersebut.\nWaktu: ${formatWib()}`);
+    } catch (_) {}
+
+    if (requesterId && requesterId !== '0') {
+      try {
+        await ctx.telegram.sendMessage(requesterId, GROUP_REJECT_TEXT);
+      } catch (_) {}
+    }
+    try {
+      await ctx.telegram.sendMessage(groupId, GROUP_REJECT_TEXT);
+    } catch (_) {}
+    try {
+      await ctx.telegram.leaveChat(groupId);
+    } catch (_) {}
+  });
+
+  // Order Purchase Approval Flow (.buylimit / .buycoin)
+  bot.action(/^approve_order:(\d+)$/, async (ctx) => {
+    if (!isOwner(ctx)) {
+      return ctx.answerCbQuery('Khusus owner!', { show_alert: true });
+    }
+    const orderId = Number(ctx.match[1]);
+    const order = getOrder(orderId);
+    if (!order) {
+      return ctx.answerCbQuery('Pesanan tidak ditemukan.', { show_alert: true });
+    }
+    if (order.status !== 'pending') {
+      return ctx.answerCbQuery(`Pesanan sudah berstatus: ${order.status}`, { show_alert: true });
+    }
+
+    let nextTotal = 0;
+    let buyerMsg = '';
+    if (order.item_type === 'limit') {
+      nextTotal = addLimit(order.user_id, order.amount);
+      buyerMsg = `hore ada kiriman limit dari owner faiz (@istamina), limit kamu bertambah ${order.amount} dan total limit kamu saat ini ${nextTotal}`;
+    } else {
+      nextTotal = addCoinDirect(order.user_id, order.amount);
+      buyerMsg = `hore ada kiriman coin dari owner faiz (@istamina), coin kamu bertambah ${order.amount} dan total coin kamu saat ini ${nextTotal}`;
+    }
+
+    updateOrderStatus(order.id, 'approved');
+    await ctx.answerCbQuery('Pesanan dikonfirmasi & otomatis terkirim!');
+
+    const buyerLabel = order.username ? `@${order.username}` : `${order.user_name} (ID: ${order.user_id})`;
+    try {
+      await ctx.editMessageText(
+        `✅ ORDER #${order.id} DIKONFIRMASI\n\nPembeli: ${order.user_name} (${buyerLabel})\nItem: ${order.amount} ${order.item_type.toUpperCase()}\nHarga: ${order.price}p\nTotal Baru Pembeli: ${nextTotal} ${order.item_type}\nWaktu: ${formatWib()}`
+      );
+    } catch (_) {}
+
+    try {
+      await ctx.telegram.sendMessage(order.user_id, buyerMsg);
+    } catch (_) {}
+  });
+
+  bot.action(/^reject_order:(\d+)$/, async (ctx) => {
+    if (!isOwner(ctx)) {
+      return ctx.answerCbQuery('Khusus owner!', { show_alert: true });
+    }
+    const orderId = Number(ctx.match[1]);
+    const order = getOrder(orderId);
+    if (!order) {
+      return ctx.answerCbQuery('Pesanan tidak ditemukan.', { show_alert: true });
+    }
+    if (order.status !== 'pending') {
+      return ctx.answerCbQuery(`Pesanan sudah berstatus: ${order.status}`, { show_alert: true });
+    }
+
+    updateOrderStatus(order.id, 'rejected');
+    await ctx.answerCbQuery('Pesanan ditolak.');
+
+    const buyerLabel = order.username ? `@${order.username}` : `${order.user_name} (ID: ${order.user_id})`;
+    try {
+      await ctx.editMessageText(
+        `❌ ORDER #${order.id} DITOLAK\n\nPembeli: ${order.user_name} (${buyerLabel})\nItem: ${order.amount} ${order.item_type.toUpperCase()}\nHarga: ${order.price}p\nWaktu: ${formatWib()}`
+      );
+    } catch (_) {}
+
+    try {
+      await ctx.telegram.sendMessage(
+        order.user_id,
+        `❌ Maaf, pesanan #${order.id} (${order.amount} ${order.item_type} - ${order.price}p) ditolak oleh Owner Faiz (@istamina).`
+      );
+    } catch (_) {}
   });
 
   bot.on('new_chat_members', async (ctx) => {
@@ -745,6 +998,15 @@ if (bot) {
 
     const caption = (ctx.message.caption || '').trim().toLowerCase();
     if (caption === '.stiker' || caption === '.sticker') {
+      if (isGroupChat(ctx) && !isOwner(ctx)) {
+        const grp = getGroup(ctx.chat.id, ctx.chat.title);
+        if (grp.is_approved !== 1) {
+          return ctx.reply('⏳ Grup ini belum mendapat persetujuan Owner Faiz (@istamina).');
+        }
+        if (!(await isBotAdminInGroup(ctx))) {
+          return ctx.reply('⚠️ Bot wajib dijadikan Admin grup dulu agar bisa digunakan di grup ini!');
+        }
+      }
       const limitCheck = useLimit(ctx.from.id, 1);
       if (!limitCheck.ok) {
         return ctx.reply(LIMIT_EXHAUSTED_TEXT);
@@ -764,6 +1026,9 @@ if (bot) {
     }
 
     if (!isGroupChat(ctx)) {
+      if (isPrivateBotBlocked(ctx)) {
+        return ctx.reply(PRIVATE_BOT_BLOCKED_TEXT);
+      }
       const anon = getAnonymousSession(ctx.from.id);
       if (anon && anon.status === 'paired' && anon.partner_id) {
         const largest = ctx.message.photo[ctx.message.photo.length - 1];
@@ -784,6 +1049,9 @@ if (bot) {
         return;
       }
     } else {
+      if (isPrivateBotBlocked(ctx)) {
+        return ctx.reply(PRIVATE_BOT_BLOCKED_TEXT);
+      }
       const anon = getAnonymousSession(ctx.from.id);
       if (anon && anon.status === 'paired' && anon.partner_id) {
         return ctx.telegram.sendSticker(anon.partner_id, ctx.message.sticker.file_id);
@@ -803,6 +1071,9 @@ if (bot) {
         return;
       }
     } else {
+      if (isPrivateBotBlocked(ctx)) {
+        return ctx.reply(PRIVATE_BOT_BLOCKED_TEXT);
+      }
       const anon = getAnonymousSession(ctx.from.id);
       if (anon && anon.status === 'paired' && anon.partner_id) {
         return ctx.telegram.sendVideo(anon.partner_id, ctx.message.video.file_id, { caption: ctx.message.caption || '' });
@@ -814,6 +1085,10 @@ if (bot) {
   bot.on('text', async (ctx) => {
     const text = (ctx.message.text || '').trim();
     if (!text) return;
+
+    if (isPrivateBotBlocked(ctx)) {
+      return ctx.reply(PRIVATE_BOT_BLOCKED_TEXT);
+    }
 
     // 1. PRIORITY HANDLER: "bot" (Group & Private, checks OWNER_ID first)
     if (text.toLowerCase().trim() === 'bot') {
@@ -901,6 +1176,17 @@ if (bot) {
       const argsText = spaceIdx === -1 ? '' : rawBody.slice(spaceIdx + 1).trim();
       const args = argsText ? argsText.split(/\s+/) : [];
 
+      // Group guard: must be approved by Owner Faiz AND bot must be group admin
+      if (isGroupChat(ctx) && !isOwner(ctx)) {
+        const grp = getGroup(ctx.chat.id, ctx.chat.title);
+        if (grp.is_approved !== 1) {
+          return ctx.reply('⏳ Grup ini belum mendapat persetujuan Owner Faiz (@istamina).');
+        }
+        if (!(await isBotAdminInGroup(ctx))) {
+          return ctx.reply('⚠️ Bot wajib dijadikan Admin grup dulu agar bisa digunakan di grup ini!');
+        }
+      }
+
       if (cmd !== 'nyerah') {
         addCoin(ctx.from.id, 1);
       }
@@ -917,6 +1203,7 @@ if (bot) {
         if (sub === 'fun') return ctx.reply(MENU_FUN);
         if (sub === 'stiker') return ctx.reply(MENU_STIKER);
         if (sub === 'anonymous' || sub === 'anon') return ctx.reply(MENU_ANONYMOUS);
+        if (sub === 'random') return ctx.reply(MENU_RANDOM);
         if (sub === 'ai') return ctx.reply(MENU_AI);
         if (sub === 'owner') return ctx.reply(MENU_OWNER);
         return ctx.reply(getMainMenu(freshUser, isOwner(ctx)));
@@ -927,6 +1214,7 @@ if (bot) {
       if (cmd === 'menufun') return ctx.reply(MENU_FUN);
       if (cmd === 'menustiker') return ctx.reply(MENU_STIKER);
       if (cmd === 'menuanonymous' || cmd === 'menuanon') return ctx.reply(MENU_ANONYMOUS);
+      if (cmd === 'menurandom') return ctx.reply(MENU_RANDOM);
       if (cmd === 'menuai') return ctx.reply(MENU_AI);
       if (cmd === 'menuowner') return ctx.reply(MENU_OWNER);
 
@@ -952,33 +1240,195 @@ if (bot) {
 
       // --- .me ---
       if (cmd === 'me') {
-        const caption = formatMeText(freshUser, isOwner(ctx));
+        let postinganCount = Number(freshUser.total_postingan || 0);
+        let giftCount = Number(freshUser.total_gift || 0);
+        let bestPhotoId = null;
+
         try {
           const photos = await ctx.telegram.getUserProfilePhotos(ctx.from.id, 0, 1);
+          postinganCount = Number(photos && photos.total_count ? photos.total_count : 0);
           if (photos && photos.total_count > 0 && photos.photos[0] && photos.photos[0].length > 0) {
-            const bestPhoto = photos.photos[0][photos.photos[0].length - 1];
-            return await ctx.replyWithPhoto(bestPhoto.file_id, { caption });
+            bestPhotoId = photos.photos[0][photos.photos[0].length - 1].file_id;
           }
         } catch (_) {}
+
+        try {
+          const ownedGifts = await ctx.telegram.callApi('getUserGifts', { user_id: Number(ctx.from.id) });
+          if (ownedGifts && typeof ownedGifts.total_count === 'number') {
+            giftCount = ownedGifts.total_count;
+          } else if (ownedGifts && Array.isArray(ownedGifts.gifts)) {
+            giftCount = ownedGifts.gifts.length;
+          }
+        } catch (_) {}
+
+        db.prepare('UPDATE users SET total_postingan = ?, total_gift = ? WHERE id = ?')
+          .run(postinganCount, giftCount, String(ctx.from.id));
+
+        const caption = formatMeText(freshUser, isOwner(ctx), {
+          postingan: postinganCount,
+          gift: giftCount
+        });
+
+        if (bestPhotoId) {
+          try {
+            return await ctx.replyWithPhoto(bestPhotoId, { caption });
+          } catch (_) {}
+        }
         return ctx.reply(caption);
       }
 
+      // --- MENU RANDOM: .buylimit & .buycoin ---
+      if (cmd === 'buylimit' || cmd === 'buycoin') {
+        const itemType = cmd === 'buylimit' ? 'limit' : 'coin';
+        const amount = parseInt(args[0] || '', 10);
+        if (!amount || Number.isNaN(amount) || amount < 100 || amount > 1000 || amount % 100 !== 0) {
+          return ctx.reply(
+            `🛒 BELI ${itemType.toUpperCase()} SPIDERIZ BOT\n\n` +
+            `Masukkan kelipatan 100 (minimal 100, maksimal 1000).\n` +
+            `Daftar Harga:\n` +
+            `• 100 = 200p\n• 200 = 300p\n• 300 = 400p\n• 400 = 500p\n• 500 = 600p\n` +
+            `• 600 = 700p\n• 700 = 800p\n• 800 = 900p\n• 900 = 1000p\n• 1000 = 1100p\n\n` +
+            `Contoh: .${cmd} 100`
+          );
+        }
+
+        const price = amount + 100;
+        const order = createOrder(
+          ctx.from.id,
+          freshUser.name,
+          freshUser.push_name || '',
+          itemType,
+          amount,
+          price
+        );
+
+        const buyerLabel = freshUser.push_name ? `@${freshUser.push_name}` : `${freshUser.name} (ID: ${ctx.from.id})`;
+        try {
+          await ctx.telegram.sendMessage(
+            OWNER_ID,
+            `🛒 PESANAN BARU #${order.id}\n\n` +
+            `Pembeli: ${freshUser.name} (${buyerLabel})\n` +
+            `ID Telegram: ${ctx.from.id}\n` +
+            `Item: ${amount} ${itemType.toUpperCase()}\n` +
+            `Total Harga: ${price}p\n` +
+            `Waktu: ${formatWib()}\n\n` +
+            `Klik Konfirmasi setelah pembayaran diterima untuk otomatis mengirim ${itemType} ke akun pembeli.`,
+            Markup.inlineKeyboard([
+              [
+                Markup.button.callback('✅ Konfirmasi & Kirim', `approve_order:${order.id}`),
+                Markup.button.callback('❌ Tolak', `reject_order:${order.id}`)
+              ]
+            ])
+          );
+        } catch (err) {
+          console.error(`[${formatWib()}] Gagal kirim notif order ke owner:`, err.message);
+        }
+
+        return ctx.reply(
+          `🧾 PESANAN #${order.id} DIBUAT\n\n` +
+          `Item: ${amount} ${itemType.toUpperCase()}\n` +
+          `Total Bayar: ${price}p\n` +
+          `Tujuan Akun: ${buyerLabel}\n\n` +
+          `Silakan lakukan pembayaran ke Owner Faiz (@istamina). Setelah Owner Faiz mengkonfirmasi, ${amount} ${itemType} akan otomatis masuk ke akun kamu dan bot akan mengirim notifikasi!`
+        );
+      }
+
+      // --- TRANSFER LIMIT & COIN (.tflimit & .tfcoin) ---
+      if (cmd === 'tflimit' || cmd === 'tfcoin') {
+        const isLimit = cmd === 'tflimit';
+        const labelType = isLimit ? 'limit' : 'coin';
+
+        const tokens = argsText ? argsText.split(/\s+/) : [];
+        let amount = 0;
+        let targetArgsText = argsText;
+        for (let i = tokens.length - 1; i >= 0; i--) {
+          if (/^\d+$/.test(tokens[i])) {
+            amount = Number(tokens[i]);
+            const cloned = tokens.slice();
+            cloned.splice(i, 1);
+            targetArgsText = cloned.join(' ');
+            break;
+          }
+        }
+
+        const target = await findGroupTargetUser(ctx, targetArgsText);
+        if (!target || !amount || amount <= 0) {
+          return ctx.reply(`Contoh: .${cmd} @username 50 atau reply chat user dengan .${cmd} 50`);
+        }
+
+        if (!isOwner(ctx)) {
+          if (String(target.id) === String(ctx.from.id)) {
+            return ctx.reply(`Tidak bisa transfer ${labelType} ke diri sendiri!`);
+          }
+          const senderCurrent = isLimit ? Number(freshUser.limit_count ?? 0) : Number(freshUser.coin ?? 0);
+          if (senderCurrent < amount) {
+            return ctx.reply(`Maaf ${labelType} kamu tidak cukup! (${labelType} kamu saat ini: ${senderCurrent})`);
+          }
+          if (isLimit) {
+            db.prepare('UPDATE users SET limit_count = limit_count - ? WHERE id = ?').run(amount, String(ctx.from.id));
+          } else {
+            db.prepare('UPDATE users SET coin = coin - ? WHERE id = ?').run(amount, String(ctx.from.id));
+          }
+        }
+
+        const nextTotal = isLimit ? addLimit(target.id, amount) : addCoinDirect(target.id, amount);
+
+        const senderTag = isOwner(ctx)
+          ? 'owner faiz (@istamina)'
+          : (freshUser.push_name ? `@${freshUser.push_name}` : (freshUser.name || `ID:${ctx.from.id}`));
+
+        const notifText = `hore ada kiriman ${labelType} dari ${senderTag}, ${labelType} kamu bertambah ${amount} dan total ${labelType} kamu saat ini ${nextTotal}`;
+
+        let notifSent = false;
+        try {
+          await ctx.telegram.sendMessage(target.id, notifText);
+          notifSent = true;
+        } catch (_) {}
+
+        const targetUname = target.push_name ? `@${target.push_name}` : displayNameWithOwner(target);
+        return ctx.reply(
+          `✅ Berhasil kirim +${amount} ${labelType} ke ${targetUname}!\n` +
+          `Total ${labelType} penerima sekarang: ${nextTotal} ${labelType}\n` +
+          (notifSent ? '📩 Notifikasi sudah dikirim ke chat pribadi penerima.' : 'ℹ️ Penerima belum pernah memulai chat pribadi dengan bot, namun saldo tetap sudah otomatis masuk.')
+        );
+      }
+
       // --- OWNER COMMANDS ---
-      if (['broadcastbot', 'broadcastgrup', 'leaderboarduser', 'leaderboardgrup', 'tflimit'].includes(cmd)) {
+      if ([
+        'broadcastbot', 'broadcastgrup', 'leaderboarduser', 'leaderboardgrup',
+        'leaderboardlimit', 'leaderboardcoin', 'pribadibot', 'publicbot', 'delete', 'del'
+      ].includes(cmd)) {
         if (!isOwner(ctx)) {
           return ctx.reply('Khusus owner!');
         }
 
-        if (cmd === 'tflimit') {
-          const target = await findGroupTargetUser(ctx, argsText);
-          const numbers = argsText.match(/\b\d+\b/g) || [];
-          const amount = numbers.length > 0 ? Number(numbers[numbers.length - 1]) : 0;
+        if (cmd === 'pribadibot') {
+          setSetting('private_bot_mode', '1');
+          return ctx.reply('🔒 Mode pribadi AKTIF! Chat pribadi bot sekarang hanya bisa digunakan oleh Owner Faiz (@istamina).');
+        }
 
-          if (!target || !amount || amount <= 0) {
-            return ctx.reply('Contoh: .tflimit @user 50 atau reply pesan user dengan .tflimit 50');
+        if (cmd === 'publicbot') {
+          setSetting('private_bot_mode', '0');
+          return ctx.reply('🌐 Mode publik AKTIF! Semua user sekarang bisa menggunakan bot kembali di chat pribadi.');
+        }
+
+        if (cmd === 'delete' || cmd === 'del') {
+          if (!isGroupChat(ctx)) {
+            return ctx.reply('Perintah .delete hanya bisa dipakai di dalam grup.');
           }
-          const nextLimit = addLimit(target.id, amount);
-          return ctx.reply(`✅ Berhasil transfer +${amount} limit ke ${displayNameWithOwner(target)}!\nTotal limit sekarang: ${nextLimit} limit`);
+          const reply = ctx.message.reply_to_message;
+          if (!reply) {
+            return ctx.reply('Reply chat anggota grup yang ingin dihapus dengan .delete');
+          }
+          try {
+            await ctx.telegram.deleteMessage(ctx.chat.id, reply.message_id);
+          } catch (_) {
+            return ctx.reply('Gagal menghapus chat. Pastikan bot sudah menjadi Admin grup dengan izin hapus pesan.');
+          }
+          try {
+            await ctx.deleteMessage();
+          } catch (_) {}
+          return;
         }
 
         if (cmd === 'broadcastbot') {
@@ -1022,10 +1472,32 @@ if (bot) {
           if (top.length === 0) return ctx.reply('Belum ada data user.');
           const rows = top.map((u, idx) => {
             const isOwn = String(u.id) === OWNER_ID || u.is_owner === 1;
-            const label = isOwn ? 'Faiz 👑 [OWNER]' : (u.name || 'Pengguna');
-            return `${idx + 1}. ${label} - ${u.coin} COIN - Lv ${u.level}`;
+            if (isOwn) {
+              return `${idx + 1}. Faiz 👑 [OWNER] - Unlimited COIN - Unlimited Limit`;
+            }
+            return `${idx + 1}. ${u.name || 'Pengguna'} - ${u.coin} COIN - Lv ${u.level}`;
           });
           return ctx.reply(`LEADERBOARD USER SPIDERIZ BOT\n\n${rows.join('\n')}`);
+        }
+
+        if (cmd === 'leaderboardlimit') {
+          const top = getTopLimitUsers(20);
+          if (top.length === 0) return ctx.reply('Belum ada data member.');
+          const rows = top.map((u, idx) => {
+            const uname = u.push_name ? ` (@${u.push_name})` : '';
+            return `${idx + 1}. ${u.name || 'Pengguna'}${uname} - ${Number(u.limit_count ?? 0)} limit`;
+          });
+          return ctx.reply(`LEADERBOARD LIMIT SPIDERIZ BOT\n\n${rows.join('\n')}`);
+        }
+
+        if (cmd === 'leaderboardcoin') {
+          const top = getTopCoinUsers(20);
+          if (top.length === 0) return ctx.reply('Belum ada data member.');
+          const rows = top.map((u, idx) => {
+            const uname = u.push_name ? ` (@${u.push_name})` : '';
+            return `${idx + 1}. ${u.name || 'Pengguna'}${uname} - ${Number(u.coin ?? 0)} coin - Lv ${u.level}`;
+          });
+          return ctx.reply(`LEADERBOARD COIN SPIDERIZ BOT\n\n${rows.join('\n')}`);
         }
 
         if (cmd === 'leaderboardgrup') {
@@ -1807,7 +2279,13 @@ if (bot) {
       }
     }
 
-    // 6. Non-command text fallback: Exact Welcome Message
+    // 6. Non-command text fallback: Exact Welcome Message (skip in unapproved/non-admin groups)
+    if (isGroupChat(ctx)) {
+      const grp = getGroup(ctx.chat.id, ctx.chat.title);
+      if (grp.is_approved !== 1 || !(await isBotAdminInGroup(ctx))) {
+        return;
+      }
+    }
     return ctx.reply(WELCOME_TEXT);
   });
 

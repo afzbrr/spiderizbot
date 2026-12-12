@@ -76,8 +76,8 @@
                 ${ownerTag}
               </div>
             </td>
-            <td class="num mono">Lv ${u.level}</td>
-            <td class="num mono">${Number(u.coin || 0).toLocaleString('id-ID')} COIN</td>
+            <td class="num mono">${u.isOwner ? 'Unlimited' : `Lv ${u.level}`}</td>
+            <td class="num mono">${u.isOwner ? 'Unlimited COIN' : `${Number(u.coin || 0).toLocaleString('id-ID')} COIN`}</td>
           </tr>
         `;
       })
