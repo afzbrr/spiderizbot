@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="id" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SPIDERIZ BOT — Dashboard Bot Telegram</title>
+  <meta name="description" content="Dashboard SPIDERIZ BOT (@spideriz_bot) oleh Faiz @istamina. Pantau status bot, waktu WIB, cara pakai, Leaderboard User, dan Leaderboard Grup." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="#overview" class="brand">SPIDERIZ BOT</a>
+      <nav class="nav-links" aria-label="Navigasi utama">
+        <a href="#overview">Ringkasan</a>
+        <a href="#leaderboard-user">Leaderboard User</a>
+        <a href="#leaderboard-grup">Leaderboard Grup</a>
+        <a href="#cara-pakai">Cara Pakai</a>
+      </nav>
+      <div class="topbar-actions">
+        <button id="copyGithubBtn" type="button" class="btn-primary">
+          Copy Link GitHub
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section id="overview" class="hero-panel">
+      <div class="hero-main">
+        <div class="hero-meta">
+          <span id="botStatusLabel" class="status-text">Memuat status...</span>
+          <span aria-hidden="true">·</span>
+          <span>@spideriz_bot</span>
+          <span aria-hidden="true">·</span>
+          <span>100% Gratis</span>
+        </div>
+        <h1 class="hero-title">SPIDERIZ BOT</h1>
+        <p class="hero-desc">
+          Bot Telegram grup iseng berbasis SQLite lokal dengan sistem Coin, Game Interaktif, Downloader tanpa watermark, Stiker WM otomatis, Anonymous Chat, dan Gemini AI.
+        </p>
+        <div class="owner-row">
+          <span class="owner-label">Owner</span>
+          <span class="owner-value">Faiz @istamina (ID <span class="mono">6189849073</span>)</span>
+          <span class="owner-badge">OWNER</span>
+        </div>
+      </div>
+
+      <div class="clock-panel">
+        <div class="clock-label">Waktu Server (WIB · Asia/Jakarta)</div>
+        <div id="wibClock" class="clock-time mono">--:--:-- WIB</div>
+        <div id="wibDate" class="clock-date">Memuat tanggal WIB...</div>
+        <div class="bot-identity-row">
+          <span>Nama Bot: <strong id="botNameVal">SPIDERIZ BOT</strong></span>
+          <span>Username: <strong id="botUsernameVal" class="mono">@spideriz_bot</strong></span>
+        </div>
+      </div>
+    </section>
+
+    <section class="kpi-grid" aria-label="Statistik utama">
+      <div class="kpi-cell">
+        <div class="kpi-label">Status Bot</div>
+        <div id="statStatus" class="kpi-value">Memeriksa...</div>
+        <div class="kpi-sub">Polling 24/7 + Drop Pending Updates</div>
+      </div>
+      <div class="kpi-cell">
+        <div class="kpi-label">Total User</div>
+        <div id="statUsers" class="kpi-value mono">0</div>
+        <div class="kpi-sub">Tercatat otomatis di SQLite</div>
+      </div>
+      <div class="kpi-cell">
+        <div class="kpi-label">Total Grup</div>
+        <div id="statGroups" class="kpi-value mono">0</div>
+        <div class="kpi-sub">Aktif bermain &amp; proteksi grup</div>
+      </div>
+      <div class="kpi-cell">
+        <div class="kpi-label">Total Coin Beredar</div>
+        <div id="statCoins" class="kpi-value mono">0</div>
+        <div class="kpi-sub">+1 Coin/command · +50 Coin/menang</div>
+      </div>
+    </section>
+
+    <section id="cara-pakai" class="guide-panel">
+      <div class="section-header">
+        <div>
+          <h2>Cara Pakai Bot</h2>
+          <p class="section-sub">User tidak perlu mengisi token atau pengaturan apapun. Cukup langsung chat bot di Telegram.</p>
+        </div>
+        <a href="https://t.me/spideriz_bot" target="_blank" rel="noopener noreferrer" class="btn-secondary">
+          Buka @spideriz_bot
+        </a>
+      </div>
+      <div class="steps-grid">
+        <div class="step-item">
+          <div class="step-num mono">01</div>
+          <div class="step-title">Cari @spideriz_bot di Telegram</div>
+          <p class="step-desc">Buka aplikasi Telegram lalu cari username <span class="mono">@spideriz_bot</span> atau masukkan ke grup tongkronganmu.</p>
+        </div>
+        <div class="step-item">
+          <div class="step-num mono">02</div>
+          <div class="step-title">Klik Start atau Ketik .menu</div>
+          <p class="step-desc">Ketik <span class="mono">/start</span> untuk sambutan awal, lalu ketik <span class="mono">.menu</span> untuk melihat semua kategori perintah.</p>
+        </div>
+        <div class="step-item">
+          <div class="step-num mono">03</div>
+          <div class="step-title">Mainkan Game &amp; Kumpulkan Coin</div>
+          <p class="step-desc">Semua fitur 100% gratis tanpa VIP atau limit. Naikkan level otomatis setiap <span class="mono">coin &ge; level * 100</span>.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="leaderboards-grid">
+      <div id="leaderboard-user" class="board-panel">
+        <div class="board-header">
+          <div>
+            <h2>Leaderboard User</h2>
+            <p class="section-sub">Peringkat user berdasarkan jumlah COIN terbanyak</p>
+          </div>
+          <div class="board-controls">
+            <input id="searchUserInput" type="search" class="search-input" placeholder="Cari nama user..." aria-label="Cari nama user" />
+            <button id="refreshBtn" type="button" class="btn-secondary">Refresh</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Nama User</th>
+                <th class="num">Level</th>
+                <th class="num">Coin</th>
+              </tr>
+            </thead>
+            <tbody id="userLeaderboardBody">
+              <tr>
+                <td colspan="4" class="empty-cell">Memuat leaderboard user...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="leaderboard-grup" class="board-panel">
+        <div class="board-header">
+          <div>
+            <h2>Leaderboard Grup</h2>
+            <p class="section-sub">Daftar grup aktif beserta link undangan dan jumlah member</p>
+          </div>
+        </div>
+        <div id="groupLeaderboardList" class="group-list">
+          <div class="empty-cell">Memuat leaderboard grup...</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <span>SPIDERIZ BOT · Dibuat oleh Faiz (@istamina)</span>
+      <span id="footerSync">Sinkronisasi data otomatis tiap 30 detik</span>
+    </div>
+  </footer>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="/script.js"></script>
+</body>
+</html>

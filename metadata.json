@@ -1,0 +1,6 @@
+{
+  "name": "SPIDERIZ BOT",
+  "description": "Bot Telegram Grup Iseng 100% Gratis dengan SQLite lokal, sistem Coin, Game, Downloader, Stiker WM, AI Gemini, Anonymous Chat, dan Web Dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
