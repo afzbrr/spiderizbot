@@ -3,6 +3,8 @@ const Database = require('better-sqlite3');
 
 const OWNER_ID = String(process.env.OWNER_ID || '6189849073');
 const DB_PATH = path.join(__dirname, '..', 'spideriz.db');
+const DAILY_LIMIT = 100;
+const LIMIT_RESET_MS = 24 * 60 * 60 * 1000;
 
 const db = new Database(DB_PATH);
 db.pragma('journal_mode = WAL');
@@ -16,6 +18,8 @@ function initDb() {
       push_name TEXT,
       coin INTEGER DEFAULT 50,
       level INTEGER DEFAULT 1,
+      limit_count INTEGER DEFAULT 100,
+      limit_reset_at INTEGER DEFAULT 0,
       afk_reason TEXT,
       is_banned INTEGER DEFAULT 0,
       total_postingan INTEGER DEFAULT 0,
@@ -151,7 +155,6 @@ function initDb() {
     );
   `);
 
-  // Safe column migrations in case an older spideriz.db exists
   const ensureColumn = (table, col, def) => {
     const cols = db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name);
     if (!cols.includes(col)) {
@@ -160,16 +163,17 @@ function initDb() {
   };
   ensureColumn('users', 'wm_pack', "TEXT DEFAULT 'SPIDERIZ BOT ON TELEGRAM @spideriz_bot'");
   ensureColumn('users', 'wm_author', "TEXT DEFAULT 'faiz @istamina'");
+  ensureColumn('users', 'limit_count', 'INTEGER DEFAULT 100');
+  ensureColumn('users', 'limit_reset_at', 'INTEGER DEFAULT 0');
   ensureColumn('groups', 'link', 'TEXT');
   ensureColumn('groups', 'member_count', 'INTEGER DEFAULT 0');
   ensureColumn('hbd', 'last_wished_year', 'INTEGER DEFAULT 0');
 
-  // Ensure owner record exists
   const now = Date.now();
   db.prepare(`
-    INSERT OR IGNORE INTO users (id, name, push_name, coin, level, is_owner, created_at)
-    VALUES (?, 'Faiz', 'istamina', 50, 1, 1, ?)
-  `).run(OWNER_ID, now);
+    INSERT OR IGNORE INTO users (id, name, push_name, coin, level, limit_count, limit_reset_at, is_owner, created_at)
+    VALUES (?, 'Faiz', 'istamina', 50, 1, 100, ?, 1, ?)
+  `).run(OWNER_ID, now, now);
 
   db.prepare(`
     UPDATE users SET is_owner = 1, name = 'Faiz' WHERE id = ?
@@ -229,9 +233,9 @@ function getUser(id, profile = {}) {
 
   if (!user) {
     db.prepare(`
-      INSERT INTO users (id, name, push_name, coin, level, is_owner, created_at)
-      VALUES (?, ?, ?, 50, 1, ?, ?)
-    `).run(uid, incomingName, incomingPushName, isOwnerUser ? 1 : 0, now);
+      INSERT INTO users (id, name, push_name, coin, level, limit_count, limit_reset_at, is_owner, created_at)
+      VALUES (?, ?, ?, 50, 1, ?, ?, ?, ?)
+    `).run(uid, incomingName, incomingPushName, DAILY_LIMIT, now, isOwnerUser ? 1 : 0, now);
     user = db.prepare('SELECT * FROM users WHERE id = ?').get(uid);
   } else {
     const nextName = isOwnerUser ? 'Faiz' : (incomingName !== 'Pengguna' ? incomingName : user.name);
@@ -240,6 +244,19 @@ function getUser(id, profile = {}) {
     if (nextName !== user.name || nextPush !== user.push_name || nextOwner !== user.is_owner) {
       db.prepare('UPDATE users SET name = ?, push_name = ?, is_owner = ? WHERE id = ?')
         .run(nextName, nextPush, nextOwner, uid);
+      user = db.prepare('SELECT * FROM users WHERE id = ?').get(uid);
+    }
+
+    // Check 24-hour limit reset
+    const lastReset = Number(user.limit_reset_at || 0);
+    if (!lastReset) {
+      db.prepare('UPDATE users SET limit_reset_at = ?, limit_count = COALESCE(limit_count, 100) WHERE id = ?')
+        .run(now, uid);
+      user = db.prepare('SELECT * FROM users WHERE id = ?').get(uid);
+    } else if (now - lastReset >= LIMIT_RESET_MS) {
+      const nextLimit = Math.max(Number(user.limit_count || 0), DAILY_LIMIT);
+      db.prepare('UPDATE users SET limit_count = ?, limit_reset_at = ? WHERE id = ?')
+        .run(nextLimit, now, uid);
       user = db.prepare('SELECT * FROM users WHERE id = ?').get(uid);
     }
   }
@@ -262,8 +279,27 @@ function addCoin(userId, amount = 1) {
   return { coin: newCoin, level: newLevel, leveledUp };
 }
 
-function useLimit() {
-  return true;
+function useLimit(userId, amount = 1) {
+  const uid = String(userId);
+  const user = getUser(uid);
+  if (uid === OWNER_ID || user.is_owner === 1) {
+    return { ok: true, remaining: Number(user.limit_count ?? DAILY_LIMIT) };
+  }
+  const current = Number(user.limit_count ?? DAILY_LIMIT);
+  if (current < amount) {
+    return { ok: false, remaining: current };
+  }
+  const next = current - amount;
+  db.prepare('UPDATE users SET limit_count = ? WHERE id = ?').run(next, uid);
+  return { ok: true, remaining: next };
+}
+
+function addLimit(userId, amount) {
+  const uid = String(userId);
+  const user = getUser(uid);
+  const next = Math.max(0, Number(user.limit_count ?? 0) + Number(amount));
+  db.prepare('UPDATE users SET limit_count = ? WHERE id = ?').run(next, uid);
+  return next;
 }
 
 function incrementPostingan(userId, profile = {}) {
@@ -387,11 +423,13 @@ function setSetting(key, value) {
 module.exports = {
   db,
   OWNER_ID,
+  DAILY_LIMIT,
   getWibParts,
   formatWib,
   getUser,
   addCoin,
   useLimit,
+  addLimit,
   incrementPostingan,
   setUserAfk,
   clearUserAfk,

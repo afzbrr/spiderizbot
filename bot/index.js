@@ -18,6 +18,7 @@ const {
   getUser,
   addCoin,
   useLimit,
+  addLimit,
   incrementPostingan,
   setUserAfk,
   clearUserAfk,
@@ -35,6 +36,8 @@ const {
 
 const {
   WELCOME_TEXT,
+  LIMIT_EXHAUSTED_TEXT,
+  formatMeText,
   getMainMenu,
   MENU_DOWNLOAD,
   MENU_GAME,
@@ -47,11 +50,11 @@ const {
 } = require('./menus');
 
 const {
-  OTHER_GAME_COMMANDS,
+  ALL_PLAYABLE_GAMES,
   getActiveGame,
   startGameSession,
   clearGameSession,
-  isCorrectAnswer,
+  evaluateGameInput,
   getTruthOrDare
 } = require('./games');
 
@@ -65,7 +68,6 @@ const START_TIME = Date.now();
 let botOnline = false;
 let botUsername = '@spideriz_bot';
 
-// Global error handlers for 24/7 stability
 process.on('uncaughtException', (err) => {
   console.error(`[${formatWib()}] Uncaught Exception:`, err && err.stack ? err.stack : err);
 });
@@ -121,7 +123,7 @@ function getGeminiClient() {
   });
 }
 
-// Build WebP EXIF metadata chunk so sticker watermark is embedded in file
+// WebP EXIF watermark injection ("SPIDERIZ BOT ON TELEGRAM @spideriz_bot")
 function buildStickerExif(packName, authorName) {
   const json = JSON.stringify({
     'sticker-pack-id': 'com.spideriz.bot.telegram',
@@ -137,19 +139,6 @@ function buildStickerExif(packName, authorName) {
   const jsonBuf = Buffer.from(json, 'utf8');
   exifAttr.writeUInt32LE(jsonBuf.length, 14);
   return Buffer.concat([exifAttr, jsonBuf]);
-}
-
-async function applyStickerWatermark(webpBuffer, packName = DEFAULT_WM, authorName = 'faiz @istamina') {
-  try {
-    const exifData = buildStickerExif(packName, authorName);
-    const img = sharp(webpBuffer, { animated: true });
-    // Attach EXIF metadata via sharp when supported, or inject RIFF EXIF chunk cleanly
-    const out = await img.webp({ quality: 85 }).withMetadata({ exif: { IFD0: { ImageDescription: packName, Artist: authorName } } }).toBuffer();
-    // Also append proper WhatsApp/Telegram RIFF EXIF chunk
-    return injectWebpExifChunk(out, exifData);
-  } catch (_) {
-    return webpBuffer;
-  }
 }
 
 function injectWebpExifChunk(webpBuf, exifPayload) {
@@ -170,97 +159,125 @@ function injectWebpExifChunk(webpBuf, exifPayload) {
   }
 }
 
-function wrapTextLines(text, maxChars = 18) {
+async function applyStickerWatermark(webpBuffer, packName = DEFAULT_WM, authorName = 'faiz @istamina') {
+  try {
+    const exifData = buildStickerExif(packName, authorName);
+    return injectWebpExifChunk(webpBuffer, exifData);
+  } catch (_) {
+    return webpBuffer;
+  }
+}
+
+function wrapTextLines(text, maxChars = 18, maxLines = 8) {
   const words = String(text || '').trim().split(/\s+/);
   const lines = [];
   let current = '';
   for (const w of words) {
+    if (w.length > maxChars) {
+      if (current) {
+        lines.push(current);
+        current = '';
+      }
+      for (let i = 0; i < w.length; i += maxChars) {
+        lines.push(w.slice(i, i + maxChars));
+      }
+      continue;
+    }
     if ((current + ' ' + w).trim().length <= maxChars) {
       current = (current + ' ' + w).trim();
     } else {
       if (current) lines.push(current);
-      current = w.slice(0, maxChars);
+      current = w;
     }
   }
   if (current) lines.push(current);
-  return lines.slice(0, 6);
+  return lines.slice(0, maxLines);
 }
 
-async function createBratSticker(text, user, isGreen = false) {
-  const lines = wrapTextLines(text, 14);
-  const fontSize = lines.length <= 2 ? 78 : (lines.length <= 4 ? 58 : 44);
-  const lineHeight = fontSize * 1.2;
-  const startY = 256 - ((lines.length - 1) * lineHeight) / 2;
-  const bg = isGreen ? '#8ace00' : '#ffffff';
+// WhatsApp-style .brat sticker (white square, tight condensed lowercase left-aligned text + subtle brat blur)
+function buildBratSvg(text) {
+  const clean = String(text || '').trim().toLowerCase();
+  const charLen = clean.length;
+  const maxChars = charLen <= 12 ? 9 : (charLen <= 32 ? 12 : (charLen <= 64 ? 15 : 18));
+  const lines = wrapTextLines(clean, maxChars, 8);
+  const maxLineLen = Math.max(...lines.map(l => l.length), 1);
+
+  let fontSize = Math.floor(440 / Math.max(maxLineLen * 0.56, lines.length * 1.05));
+  fontSize = Math.max(36, Math.min(115, fontSize));
+  const lineHeight = Math.round(fontSize * 1.12);
+  const startY = 44 + fontSize * 0.85;
 
   const tspans = lines
-    .map((line, i) => `<text x="256" y="${startY + i * lineHeight}" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="${fontSize}" fill="#0a0a0a" filter="url(#blur)">${escapeXml(line.toLowerCase())}</text>`)
+    .map((line, i) => `<text x="34" y="${startY + i * lineHeight}" text-anchor="start" font-family="Arial Narrow, Helvetica Neue, Arial, sans-serif" font-weight="600" letter-spacing="-1.5" font-size="${fontSize}" fill="#050505" filter="url(#bratBlur)">${escapeXml(line)}</text>`)
     .join('');
 
-  const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">
+  return `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">
     <defs>
-      <filter id="blur"><feGaussianBlur stdDeviation="0.9"/></filter>
+      <filter id="bratBlur">
+        <feGaussianBlur stdDeviation="0.95"/>
+      </filter>
     </defs>
-    <rect width="512" height="512" rx="28" fill="${bg}"/>
+    <rect width="512" height="512" fill="#ffffff"/>
     ${tspans}
-    <text x="256" y="492" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" fill="rgba(0,0,0,0.45)">SPIDERIZ BOT @spideriz_bot</text>
   </svg>`;
+}
 
-  const rawWebp = await sharp(Buffer.from(svg)).webp({ quality: 90 }).toBuffer();
+async function createBratSticker(text, user) {
+  const svg = buildBratSvg(text);
+  const rawWebp = await sharp(Buffer.from(svg)).webp({ quality: 92 }).toBuffer();
   return applyStickerWatermark(rawWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
 }
 
+// WhatsApp-style .bratvid animated WebP sticker (word-by-word reveal on white canvas)
 async function createBratVidSticker(text, user) {
-  const words = String(text || '').trim().split(/\s+/).slice(0, 8);
+  const words = String(text || '').trim().toLowerCase().split(/\s+/).slice(0, 12);
   const frameBuffers = [];
+  const delays = [];
+
   for (let i = 1; i <= words.length; i++) {
     const partial = words.slice(0, i).join(' ');
-    const lines = wrapTextLines(partial, 14);
-    const fontSize = lines.length <= 2 ? 72 : 52;
-    const lineHeight = fontSize * 1.2;
-    const startY = 256 - ((lines.length - 1) * lineHeight) / 2;
-    const tspans = lines
-      .map((line, idx) => `<text x="256" y="${startY + idx * lineHeight}" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="${fontSize}" fill="#0a0a0a">${escapeXml(line.toLowerCase())}</text>`)
-      .join('');
-    const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">
-      <rect width="512" height="512" fill="${i % 2 === 0 ? '#8ace00' : '#ffffff'}"/>
-      ${tspans}
-    </svg>`;
-    frameBuffers.push(await sharp(Buffer.from(svg)).raw().ensureAlpha().toBuffer());
+    const svg = buildBratSvg(partial);
+    const rawFrame = await sharp(Buffer.from(svg)).raw().ensureAlpha().toBuffer();
+    frameBuffers.push(rawFrame);
+    delays.push(i === words.length ? 1400 : 380);
   }
 
   try {
-    const heightTotal = 512 * frameBuffers.length;
     const stacked = Buffer.concat(frameBuffers);
     const animatedWebp = await sharp(stacked, {
-      raw: { width: 512, height: heightTotal, channels: 4 }
+      raw: { width: 512, height: 512 * frameBuffers.length, channels: 4 }
     })
       .webp({
         pageHeight: 512,
         loop: 0,
-        delay: frameBuffers.map(() => 380),
-        quality: 80
+        delay: delays,
+        quality: 82
       })
       .toBuffer();
     return applyStickerWatermark(animatedWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
   } catch (_) {
-    return createBratSticker(text, user, true);
+    return createBratSticker(text, user);
   }
 }
 
+// WhatsApp-style .ttp & .attp sticker (transparent bg, bold outlined text, smooth rainbow cycle for attp)
 async function createTtpSticker(text, user, animated = false) {
-  const lines = wrapTextLines(text, 16);
-  const fontSize = lines.length <= 2 ? 64 : 46;
-  const lineHeight = fontSize * 1.22;
+  const clean = String(text || '').trim();
+  const maxChars = clean.length <= 20 ? 11 : 15;
+  const lines = wrapTextLines(clean, maxChars, 6);
+  const maxLineLen = Math.max(...lines.map(l => l.length), 1);
+  let fontSize = Math.floor(450 / Math.max(maxLineLen * 0.62, lines.length * 1.15));
+  fontSize = Math.max(40, Math.min(96, fontSize));
+  const lineHeight = fontSize * 1.18;
   const startY = 256 - ((lines.length - 1) * lineHeight) / 2;
-  const palette = ['#38bdf8', '#f472b6', '#34d399', '#fbbf24', '#a78bfa'];
+  const palette = ['#ff1744', '#ff9100', '#ffea00', '#00e676', '#00e5ff', '#2979ff', '#d500f9'];
 
   if (animated) {
     try {
       const frames = [];
       for (const color of palette) {
         const tspans = lines
-          .map((line, idx) => `<text x="256" y="${startY + idx * lineHeight}" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif" font-weight="800" font-size="${fontSize}" stroke="#000000" stroke-width="5" paint-order="stroke" fill="${color}">${escapeXml(line)}</text>`)
+          .map((line, idx) => `<text x="256" y="${startY + idx * lineHeight}" text-anchor="middle" dominant-baseline="middle" font-family="Impact, Arial Black, Helvetica Neue, Arial, sans-serif" font-weight="900" font-size="${fontSize}" stroke="#000000" stroke-width="10" stroke-linejoin="round" paint-order="stroke" fill="${color}">${escapeXml(line)}</text>`)
           .join('');
         const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">${tspans}</svg>`;
         frames.push(await sharp(Buffer.from(svg)).raw().ensureAlpha().toBuffer());
@@ -272,7 +289,7 @@ async function createTtpSticker(text, user, animated = false) {
         .webp({
           pageHeight: 512,
           loop: 0,
-          delay: frames.map(() => 180),
+          delay: frames.map(() => 140),
           quality: 85
         })
         .toBuffer();
@@ -281,40 +298,159 @@ async function createTtpSticker(text, user, animated = false) {
   }
 
   const tspans = lines
-    .map((line, idx) => `<text x="256" y="${startY + idx * lineHeight}" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif" font-weight="800" font-size="${fontSize}" stroke="#000000" stroke-width="6" paint-order="stroke" fill="#ffffff">${escapeXml(line)}</text>`)
+    .map((line, idx) => `<text x="256" y="${startY + idx * lineHeight}" text-anchor="middle" dominant-baseline="middle" font-family="Impact, Arial Black, Helvetica Neue, Arial, sans-serif" font-weight="900" font-size="${fontSize}" stroke="#000000" stroke-width="10" stroke-linejoin="round" paint-order="stroke" fill="#ffffff">${escapeXml(line)}</text>`)
     .join('');
   const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">${tspans}</svg>`;
-  const rawWebp = await sharp(Buffer.from(svg)).webp({ quality: 90 }).toBuffer();
+  const rawWebp = await sharp(Buffer.from(svg)).webp({ quality: 92 }).toBuffer();
   return applyStickerWatermark(rawWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
 }
 
-async function createQcSticker(text, senderName, isLight, user) {
-  const lines = wrapTextLines(text, 24);
-  const wib = getWibParts();
-  const timeText = `${wib.hour}:${wib.minute} WIB`;
-  const initial = (senderName || 'U').trim().charAt(0).toUpperCase() || 'U';
-  const bubbleBg = isLight ? '#f8fafc' : '#1b2433';
-  const nameColor = isLight ? '#0284c7' : '#38bdf8';
-  const textColor = isLight ? '#0f172a' : '#f1f5f9';
-  const timeColor = isLight ? '#64748b' : '#94a3b8';
+// Compact WhatsApp-style .qc bubble with color selector
+const QC_COLORS = {
+  biru: { bg: '#1d4ed8', name: '#bfdbfe', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
+  blue: { bg: '#1d4ed8', name: '#bfdbfe', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
+  birumuda: { bg: '#0284c7', name: '#e0f2fe', text: '#ffffff', time: 'rgba(255,255,255,0.75)' },
+  merah: { bg: '#dc2626', name: '#fecaca', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
+  red: { bg: '#dc2626', name: '#fecaca', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
+  hijau: { bg: '#15803d', name: '#bbf7d0', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
+  green: { bg: '#15803d', name: '#bbf7d0', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
+  kuning: { bg: '#facc15', name: '#713f12', text: '#111827', time: 'rgba(17,24,39,0.65)' },
+  yellow: { bg: '#facc15', name: '#713f12', text: '#111827', time: 'rgba(17,24,39,0.65)' },
+  pink: { bg: '#db2777', name: '#fbcfe8', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
+  merahmuda: { bg: '#db2777', name: '#fbcfe8', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
+  ungu: { bg: '#7c3aed', name: '#ddd6fe', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
+  purple: { bg: '#7c3aed', name: '#ddd6fe', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
+  oren: { bg: '#ea580c', name: '#fed7aa', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
+  orange: { bg: '#ea580c', name: '#fed7aa', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
+  hitam: { bg: '#18181b', name: '#38bdf8', text: '#f4f4f5', time: 'rgba(244,244,245,0.65)' },
+  black: { bg: '#18181b', name: '#38bdf8', text: '#f4f4f5', time: 'rgba(244,244,245,0.65)' },
+  putih: { bg: '#ffffff', name: '#0284c7', text: '#111827', time: 'rgba(17,24,39,0.55)' },
+  white: { bg: '#ffffff', name: '#0284c7', text: '#111827', time: 'rgba(17,24,39,0.55)' },
+  abu: { bg: '#374151', name: '#93c5fd', text: '#f9fafb', time: 'rgba(249,250,251,0.65)' },
+  gray: { bg: '#374151', name: '#93c5fd', text: '#f9fafb', time: 'rgba(249,250,251,0.65)' },
+  grey: { bg: '#374151', name: '#93c5fd', text: '#f9fafb', time: 'rgba(249,250,251,0.65)' },
+  coklat: { bg: '#78350f', name: '#fde68a', text: '#ffffff', time: 'rgba(255,255,255,0.7)' },
+  brown: { bg: '#78350f', name: '#fde68a', text: '#ffffff', time: 'rgba(255,255,255,0.7)' },
+  tosca: { bg: '#0d9488', name: '#ccfbf1', text: '#ffffff', time: 'rgba(255,255,255,0.75)' },
+  cyan: { bg: '#0d9488', name: '#ccfbf1', text: '#ffffff', time: 'rgba(255,255,255,0.75)' }
+};
 
-  const boxHeight = Math.max(150, 96 + lines.length * 36);
-  const boxY = Math.max(40, Math.floor((512 - boxHeight) / 2));
+function parseQcArgs(rawArgs, repliedText = '') {
+  let clean = String(rawArgs || '').trim();
+  if (clean.startsWith('1 ')) {
+    clean = clean.slice(2).trim();
+  } else if (clean === '1') {
+    clean = '';
+  }
+
+  let colorKey = null;
+
+  // Check trailing parenthesized color like: "(halo) (biru)" or "halo (biru)"
+  const parenMatch = clean.match(/\(([a-zA-Z]+)\)\s*$/);
+  if (parenMatch) {
+    const candidate = parenMatch[1].toLowerCase();
+    if (QC_COLORS[candidate]) {
+      colorKey = candidate;
+      clean = clean.slice(0, parenMatch.index).trim();
+    }
+  }
+
+  // Check trailing plain word color like: "halo biru"
+  if (!colorKey && clean) {
+    const tokens = clean.split(/\s+/);
+    const lastToken = tokens[tokens.length - 1].replace(/[()]/g, '').toLowerCase();
+    if (QC_COLORS[lastToken]) {
+      colorKey = lastToken;
+      clean = tokens.slice(0, -1).join(' ').trim();
+    }
+  }
+
+  // Strip outer parentheses around text if user literally typed "(teks)"
+  if (clean.startsWith('(') && clean.endsWith(')')) {
+    clean = clean.slice(1, -1).trim();
+  }
+
+  if (!clean && repliedText) {
+    clean = repliedText.trim();
+  }
+
+  return { text: clean, colorKey };
+}
+
+async function createQcSticker(text, senderName, colorKey, user) {
+  const palette = QC_COLORS[colorKey] || {
+    bg: '#1f2c34',
+    name: '#34d399',
+    text: '#f8fafc',
+    time: 'rgba(248,250,252,0.6)'
+  };
+
+  const lines = wrapTextLines(text, 24, 7);
+  const cleanSender = String(senderName || 'User').slice(0, 22);
+  const wib = getWibParts();
+  const timeText = `${wib.hour}.${wib.minute}`;
+  const initial = cleanSender.trim().charAt(0).toUpperCase() || 'U';
+
+  const maxLineLen = Math.max(...lines.map(l => l.length), 4);
+  const contentWidth = Math.max(cleanSender.length * 10.5 + 48, maxLineLen * 11.2 + 56, 175);
+  const boxWidth = Math.min(390, Math.round(contentWidth));
+  const boxHeight = Math.max(82, 58 + lines.length * 25 + 16);
+
+  const totalWidth = 54 + boxWidth;
+  const startX = Math.max(14, Math.floor((512 - totalWidth) / 2));
+  const boxX = startX + 54;
+  const boxY = Math.max(36, Math.floor((512 - boxHeight) / 2));
 
   const textTags = lines
-    .map((line, i) => `<text x="128" y="${boxY + 86 + i * 34}" font-family="Arial, Helvetica, sans-serif" font-size="25" fill="${textColor}">${escapeXml(line)}</text>`)
+    .map((line, i) => `<text x="${boxX + 16}" y="${boxY + 56 + i * 25}" font-family="Helvetica Neue, Arial, sans-serif" font-size="20" fill="${palette.text}">${escapeXml(line)}</text>`)
     .join('');
 
   const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">
-    <circle cx="56" cy="${boxY + 42}" r="32" fill="#0ea5e9"/>
-    <text x="56" y="${boxY + 51}" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="28" fill="#ffffff">${escapeXml(initial)}</text>
-    <rect x="104" y="${boxY}" width="380" height="${boxHeight}" rx="22" fill="${bubbleBg}" stroke="rgba(148,163,184,0.22)" stroke-width="2"/>
-    <text x="128" y="${boxY + 42}" font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="22" fill="${nameColor}">${escapeXml(senderName.slice(0, 24))}</text>
+    <circle cx="${startX + 22}" cy="${boxY + 22}" r="22" fill="#0ea5e9"/>
+    <text x="${startX + 22}" y="${boxY + 29}" text-anchor="middle" font-family="Helvetica Neue, Arial, sans-serif" font-weight="700" font-size="20" fill="#ffffff">${escapeXml(initial)}</text>
+    <polygon points="${boxX - 9},${boxY + 12} ${boxX + 4},${boxY + 12} ${boxX + 4},${boxY + 26}" fill="${palette.bg}"/>
+    <rect x="${boxX}" y="${boxY}" width="${boxWidth}" height="${boxHeight}" rx="14" fill="${palette.bg}"/>
+    <text x="${boxX + 16}" y="${boxY + 28}" font-family="Helvetica Neue, Arial, sans-serif" font-weight="700" font-size="16" fill="${palette.name}">${escapeXml(cleanSender)}</text>
     ${textTags}
-    <text x="462" y="${boxY + boxHeight - 18}" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="16" fill="${timeColor}">${escapeXml(timeText)}</text>
+    <text x="${boxX + boxWidth - 14}" y="${boxY + boxHeight - 10}" text-anchor="end" font-family="Helvetica Neue, Arial, sans-serif" font-size="12" fill="${palette.time}">${escapeXml(timeText)}</text>
   </svg>`;
 
   const rawWebp = await sharp(Buffer.from(svg)).webp({ quality: 92 }).toBuffer();
+  return applyStickerWatermark(rawWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
+}
+
+// iPhone iOS Lock Screen / iMessage Notification Sticker (.stikerteksip)
+async function createIphoneTextSticker(text, senderName, user) {
+  const cleanSender = String(senderName || 'Pengguna').slice(0, 24);
+  const lines = wrapTextLines(text, 28, 7);
+  const wib = getWibParts();
+  const timeText = `${wib.hour}:${wib.minute} WIB`;
+
+  const cardWidth = 444;
+  const cardX = 34;
+  const cardHeight = Math.max(122, 86 + lines.length * 26);
+  const cardY = Math.max(36, Math.floor((512 - cardHeight) / 2));
+
+  const msgLines = lines
+    .map((line, i) => `<text x="${cardX + 22}" y="${cardY + 86 + i * 26}" font-family="-apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="20" fill="#1c1c1e">${escapeXml(line)}</text>`)
+    .join('');
+
+  const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <filter id="iosShadow" x="-10%" y="-10%" width="120%" height="120%">
+        <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#000000" flood-opacity="0.26"/>
+      </filter>
+    </defs>
+    <rect x="${cardX}" y="${cardY}" width="${cardWidth}" height="${cardHeight}" rx="26" fill="#f2f2f7" fill-opacity="0.97" stroke="rgba(255,255,255,0.85)" stroke-width="1.5" filter="url(#iosShadow)"/>
+    <rect x="${cardX + 18}" y="${cardY + 16}" width="24" height="24" rx="6" fill="#34c759"/>
+    <path d="M${cardX + 24} ${cardY + 26} a6 5 0 1 1 12 0 a6 5 0 0 1 -6 5 l-4 3 l1 -4 a5 4 0 0 1 -3 -4 z" fill="#ffffff"/>
+    <text x="${cardX + 50}" y="${cardY + 33}" font-family="-apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="13" font-weight="600" fill="#636366" letter-spacing="0.4">PESAN</text>
+    <text x="${cardX + cardWidth - 20}" y="${cardY + 33}" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="13" fill="#8e8e93">${escapeXml(timeText)}</text>
+    <text x="${cardX + 22}" y="${cardY + 60}" font-family="-apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="18" font-weight="700" fill="#000000">${escapeXml(cleanSender)}</text>
+    ${msgLines}
+  </svg>`;
+
+  const rawWebp = await sharp(Buffer.from(svg)).webp({ quality: 94 }).toBuffer();
   return applyStickerWatermark(rawWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
 }
 
@@ -345,7 +481,6 @@ async function createEmojiMixSticker(e1, e2, user) {
     } catch (_) {}
   }
 
-  // Fallback blend sticker if pair not in Google Emoji Kitchen
   const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">
     <rect width="512" height="512" rx="64" fill="rgba(15,23,42,0.85)"/>
     <text x="195" y="275" text-anchor="middle" dominant-baseline="middle" font-size="185">${escapeXml(e1)}</text>
@@ -390,6 +525,7 @@ app.get('/api/leaderboard', (req, res) => {
     username: String(u.id) === OWNER_ID ? 'istamina' : (u.push_name || ''),
     coin: Number(u.coin || 0),
     level: Number(u.level || 1),
+    limitCount: Number(u.limit_count ?? 100),
     totalPostingan: Number(u.total_postingan || 0),
     totalGift: Number(u.total_gift || 0),
     isOwner: String(u.id) === OWNER_ID || u.is_owner === 1
@@ -465,8 +601,10 @@ async function findGroupTargetUser(ctx, argText = '') {
       if (row) return row;
     }
   }
-  const clean = argText.replace('@', '').trim().toLowerCase();
-  if (clean) {
+  const tokens = String(argText || '').trim().split(/\s+/);
+  for (const tok of tokens) {
+    const clean = tok.replace('@', '').trim().toLowerCase();
+    if (!clean) continue;
     const byId = db.prepare('SELECT * FROM users WHERE id = ?').get(clean);
     if (byId) return byId;
     const byUsername = db.prepare('SELECT * FROM users WHERE LOWER(push_name) = ?').get(clean);
@@ -489,7 +627,6 @@ async function handleAnonymousStart(ctx) {
     return ctx.reply('Kamu masih terhubung dengan pasangan anonymous. Ketik .next untuk cari baru atau .stop untuk berhenti.');
   }
 
-  // Look for waiting partner
   const waiting = db.prepare("SELECT * FROM anonymous_sessions WHERE status = 'waiting' AND user_id != ? ORDER BY created_at ASC LIMIT 1").get(uid);
   const now = Date.now();
   if (waiting) {
@@ -545,7 +682,6 @@ if (bot) {
     console.error(`[${formatWib()}] Telegraf Error (${ctx && ctx.updateType}):`, err && err.message ? err.message : err);
   });
 
-  // Global middleware: track users, groups, logging in WIB
   bot.use(async (ctx, next) => {
     try {
       if (ctx.from) {
@@ -566,12 +702,10 @@ if (bot) {
     return next();
   });
 
-  // Welcome /start
   bot.start(async (ctx) => {
     return ctx.reply(WELCOME_TEXT);
   });
 
-  // Group Join / Left events
   bot.on('new_chat_members', async (ctx) => {
     if (!isGroupChat(ctx)) return;
     const group = await syncGroupMetadata(ctx);
@@ -597,7 +731,6 @@ if (bot) {
     }
   });
 
-  // Photo with .stiker caption
   bot.on('photo', async (ctx) => {
     if (isGroupChat(ctx)) {
       const group = getGroup(ctx.chat.id);
@@ -612,6 +745,10 @@ if (bot) {
 
     const caption = (ctx.message.caption || '').trim().toLowerCase();
     if (caption === '.stiker' || caption === '.sticker') {
+      const limitCheck = useLimit(ctx.from.id, 1);
+      if (!limitCheck.ok) {
+        return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+      }
       const user = getUser(ctx.from.id, ctx.from);
       addCoin(ctx.from.id, 1);
       const photos = ctx.message.photo;
@@ -626,7 +763,6 @@ if (bot) {
       return ctx.replyWithSticker({ source: wmWebp });
     }
 
-    // Forward photo in anonymous chat
     if (!isGroupChat(ctx)) {
       const anon = getAnonymousSession(ctx.from.id);
       if (anon && anon.status === 'paired' && anon.partner_id) {
@@ -637,7 +773,6 @@ if (bot) {
     }
   });
 
-  // Sticker handler (antistiker & anonymous forward)
   bot.on('sticker', async (ctx) => {
     if (isGroupChat(ctx)) {
       const group = getGroup(ctx.chat.id);
@@ -657,7 +792,6 @@ if (bot) {
     }
   });
 
-  // Video handler (antivideo & anonymous forward)
   bot.on('video', async (ctx) => {
     if (isGroupChat(ctx)) {
       const group = getGroup(ctx.chat.id);
@@ -677,7 +811,6 @@ if (bot) {
     }
   });
 
-  // Main Text Handler
   bot.on('text', async (ctx) => {
     const text = (ctx.message.text || '').trim();
     if (!text) return;
@@ -693,7 +826,7 @@ if (bot) {
 
     const user = getUser(ctx.from.id, ctx.from);
 
-    // 2. Group Protection Checks (Never delete owner or admin messages)
+    // 2. Group Protection Checks
     if (isGroupChat(ctx)) {
       const group = getGroup(ctx.chat.id);
       const adminOrOwner = isOwner(ctx) || (await isGroupAdmin(ctx));
@@ -717,20 +850,18 @@ if (bot) {
           if (badwords.some(w => w && lower.includes(w.toLowerCase()))) {
             try {
               await ctx.deleteMessage();
-              await ctx.reply(`⚠️ Kata terlarang terdeteksi! Pesan dihapus.`);
+              await ctx.reply('⚠️ Kata terlarang terdeteksi! Pesan dihapus.');
             } catch (_) {}
             return;
           }
         }
       }
 
-      // AFK Clear if returning user sends non-.afk message
       if (user.afk_reason && !text.toLowerCase().startsWith('.afk')) {
         clearUserAfk(ctx.from.id);
         await ctx.reply(`👋 Selamat datang kembali, ${displayNameWithOwner(user)}! Status AFK kamu telah dicabut.`);
       }
 
-      // Check AFK & Owner Tag mentions
       const mentionedOwner = text.toLowerCase().includes('@istamina') ||
         (ctx.message.entities || []).some(e => e.type === 'text_mention' && e.user && String(e.user.id) === OWNER_ID) ||
         (ctx.message.reply_to_message && ctx.message.reply_to_message.from && String(ctx.message.reply_to_message.from.id) === OWNER_ID);
@@ -739,7 +870,6 @@ if (bot) {
         return ctx.reply('👑 Kamu baru saja tag Faiz (@istamina) — OWNER SPIDERIZ BOT!');
       }
 
-      // Check AFK on replied/mentioned users
       if (ctx.message.reply_to_message && ctx.message.reply_to_message.from) {
         const target = getUser(ctx.message.reply_to_message.from.id, ctx.message.reply_to_message.from);
         if (target.afk_reason && String(target.id) !== String(ctx.from.id)) {
@@ -757,12 +887,11 @@ if (bot) {
       }
     }
 
-    // 3. Slash /start if somehow passed as text
     if (text.toLowerCase() === '/start' || text.toLowerCase().startsWith('/start ')) {
       return ctx.reply(WELCOME_TEXT);
     }
 
-    // 4. Dot Commands
+    // 3. Dot Commands
     if (text.startsWith('.')) {
       const rawBody = text.slice(1).trim();
       if (!rawBody) return;
@@ -772,10 +901,6 @@ if (bot) {
       const argsText = spaceIdx === -1 ? '' : rawBody.slice(spaceIdx + 1).trim();
       const args = argsText ? argsText.split(/\s+/) : [];
 
-      // Check unlimited free usage
-      useLimit();
-
-      // Add +1 coin on command use (except .nyerah which handles +1 itself)
       if (cmd !== 'nyerah') {
         addCoin(ctx.from.id, 1);
       }
@@ -785,7 +910,7 @@ if (bot) {
       // --- MENUS ---
       if (cmd === 'menu') {
         const sub = (args[0] || '').toLowerCase();
-        if (!sub) return ctx.reply(getMainMenu(freshUser.coin));
+        if (!sub) return ctx.reply(getMainMenu(freshUser, isOwner(ctx)));
         if (sub === 'download') return ctx.reply(MENU_DOWNLOAD);
         if (sub === 'game') return ctx.reply(MENU_GAME);
         if (sub === 'grup') return ctx.reply(MENU_GRUP);
@@ -794,7 +919,7 @@ if (bot) {
         if (sub === 'anonymous' || sub === 'anon') return ctx.reply(MENU_ANONYMOUS);
         if (sub === 'ai') return ctx.reply(MENU_AI);
         if (sub === 'owner') return ctx.reply(MENU_OWNER);
-        return ctx.reply(getMainMenu(freshUser.coin));
+        return ctx.reply(getMainMenu(freshUser, isOwner(ctx)));
       }
       if (cmd === 'menudownload') return ctx.reply(MENU_DOWNLOAD);
       if (cmd === 'menugame') return ctx.reply(MENU_GAME);
@@ -805,15 +930,15 @@ if (bot) {
       if (cmd === 'menuai') return ctx.reply(MENU_AI);
       if (cmd === 'menuowner') return ctx.reply(MENU_OWNER);
 
-      // --- .start (Main Menu in group, Anonymous Search in private) ---
+      // --- .start ---
       if (cmd === 'start') {
         if (isGroupChat(ctx)) {
-          return ctx.reply(getMainMenu(freshUser.coin));
+          return ctx.reply(getMainMenu(freshUser, isOwner(ctx)));
         }
         return handleAnonymousStart(ctx);
       }
 
-      // --- ANONYMOUS COMMANDS ---
+      // --- ANONYMOUS ---
       if (cmd === 'leave' || cmd === 'stop') {
         return handleAnonymousStop(ctx, false);
       }
@@ -827,20 +952,7 @@ if (bot) {
 
       // --- .me ---
       if (cmd === 'me') {
-        const usernameDisplay = isOwner(ctx)
-          ? '@istamina'
-          : (freshUser.push_name ? `@${freshUser.push_name}` : '-');
-        const lines = [];
-        if (isOwner(ctx)) {
-          lines.push('OWNER SPIDERIZ BOT');
-        }
-        lines.push(`Nama: ${isOwner(ctx) ? 'Faiz' : freshUser.name}`);
-        lines.push(`Username: ${usernameDisplay}`);
-        lines.push(`Total Postingan: ${freshUser.total_postingan || 0}`);
-        lines.push(`Total Gift: ${freshUser.total_gift || 0}`);
-        lines.push(`Coin: ${freshUser.coin || 0}`);
-        const caption = lines.join('\n');
-
+        const caption = formatMeText(freshUser, isOwner(ctx));
         try {
           const photos = await ctx.telegram.getUserProfilePhotos(ctx.from.id, 0, 1);
           if (photos && photos.total_count > 0 && photos.photos[0] && photos.photos[0].length > 0) {
@@ -852,9 +964,21 @@ if (bot) {
       }
 
       // --- OWNER COMMANDS ---
-      if (['broadcastbot', 'broadcastgrup', 'leaderboarduser', 'leaderboardgrup'].includes(cmd)) {
+      if (['broadcastbot', 'broadcastgrup', 'leaderboarduser', 'leaderboardgrup', 'tflimit'].includes(cmd)) {
         if (!isOwner(ctx)) {
           return ctx.reply('Khusus owner!');
+        }
+
+        if (cmd === 'tflimit') {
+          const target = await findGroupTargetUser(ctx, argsText);
+          const numbers = argsText.match(/\b\d+\b/g) || [];
+          const amount = numbers.length > 0 ? Number(numbers[numbers.length - 1]) : 0;
+
+          if (!target || !amount || amount <= 0) {
+            return ctx.reply('Contoh: .tflimit @user 50 atau reply pesan user dengan .tflimit 50');
+          }
+          const nextLimit = addLimit(target.id, amount);
+          return ctx.reply(`✅ Berhasil transfer +${amount} limit ke ${displayNameWithOwner(target)}!\nTotal limit sekarang: ${nextLimit} limit`);
         }
 
         if (cmd === 'broadcastbot') {
@@ -928,7 +1052,7 @@ if (bot) {
         }
       }
 
-      // --- DOWNLOADER COMMANDS ---
+      // --- DOWNLOADER COMMANDS (1 link = 1 limit, not per photo) ---
       const downloaderMap = {
         instagram: 'instagram',
         ig: 'instagram',
@@ -951,6 +1075,12 @@ if (bot) {
       if (downloaderMap[cmd]) {
         const url = args[0];
         if (!url) return ctx.reply(`Contoh pemakaian: .${cmd} https://...`);
+
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) {
+          return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+        }
+
         await ctx.reply('⏳ Sedang mengunduh tanpa watermark...');
         const result = await downloadMedia(downloaderMap[cmd], url);
         if (!result || !result.success) {
@@ -981,6 +1111,11 @@ if (bot) {
         if (!media) {
           return ctx.reply('Reply video dengan perintah .toaudio');
         }
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) {
+          return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+        }
+
         try {
           const link = await ctx.telegram.getFileLink(media.file_id);
           const res = await axios.get(link.href, { responseType: 'arraybuffer', timeout: 30000 });
@@ -996,7 +1131,6 @@ if (bot) {
           }).then(async () => {
             await ctx.replyWithAudio({ source: tmpOut }, { title: 'SPIDERIZ Audio' });
           }).catch(async () => {
-            // Fallback if ffmpeg binary is not installed in container
             await ctx.replyWithAudio({ source: Buffer.from(res.data), filename: 'audio.mp3' }, { title: 'SPIDERIZ Audio' });
           }).finally(() => {
             try { fs.unlinkSync(tmpIn); } catch (_) {}
@@ -1008,25 +1142,23 @@ if (bot) {
         }
       }
 
-      // --- GAME COMMANDS ---
-      const playableGames = ['tebakhewan', 'tebakkota', 'tebakbendera', 'caklontong', 'kuisrandom', 'kuismatematika', 'kuisislami'];
-      if (playableGames.includes(cmd)) {
-        const res = startGameSession(ctx.chat.id, cmd, ctx.from.id);
+      // --- GAME COMMANDS (All playable in private & group EXCEPT .ww which is group-only) ---
+      if (cmd === 'truthordare') {
+        const td = getTruthOrDare(args[0] || '');
+        return ctx.reply(`🎲 TRUTH OR DARE (${td.mode})\n\n${td.text}`);
+      }
+
+      if (ALL_PLAYABLE_GAMES.has(cmd)) {
+        const res = startGameSession(ctx.chat.id, cmd, ctx.from.id, isGroupChat(ctx));
+        if (res.groupOnly) {
+          return ctx.reply('Game .ww (Werewolf) hanya bisa dimainkan di dalam grup!');
+        }
         if (res.conflict) {
           return ctx.reply('Game ini lagi jalan di grup ini!');
         }
         return ctx.reply(
           `🎮 GAME: ${cmd.toUpperCase()}\n\n${res.session.question}\n\nPetunjuk: ${res.session.hint || '-'}\nHadiah: +50 COIN\nKetik jawaban langsung di chat atau .nyerah untuk menyerah.`
         );
-      }
-
-      if (cmd === 'truthordare') {
-        const td = getTruthOrDare(args[0] || '');
-        return ctx.reply(`🎲 TRUTH OR DARE (${td.mode})\n\n${td.text}`);
-      }
-
-      if (OTHER_GAME_COMMANDS.has(cmd)) {
-        return ctx.reply('Game ini lagi jalan di grup ini!');
       }
 
       if (cmd === 'nyerah') {
@@ -1037,10 +1169,16 @@ if (bot) {
         clearGameSession(ctx.chat.id);
         const rewardRes = addCoin(ctx.from.id, 1);
         const levelMsg = rewardRes.leveledUp ? `\n🎉 Level naik ke Lv ${rewardRes.level}!` : '';
-        return ctx.reply(`🏳️ ${displayNameWithOwner(freshUser)} menyerah!\nJawaban yang benar: ${session.answer.toUpperCase()}\n+1 COIN${levelMsg}`);
+        let displayAns = session.answer;
+        if (displayAns.startsWith('prefix:')) {
+          displayAns = `Kata berawalan huruf ${displayAns.slice('prefix:'.length).toUpperCase()}`;
+        } else if (displayAns.includes('|')) {
+          displayAns = displayAns.split('|').join(' / ');
+        }
+        return ctx.reply(`🏳️ ${displayNameWithOwner(freshUser)} menyerah!\nJawaban yang benar: ${displayAns.toUpperCase()}\n+1 COIN${levelMsg}`);
       }
 
-      // --- STICKER COMMANDS ---
+      // --- STICKER COMMANDS (1 sticker = 1 limit) ---
       if (cmd === 'wm') {
         if (!argsText) {
           return ctx.reply(
@@ -1063,6 +1201,10 @@ if (bot) {
         if (!photo && !sticker) {
           return ctx.reply('Reply foto atau stiker dengan .stiker (atau kirim foto dengan caption .stiker)');
         }
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) {
+          return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+        }
         try {
           const fileId = photo ? photo.file_id : sticker.file_id;
           const fileLink = await ctx.telegram.getFileLink(fileId);
@@ -1083,6 +1225,10 @@ if (bot) {
         if (!reply || !reply.sticker) {
           return ctx.reply('Reply stiker dengan perintah .toimage');
         }
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) {
+          return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+        }
         try {
           const fileLink = await ctx.telegram.getFileLink(reply.sticker.file_id);
           const res = await axios.get(fileLink.href, { responseType: 'arraybuffer' });
@@ -1095,49 +1241,75 @@ if (bot) {
 
       if (cmd === 'brat') {
         if (!argsText) return ctx.reply('Contoh: .brat aku ganteng');
-        const webp = await createBratSticker(argsText, freshUser, false);
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+        const webp = await createBratSticker(argsText, freshUser);
         return ctx.replyWithSticker({ source: webp });
       }
 
       if (cmd === 'bratvid') {
         if (!argsText) return ctx.reply('Contoh: .bratvid spideriz bot keren');
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         const webp = await createBratVidSticker(argsText, freshUser);
         return ctx.replyWithSticker({ source: webp });
       }
 
       if (cmd === 'ttp') {
         if (!argsText) return ctx.reply('Contoh: .ttp halo dunia');
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         const webp = await createTtpSticker(argsText, freshUser, false);
         return ctx.replyWithSticker({ source: webp });
       }
 
       if (cmd === 'attp') {
         if (!argsText) return ctx.reply('Contoh: .attp spideriz bot');
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         const webp = await createTtpSticker(argsText, freshUser, true);
         return ctx.replyWithSticker({ source: webp });
       }
 
       if (cmd === 'qc') {
-        let isLight = false;
-        let quoteText = argsText;
-        if (args[0] === '1') {
-          isLight = true;
-          quoteText = args.slice(1).join(' ').trim();
+        const replyMsg = ctx.message.reply_to_message;
+        const repliedText = replyMsg ? (replyMsg.text || replyMsg.caption || '') : '';
+        const parsed = parseQcArgs(argsText, repliedText);
+        if (!parsed.text) {
+          return ctx.reply('Contoh: .qc halo semua biru\nAtau reply chat dengan: .qc biru');
         }
-        if (!quoteText && ctx.message.reply_to_message && ctx.message.reply_to_message.text) {
-          quoteText = ctx.message.reply_to_message.text;
-        }
-        if (!quoteText) return ctx.reply('Contoh: .qc halo semua atau .qc 1 halo semua');
-        const sender = ctx.message.reply_to_message && ctx.message.reply_to_message.from
-          ? displayNameWithOwner(getUser(ctx.message.reply_to_message.from.id, ctx.message.reply_to_message.from))
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+
+        const sender = replyMsg && replyMsg.from
+          ? displayNameWithOwner(getUser(replyMsg.from.id, replyMsg.from))
           : displayNameWithOwner(freshUser);
-        const webp = await createQcSticker(quoteText, sender, isLight, freshUser);
+        const webp = await createQcSticker(parsed.text, sender, parsed.colorKey, freshUser);
+        return ctx.replyWithSticker({ source: webp });
+      }
+
+      if (cmd === 'stikerteksip') {
+        const replyMsg = ctx.message.reply_to_message;
+        const repliedText = replyMsg ? (replyMsg.text || replyMsg.caption || '') : '';
+        const targetText = argsText || repliedText;
+        if (!targetText) {
+          return ctx.reply('Contoh: .stikerteksip halo guys atau reply chat dengan .stikerteksip');
+        }
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+
+        const sender = replyMsg && replyMsg.from
+          ? displayNameWithOwner(getUser(replyMsg.from.id, replyMsg.from))
+          : displayNameWithOwner(freshUser);
+        const webp = await createIphoneTextSticker(targetText, sender, freshUser);
         return ctx.replyWithSticker({ source: webp });
       }
 
       if (cmd === 'emojimix') {
         const parts = argsText.split('+').map(s => s.trim()).filter(Boolean);
         if (parts.length < 2) return ctx.reply('Contoh: .emojimix 😭+😂');
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         const webp = await createEmojiMixSticker(parts[0], parts[1], freshUser);
         return ctx.replyWithSticker({ source: webp });
       }
@@ -1294,7 +1466,7 @@ if (bot) {
       if (cmd === 'linkgrup') {
         if (!isGroupChat(ctx)) return ctx.reply('Perintah ini hanya bisa dipakai di dalam grup.');
         try {
-          let link = ctx.chat.username ? `https://t.me/${ctx.chat.username}` : await ctx.telegram.exportChatInviteLink(ctx.chat.id);
+          const link = ctx.chat.username ? `https://t.me/${ctx.chat.username}` : await ctx.telegram.exportChatInviteLink(ctx.chat.id);
           updateGroupField(ctx.chat.id, 'link', link);
           return ctx.reply(`🔗 Link Grup ${ctx.chat.title}:\n${link}`);
         } catch (_) {
@@ -1315,7 +1487,6 @@ if (bot) {
         return ctx.reply(`👀 DETEKSI SIDER GRUP\n\n${lines.join('\n')}`);
       }
 
-      // Admin-only group commands
       const adminCommands = [
         'open', 'close', 'mulaiabsen', 'hidetag', 'pinchat', 'unpinchat',
         'add', 'acc', 'antilink', 'antibadword', 'addbadword',
@@ -1351,9 +1522,7 @@ if (bot) {
 
         if (cmd === 'close') {
           try {
-            await ctx.telegram.setChatPermissions(ctx.chat.id, {
-              can_send_messages: false
-            });
+            await ctx.telegram.setChatPermissions(ctx.chat.id, { can_send_messages: false });
             updateGroupField(ctx.chat.id, 'close_on', 1);
             updateGroupField(ctx.chat.id, 'open_on', 0);
             return ctx.reply(`🔒 Grup ditutup oleh ${displayNameWithOwner(freshUser)} pada ${formatWib()}`);
@@ -1568,7 +1737,7 @@ if (bot) {
         if (!argsText) return ctx.reply(`Contoh: .${cmd} Budi & Ani`);
         const pct = Math.floor(Math.random() * 45) + 55;
         const notes = [
-          'Cocok banget! Tinggal komunikasi dijaga biar makin langgeng.',
+          'Cocok banget! Tinggal komunikasi dijaga biar makin langleng.',
           'Lumayan serasi, kadang beda pendapat tapi tetap saling kangen.',
           'Chemistry kuat! Ada peluang serius kalau sama-sama jujur.'
         ];
@@ -1600,22 +1769,32 @@ if (bot) {
       return;
     }
 
-    // 5. Non-command text: Check active Game Session first
+    // 4. Non-command text: Check active Game Session first (works in both group & private!)
     const activeGame = getActiveGame(ctx.chat.id);
     if (activeGame) {
-      if (isCorrectAnswer(text, activeGame.answer)) {
+      const evalRes = evaluateGameInput(activeGame, text);
+      if (evalRes.status === 'win') {
         clearGameSession(ctx.chat.id);
         const rewardRes = addCoin(ctx.from.id, 50);
         const levelMsg = rewardRes.leveledUp ? `\n🎉 Selamat! Level kamu naik menjadi Lv ${rewardRes.level}!` : '';
         return ctx.reply(
-          `✅ JAWABAN BENAR!\nPemenang: ${displayNameWithOwner(freshUser)}\nJawaban: ${activeGame.answer.toUpperCase()}\nHadiah: +50 COIN (Total Coin: ${rewardRes.coin})${levelMsg}`
+          `✅ JAWABAN BENAR!\nPemenang: ${displayNameWithOwner(freshUser)}\nJawaban: ${evalRes.answerText}\nHadiah: +50 COIN (Total Coin: ${rewardRes.coin})${levelMsg}`
         );
       }
-      // Do NOT send welcome message when a game is running
+      if (evalRes.status === 'lose') {
+        clearGameSession(ctx.chat.id);
+        const rewardRes = addCoin(ctx.from.id, 1);
+        const levelMsg = rewardRes.leveledUp ? `\n🎉 Level naik ke Lv ${rewardRes.level}!` : '';
+        return ctx.reply(`${evalRes.message}\nKamu kalah (+1 COIN)${levelMsg}`);
+      }
+      if (evalRes.status === 'continue') {
+        return ctx.reply(evalRes.message);
+      }
+      // Do NOT send welcome message while a game is running
       return;
     }
 
-    // 6. Non-command text in Private: Check Anonymous Paired Chat
+    // 5. Non-command text in Private: Anonymous Paired Chat
     if (!isGroupChat(ctx)) {
       const anon = getAnonymousSession(ctx.from.id);
       if (anon && anon.status === 'paired' && anon.partner_id) {
@@ -1628,11 +1807,11 @@ if (bot) {
       }
     }
 
-    // 7. Non-command text fallback: Exact Welcome Message
+    // 6. Non-command text fallback: Exact Welcome Message
     return ctx.reply(WELCOME_TEXT);
   });
 
-  // HBD WIB Scheduler: checks every 30s, fires at 00:00 WIB
+  // HBD WIB Scheduler
   setInterval(async () => {
     try {
       const wib = getWibParts();
@@ -1657,7 +1836,6 @@ if (bot) {
   }, 30000);
 }
 
-// Start Express Server + Telegram Polling
 app.listen(PORT, '0.0.0.0', async () => {
   console.log(`[${formatWib()}] SPIDERIZ BOT Web Dashboard aktif di http://0.0.0.0:${PORT}`);
 

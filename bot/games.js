@@ -40,12 +40,11 @@ const GAME_QUESTIONS = {
   caklontong: [
     { q: 'Matahari tenggelam di sebelah...?', a: 'gawat', hint: 'Kalau tenggelam beneran kan _____!' },
     { q: 'Orang yang biasanya memotong rambut orang lain tapi tidak botak disebut...?', a: 'tukang cukur', hint: 'T _ _ _ _ G  C _ _ _ R' },
-    { q: 'Nasi apa yang paling enak dimakan pas lapar?', a: 'nasihat', hint: 'Eh bukan, maksudnya ____ tapi bikin kenyang?' },
+    { q: 'Nasi apa yang paling enak dimakan pas lapar?', a: 'nasi goreng', hint: 'N _ _ I  G _ _ _ _ G' },
     { q: 'Di mana letak pulau Bali?', a: 'di peta', hint: 'D _  P _ _ A' },
     { q: 'Bulan apa yang punya 28 hari?', a: 'semua bulan', hint: 'Semua bulan juga punya minimal 28 hari!' },
     { q: 'Kenapa ayam kalau berkokok matanya merem?', a: 'sudah hafal', hint: 'S _ _ _ H  H _ _ _ L liriknya' },
     { q: 'Ada berapa huruf di dalam kata "abjad"?', a: '5', hint: 'Hitung A-B-J-A-D!' },
-    { q: 'Kalau lampu merah nyala, kendaraan harus...?', a: 'lihat', hint: 'Kalau nggak dilihat bisa ketilang!' },
     { q: 'Binatang apa yang paling banyak di kebun binatang?', a: 'semut', hint: 'Kecil-kecil bergerombol di tanah!' },
     { q: 'Pintu apa yang kalau didorong sepuluh orang tetap nggak kebuka?', a: 'pintu yang ada tulisan tarik', hint: 'Ada tulisannya!' }
   ],
@@ -55,7 +54,6 @@ const GAME_QUESTIONS = {
     { q: 'Lagu kebangsaan Indonesia berjudul?', a: 'indonesia raya', hint: 'I _ _ _ _ _ _ _ A  R _ _ A' },
     { q: 'Unsur kimia dengan simbol O adalah?', a: 'oksigen', hint: 'O _ _ _ _ _ N' },
     { q: 'Samudra terbesar di dunia adalah?', a: 'samudra pasifik', hint: 'P _ _ _ _ _ K' },
-    { q: 'Tanggal kemerdekaan Republik Indonesia adalah? (contoh: 17 agustus 1945)', a: '17 agustus 1945', hint: '17 A _ _ _ _ _ S 1945' },
     { q: 'Alat musik tradisional Jawa Barat yang terbuat dari bambu dan digoyangkan?', a: 'angklung', hint: 'A _ _ _ _ _ _ G' },
     { q: 'Ibu kota negara Jepang adalah?', a: 'tokyo', hint: 'T _ _ _ O' }
   ],
@@ -68,11 +66,98 @@ const GAME_QUESTIONS = {
     { q: 'Kota suci tempat Ka\'bah berada adalah?', a: 'mekah', hint: 'M _ _ _ H' },
     { q: 'Rukun Islam yang pertama adalah mengucapkan?', a: 'syahadat', hint: 'S _ _ _ _ _ _ T' },
     { q: 'Hari raya umat Islam setelah bulan Ramadhan adalah?', a: 'idul fitri', hint: 'I _ _ L  F _ _ _ I' }
+  ],
+  family100: [
+    { q: 'Sebutkan benda yang sering tertinggal di kamar mandi! (jawab 1 jawaban populer)', a: 'sabun|handuk|sikat gigi|shampoo|hp', hint: 'Dipakai mandi / dilap badan' },
+    { q: 'Apa yang biasanya dilakukan orang saat mati lampu?', a: 'nyalain lilin|main hp|tidur|keluar rumah|nyalain senter', hint: 'Cari penerangan / rebahan' },
+    { q: 'Makanan apa yang paling sering dibeli anak kos di tanggal tua?', a: 'mie instan|indomie|telur|nasi goreng|gorengan|warteg', hint: 'Murah meriah dan cepat saji' },
+    { q: 'Sebutkan hewan yang sering masuk ke dalam rumah!', a: 'cicak|semut|nyamuk|kecoa|tikus|kucing', hint: 'Nempel di dinding atau beterbangan' }
+  ],
+  susunkata: [
+    { q: 'Susun huruf ini menjadi kata benda: K - U - P - M - O - T - E - R', a: 'komputer', hint: 'Alat elektronik untuk mengetik dan kerja' },
+    { q: 'Susun huruf ini menjadi kata tempat: P - A - R - T - E - M - A - S - U - K - E', a: 'supermarket', hint: 'Tempat belanja besar' },
+    { q: 'Susun huruf ini menjadi nama buah: S - A - N - A - N', a: 'nanas', hint: 'Buah kuning bermahkota daun berduri' },
+    { q: 'Susun huruf ini menjadi profesi: G - R - O - P - R - A - M - M - E', a: 'programmer', hint: 'Orang yang membuat kode aplikasi' },
+    { q: 'Susun huruf ini menjadi nama alat musik: T - A - R - I - G', a: 'gitar', hint: 'Alat musik petik bersenar 6' },
+    { q: 'Susun huruf ini menjadi nama hewan: G - U - N - C - I - K', a: 'kucing', hint: 'Hewan peliharaan yang suka mengeong' }
+  ],
+  akinator: [
+    { q: 'Aku seorang bajak laut bertopi jerami dari anime populer yang tubuhnya bisa melar seperti karet. Siapakah aku?', a: 'luffy|monkey d luffy', hint: 'One Piece' },
+    { q: 'Aku superhero laba-laba dari Marvel yang tinggal di New York, nama asliku Peter Parker. Siapakah aku?', a: 'spiderman|spider-man', hint: 'Bisa menembakkan jaring' },
+    { q: 'Aku proklamator dan Presiden pertama Republik Indonesia. Siapakah aku?', a: 'soekarno|ir soekarno|bung karno', hint: 'Bapak Proklamator' },
+    { q: 'Aku robot kucing biru dari abad ke-22 yang punya kantong ajaib di perutku. Siapakah aku?', a: 'doraemon', hint: 'Takut sama tikus, suka dorayaki' },
+    { q: 'Aku ninja berambut kuning dari Konoha yang bercita-cita menjadi Hokage. Siapakah aku?', a: 'naruto|naruto uzumaki', hint: 'Jurus Rasengan & Kagebunshin' }
+  ],
+  mejikuhibiniu: [
+    { q: 'Sebutkan urutan 7 warna pelangi yang disingkat MEJIKUHIBINIU! Apa warna huruf "U" di akhir?', a: 'ungu', hint: 'Setelah nila' },
+    { q: 'Jika warna Merah dicampur dengan warna Kuning, akan menghasilkan warna apa?', a: 'oranye|jingga|oren', hint: 'Warna buah jeruk' },
+    { q: 'Jika warna Biru dicampur dengan warna Kuning, akan menghasilkan warna apa?', a: 'hijau', hint: 'Warna daun' },
+    { q: 'Warna apa yang huruf pertamanya "J" dalam singkatan MEJIKUHIBINIU?', a: 'jingga', hint: 'Merah, ..., Kuning' },
+    { q: 'Jika warna Merah dicampur dengan warna Biru, akan menghasilkan warna apa?', a: 'ungu', hint: 'Warna terong' }
+  ],
+  tebakkpop: [
+    { q: 'Boy group Korea beranggotakan 7 orang dengan lagu hits "Dynamite" dan "Butter"?', a: 'bts', hint: 'Army' },
+    { q: 'Girl group beranggotakan Jisoo, Jennie, Rosé, dan Lisa?', a: 'blackpink', hint: 'Blink' },
+    { q: 'Girl group dengan lagu hits "Super Shy" dan "Hype Boy"?', a: 'newjeans', hint: 'NJ' },
+    { q: 'Boy group dengan member 13 orang dan lagu hits "Very Nice" serta "Super"?', a: 'seventeen', hint: 'Carat' },
+    { q: 'Girl group besutan SM Entertainment dengan konsep metaverse dan lagu "Next Level"?', a: 'aespa', hint: 'Karina, Winter, Giselle, Ningning' }
+  ],
+  tebaklagukpop: [
+    { q: 'Lirik: "Cause I-I-I\'m in the stars tonight, so watch me bring the fire and set the night alight..." Lagu BTS apa ini?', a: 'dynamite', hint: 'D _ _ _ _ _ _ E' },
+    { q: 'Lirik: "Hit you with that ddu-du ddu-du du..." Lagu BLACKPINK apa ini?', a: 'ddu-du ddu-du|ddu du ddu du', hint: 'Judulnya sama dengan liriknya' },
+    { q: 'Lirik: "I\'m super shy, super shy, but wait a minute while I make you mine..." Lagu NewJeans apa ini?', a: 'super shy', hint: 'S _ _ _ R  S _ Y' },
+    { q: 'Lirik: "Sorry sorry sorry sorry naega naega naega meonjeo..." Lagu legendaris Super Junior ini berjudul?', a: 'sorry sorry', hint: 'S _ _ _ Y  S _ _ _ Y' }
+  ],
+  tebaklagu: [
+    { q: 'Lirik: "Ku menangis membayangkan betapa kejamnya dirimu atas diriku..." Lagu Rossa berjudul?', a: 'hati yang kau sakiti', hint: 'OST sinetron legendaris' },
+    { q: 'Lirik: "Bintang di surga... dan semua yang terjadi..." Lagu band Peterpan/NOAH ini berjudul?', a: 'bintang di surga', hint: 'Judulnya ada di baris pertama' },
+    { q: 'Lirik: "Andai engkau tahu betapa ku mencintaimu, selalu menunggumu..." atau "Komang" — siapa penyanyi lagu "Komang"?', a: 'raim laode', hint: 'R _ _ M  L _ _ _ E' },
+    { q: 'Lirik: "Separuh nafasku terbang bersama dirimu..." Lagu Dewa 19 berjudul?', a: 'separuh nafas', hint: 'S _ _ _ _ _ H  N _ _ _ S' },
+    { q: 'Lirik: "Jangan pernah berubah, tetaplah seperti yang dulu..." atau "Berpisah itu mudah, namun melupakanmu itu yang sulit" — lagu Rizky Febian & Mahalini berjudul?', a: 'bermuara', hint: 'B _ _ _ _ _ A' }
+  ],
+  tebaknegara: [
+    { q: 'Negara yang terkenal dengan Menara Pisa, pizza, dan pasta?', a: 'italia', hint: 'I _ _ _ _ A' },
+    { q: 'Negara dengan ibu kota Bangkok dan dijuluki Negeri Gajah Putih?', a: 'thailand', hint: 'T _ _ _ _ _ _ D' },
+    { q: 'Negara yang terkenal dengan Piramida Giza dan Sungai Nil?', a: 'mesir', hint: 'M _ _ _ R' },
+    { q: 'Negara tetangga Indonesia dengan ikon Menara Kembar Petronas?', a: 'malaysia', hint: 'M _ _ _ _ _ _ A' },
+    { q: 'Negara yang terkenal dengan kincir angin dan bunga tulip?', a: 'belanda', hint: 'B _ _ _ _ _ A' }
+  ],
+  tebakanime: [
+    { q: 'Anime tentang anak SMA bernama Light Yagami yang menemukan buku catatan kematian?', a: 'death note', hint: 'D _ _ _ H  N _ _ E' },
+    { q: 'Anime tentang Tanjiro Kamado yang berjuang menyembuhkan adiknya Nezuko yang berubah jadi iblis?', a: 'demon slayer|kimetsu no yaiba', hint: 'K _ _ _ _ _ U  N _  Y _ _ _ A' },
+    { q: 'Anime tentang Eren Yeager yang bertarung melawan para raksasa pemakan manusia di balik tembok?', a: 'attack on titan|shingeki no kyojin', hint: 'A _ _ _ _ K  O _  T _ _ _ N' },
+    { q: 'Anime tentang Yuji Itadori dan penyihir kutukan Gojo Satoru?', a: 'jujutsu kaisen', hint: 'J _ _ _ _ _ U  K _ _ _ _ N' },
+    { q: 'Anime tentang keluarga mata-mata Loid Forger, Yor, dan Anya yang bisa membaca pikiran?', a: 'spy x family', hint: 'S _ Y  X  F _ _ _ _ Y' }
+  ],
+  tebakgambar: [
+    { q: '🧩 Tebak Gambar Emoji: 🏠 + 🔥 = ?', a: 'kebakaran', hint: 'Rumah terbakar' },
+    { q: '🧩 Tebak Gambar Emoji: 👁️ + 🐄 = ?', a: 'mata sapi', hint: 'Telur ceplok sering disebut telur...' },
+    { q: '🧩 Tebak Gambar Emoji: 🦶 + 🖐️ = ?', a: 'kaki tangan', hint: 'Anak buah / kaki...' },
+    { q: '🧩 Tebak Gambar Emoji: 🌙 + 🍯 = ?', a: 'bulan madu', hint: 'Liburan pengantin baru' },
+    { q: '🧩 Tebak Gambar Emoji: 🍎 + 📱 = ?', a: 'iphone|apple', hint: 'HP merek buah apel' },
+    { q: '🧩 Tebak Gambar Emoji: 🌧️ + 🪨 = ?', a: 'hujan batu', hint: 'Pepatah: lebih baik hujan batu di negeri sendiri' }
+  ],
+  tebakaktorindo: [
+    { q: 'Aktor Indonesia yang memerankan tokoh Habibie dalam film "Habibie & Ainun" dan Dilan di beberapa proyek, terkenal serba bisa?', a: 'reza rahadian', hint: 'R _ _ A  R _ _ _ _ _ _ N' },
+    { q: 'Aktor Indonesia pemeran Dilan di film "Dilan 1990" dan mantan personil Coboy Junior?', a: 'iqbaal ramadhan', hint: 'I _ _ _ _ L  R _ _ _ _ _ _ N' },
+    { q: 'Aktor laga Indonesia yang terkenal mendunia lewat film "The Raid" dan "Star Wars"?', a: 'iko uwais', hint: 'I _ O  U _ _ _ S' },
+    { q: 'Aktris Indonesia pemeran Cinta dalam film legendaris "Ada Apa Dengan Cinta?"?', a: 'dian sastrowardoyo|dian sastro', hint: 'D _ _ N  S _ _ _ _ O' }
+  ],
+  ww: [
+    { q: '🐺 WEREWOLF DESA SPIDERIZ\nMalam tiba! Warga menemukan jejak cakar di dekat lumbung dan bulu serigala di jaket Pak RT. Siapakah Werewolf-nya? (Jawab: pak rt / tukang kebun / kepala desa)', a: 'pak rt', hint: 'Lihat di jaket siapa bulu serigala ditemukan' },
+    { q: '🐺 WEREWOLF DESA SPIDERIZ\nSeorang warga mengaku melihat seseorang keluar dari hutan tepat pukul 00:00 WIB dengan mata menyala merah sambil membawa daging mentah. Dia selalu memakai jubah hitam. Siapakah dia? (Jawab: dukun / penjaga malam / petani)', a: 'penjaga malam', hint: 'Siapa yang bertugas berjaga di tengah malam?' }
   ]
 };
 
+const SAMBUNG_WORDS = [
+  'kopi', 'mata', 'bintang', 'malam', 'hujan', 'kertas', 'kursi', 'lampu', 'pintu', 'rumah'
+];
+
+const ABC_LETTERS = ['A', 'B', 'C', 'D', 'G', 'H', 'J', 'K', 'L', 'M', 'P', 'R', 'S', 'T'];
+const ABC_CATEGORIES = ['Nama Hewan', 'Nama Buah', 'Nama Kota', 'Nama Negara', 'Nama Benda'];
+
 const TRUTHS = [
-  'Siapa orang di grup ini yang paling sering kamu kepoin profilnya?',
+  'Siapa orang yang paling sering kamu kepoin profilnya?',
   'Pernah bohong ke orang tua soal nilai atau uang jajan? Ceritain!',
   'Hal paling memalukan apa yang pernah terjadi di depan gebetanmu?',
   'Kalau disuruh hapus 1 aplikasi selamanya dari HP, aplikasi apa?',
@@ -81,19 +166,21 @@ const TRUTHS = [
 ];
 
 const DARES = [
-  'Kirim voice note nyanyi reff lagu favoritmu ke grup ini!',
-  'Tag 1 orang random di grup ini lalu bilang "aku kangen kamu"!',
+  'Kirim voice note nyanyi reff lagu favoritmu ke chat ini!',
+  'Bilang "aku kangen kamu" ke orang terakhir yang nge-chat kamu!',
   'Ganti foto profil Telegram kamu jadi gambar kocak selama 1 jam!',
-  'Ketik "aku sayang SPIDERIZ BOT" 3 kali tanpa typo di grup!',
-  'Kirim selfie atau foto benda terdekat di sebelahmu sekarang!',
-  'Puji orang yang komentar tepat di atas kamu dengan kalimat puitis!'
+  'Ketik "aku sayang SPIDERIZ BOT" 3 kali tanpa typo!',
+  'Kirim foto benda terdekat di sebelahmu sekarang!',
+  'Tulis 1 pantun gombal paling receh sekarang juga!'
 ];
 
-const OTHER_GAME_COMMANDS = new Set([
-  'ww', 'family100', 'susunkata', 'sambungkata', 'akinator',
-  'abclimadasar', 'mejikuhibiniu', 'tebakkpop', 'tebaklagukpop',
-  'tebaklagu', 'tebaknegara', 'tebakanime', 'tebakbom',
-  'tebakgambar', 'tebakaktorindo'
+const ALL_PLAYABLE_GAMES = new Set([
+  'ww', 'family100', 'susunkata', 'sambungkata', 'truthordare',
+  'akinator', 'caklontong', 'abclimadasar', 'mejikuhibiniu',
+  'tebakkpop', 'tebaklagukpop', 'tebaklagu', 'tebaknegara',
+  'tebakkota', 'tebakanime', 'tebakbom', 'tebakbendera',
+  'tebakgambar', 'tebakhewan', 'tebakaktorindo',
+  'kuisrandom', 'kuismatematika', 'kuisislami'
 ]);
 
 function generateMathQuestion() {
@@ -119,31 +206,73 @@ function generateMathQuestion() {
   return { q: `Berapa hasil dari ${a} : ${b} + 5?`, a: String(ans + 5), hint: 'Bagi dulu baru tambah 5!' };
 }
 
-function pickQuestion(gameType) {
+function generateDynamicGame(gameType) {
   if (gameType === 'kuismatematika') {
-    return generateMathQuestion();
+    return { ...generateMathQuestion(), data: {} };
+  }
+  if (gameType === 'sambungkata') {
+    const word = SAMBUNG_WORDS[Math.floor(Math.random() * SAMBUNG_WORDS.length)];
+    const lastChar = word.slice(-1);
+    return {
+      q: `Sambung Kata! Kata awal: "${word.toUpperCase()}". Ketik 1 kata bahasa Indonesia (minimal 3 huruf) yang berawalan huruf "${lastChar.toUpperCase()}"!`,
+      a: `prefix:${lastChar}`,
+      hint: `Mulai dengan huruf ${lastChar.toUpperCase()}`,
+      data: { prefix: lastChar, baseWord: word }
+    };
+  }
+  if (gameType === 'abclimadasar') {
+    const letter = ABC_LETTERS[Math.floor(Math.random() * ABC_LETTERS.length)];
+    const cat = ABC_CATEGORIES[Math.floor(Math.random() * ABC_CATEGORIES.length)];
+    return {
+      q: `ABC 5 Dasar!\nHuruf: "${letter}"\nKategori: ${cat}\n\nSebutkan 1 ${cat} yang berawalan huruf "${letter}"!`,
+      a: `prefix:${letter.toLowerCase()}`,
+      hint: `Awali jawabanmu dengan huruf ${letter}`,
+      data: { prefix: letter.toLowerCase(), category: cat }
+    };
+  }
+  if (gameType === 'tebakbom') {
+    const bomb = Math.floor(Math.random() * 9) + 1;
+    return {
+      q: `💣 TEBAK BOM\nAda 9 kotak angka (1 sampai 9), dan 1 di antaranya berisi BOM!\n\n1️⃣ 2️⃣ 3️⃣\n4️⃣ 5️⃣ 6️⃣\n7️⃣ 8️⃣ 9️⃣\n\nPilih 3 angka aman berturut-turut untuk menang +50 COIN!\nKetik angka (1-9):`,
+      a: String(bomb),
+      hint: 'Ketik angka 1 sampai 9!',
+      data: { bomb, picked: [] }
+    };
   }
   const list = GAME_QUESTIONS[gameType];
   if (!list || list.length === 0) return null;
-  return list[Math.floor(Math.random() * list.length)];
+  const item = list[Math.floor(Math.random() * list.length)];
+  return { ...item, data: {} };
 }
 
 function getActiveGame(chatId) {
   return db.prepare('SELECT * FROM game_sessions WHERE chat_id = ?').get(String(chatId));
 }
 
-function startGameSession(chatId, gameType, startedBy) {
+function startGameSession(chatId, gameType, startedBy, isGroup = true) {
+  if (gameType === 'ww' && !isGroup) {
+    return { groupOnly: true };
+  }
   const existing = getActiveGame(chatId);
   if (existing) {
     return { conflict: true, existing };
   }
-  const item = pickQuestion(gameType);
+  const item = generateDynamicGame(gameType);
   if (!item) return { conflict: false, unsupported: true };
 
   db.prepare(`
     INSERT INTO game_sessions (chat_id, game_type, question, answer, hint, reward, started_by, data, created_at)
-    VALUES (?, ?, ?, ?, ?, 50, ?, '{}', ?)
-  `).run(String(chatId), gameType, item.q, item.a.toLowerCase(), item.hint || '', String(startedBy), Date.now());
+    VALUES (?, ?, ?, ?, ?, 50, ?, ?, ?)
+  `).run(
+    String(chatId),
+    gameType,
+    item.q,
+    String(item.a).toLowerCase(),
+    item.hint || '',
+    String(startedBy),
+    JSON.stringify(item.data || {}),
+    Date.now()
+  );
 
   return { conflict: false, session: getActiveGame(chatId) };
 }
@@ -159,15 +288,63 @@ function normalizeText(text) {
     .replace(/\s+/g, ' ');
 }
 
-function isCorrectAnswer(userText, expectedAnswer) {
-  const u = normalizeText(userText);
-  const e = normalizeText(expectedAnswer);
-  if (!u || !e) return false;
-  if (u === e) return true;
-  if (e === 'al fatihah' && (u === 'alfatihah' || u === 'al-fatihah')) return true;
-  if (e === 'lumba-lumba' && (u === 'lumba lumba' || u === 'lumbalumba')) return true;
-  if (e === 'thomas alva edison' && u === 'edison') return true;
-  return false;
+function evaluateGameInput(session, userText) {
+  const input = normalizeText(userText);
+  if (!input) return { status: 'ignore' };
+
+  // Special interactive logic for tebakbom
+  if (session.game_type === 'tebakbom') {
+    const num = Number(input);
+    if (!Number.isInteger(num) || num < 1 || num > 9) {
+      return { status: 'ignore' };
+    }
+    let data = { bomb: Number(session.answer), picked: [] };
+    try { data = JSON.parse(session.data || '{}'); } catch (_) {}
+    if (num === Number(data.bomb)) {
+      return { status: 'lose', message: `💥 DUARRR! Angka ${num} adalah BOM!` };
+    }
+    if (data.picked.includes(num)) {
+      return { status: 'continue', message: `Angka ${num} sudah dibuka dan aman. Pilih angka lain!` };
+    }
+    data.picked.push(num);
+    if (data.picked.length >= 3) {
+      return { status: 'win', answerText: `Angka aman (${data.picked.join(', ')}) — Bom ada di ${data.bomb}` };
+    }
+    db.prepare('UPDATE game_sessions SET data = ? WHERE chat_id = ?').run(JSON.stringify(data), session.chat_id);
+    return {
+      status: 'continue',
+      message: `✅ Angka ${num} AMAN! (${data.picked.length}/3 kotak aman dibuka). Pilih ${3 - data.picked.length} angka lagi!`
+    };
+  }
+
+  // Dynamic prefix games (sambungkata, abclimadasar)
+  if (session.answer.startsWith('prefix:')) {
+    const prefix = session.answer.slice('prefix:'.length);
+    const cleanWord = input.replace(/[^a-z\s]/g, '').trim();
+    let data = {};
+    try { data = JSON.parse(session.data || '{}'); } catch (_) {}
+    if (cleanWord.length >= 3 && cleanWord.startsWith(prefix) && cleanWord !== data.baseWord) {
+      return { status: 'win', answerText: cleanWord.toUpperCase() };
+    }
+    return { status: 'wrong' };
+  }
+
+  // Standard or multi-answer (pipe separated)
+  const validAnswers = session.answer.split('|').map(a => normalizeText(a));
+  if (validAnswers.includes(input)) {
+    return { status: 'win', answerText: input.toUpperCase() };
+  }
+  if (validAnswers.includes('al fatihah') && (input === 'alfatihah' || input === 'al-fatihah')) {
+    return { status: 'win', answerText: 'AL FATIHAH' };
+  }
+  if (validAnswers.includes('lumba-lumba') && (input === 'lumba lumba' || input === 'lumbalumba')) {
+    return { status: 'win', answerText: 'LUMBA-LUMBA' };
+  }
+  if (validAnswers.includes('thomas alva edison') && input === 'edison') {
+    return { status: 'win', answerText: 'THOMAS ALVA EDISON' };
+  }
+
+  return { status: 'wrong' };
 }
 
 function getTruthOrDare(choice) {
@@ -185,10 +362,10 @@ function getTruthOrDare(choice) {
 }
 
 module.exports = {
-  OTHER_GAME_COMMANDS,
+  ALL_PLAYABLE_GAMES,
   getActiveGame,
   startGameSession,
   clearGameSession,
-  isCorrectAnswer,
+  evaluateGameInput,
   getTruthOrDare
 };

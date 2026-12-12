@@ -1,11 +1,44 @@
 const WELCOME_TEXT = `halo selamat datang di SPIDERIZ BOT, ketik ".menu" untuk melihat semua menu
 bot dibuat oleh faiz @istamina`;
 
-function getMainMenu(coin) {
-  return `PROFIL BOT
-nama: SPIDERIZ BOT
-nomor: @spideriz_bot
-coin: ${coin}
+const LIMIT_EXHAUSTED_TEXT = 'maaf limit kamu sudah habis, tunggu 24 jam untuk riset limit atau beli limit ke owner faiz @istamina';
+
+function formatMeText(user, isOwnerFlag) {
+  const name = isOwnerFlag ? 'Faiz' : (user.name || 'Pengguna');
+  const uname = isOwnerFlag
+    ? '@istamina'
+    : (user.push_name ? `@${user.push_name}` : '-');
+  const limitVal = Number(user.limit_count ?? 100);
+  const coinVal = Number(user.coin ?? 0);
+  const postinganVal = Number(user.total_postingan ?? 0);
+  const giftVal = Number(user.total_gift ?? 0);
+  const roleVal = isOwnerFlag ? 'OWNER' : 'MEMBER';
+
+  return `👤 ${name}
+🕸 ${uname}
+🔥 ${limitVal} limit
+🪙 ${coinVal} coin
+💥 ${postinganVal}
+🎁 ${giftVal}
+👑 ${roleVal}`;
+}
+
+function getMainMenu(user, isOwnerFlag) {
+  const name = isOwnerFlag ? 'Faiz' : (user.name || 'Pengguna');
+  const uname = isOwnerFlag
+    ? '@istamina'
+    : (user.push_name ? `@${user.push_name}` : '-');
+  const limitVal = Number(user.limit_count ?? 100);
+  const coinVal = Number(user.coin ?? 0);
+  const roleVal = isOwnerFlag ? 'OWNER' : 'MEMBER';
+
+  return `🕸️ PROFIL BOT
+
+👤 ${name}
+🕸 ${uname}
+🔥 ${limitVal} limit
+🪙 ${coinVal} coin
+👑 ${roleVal}
 
 DAFTAR MENU SPIDERIZ BOT:
 .menu download
@@ -13,6 +46,7 @@ DAFTAR MENU SPIDERIZ BOT:
 .menu grup
 .menu fun
 .menu stiker
+.menu anonymous
 .menu ai
 .menu owner
 
@@ -37,7 +71,7 @@ Tanpa watermark semua.
 Untuk video, reply video dengan .toaudio untuk download audionya.`;
 
 const MENU_GAME = `MENU GAME
-.ww
+.ww (khusus grup)
 .family100
 .susunkata
 .sambungkata
@@ -103,8 +137,8 @@ const MENU_FUN = `MENU FUN
 const MENU_STIKER = `MENU STIKER
 .brat
 .bratvid
-.qc
-.qc 1
+.qc (teks) (warna)
+.stikerteksip (teks / reply chat)
 .emojimix
 .stiker
 .wm
@@ -133,10 +167,13 @@ const MENU_OWNER = `MENU OWNER
 .broadcastbot
 .broadcastgrup
 .leaderboarduser
-.leaderboardgrup`;
+.leaderboardgrup
+.tflimit`;
 
 module.exports = {
   WELCOME_TEXT,
+  LIMIT_EXHAUSTED_TEXT,
+  formatMeText,
   getMainMenu,
   MENU_DOWNLOAD,
   MENU_GAME,
