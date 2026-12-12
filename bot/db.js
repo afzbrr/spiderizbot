@@ -294,6 +294,15 @@ function getUser(id, profile = {}) {
   return user;
 }
 
+function getUserByUsername(username) {
+  const clean = String(username || '').trim().replace(/^@+/, '').toLowerCase();
+  if (!clean) return null;
+  const userRow = db.prepare('SELECT * FROM users WHERE LOWER(push_name) = ? LIMIT 1').get(clean);
+  if (userRow) return userRow;
+  const gmRow = db.prepare('SELECT user_id AS id, name, username AS push_name FROM group_members WHERE LOWER(username) = ? LIMIT 1').get(clean);
+  return gmRow || null;
+}
+
 function addCoin(userId, amount = 1) {
   const user = getUser(userId);
   let newCoin = (Number(user.coin) || 0) + Number(amount);
@@ -542,6 +551,7 @@ module.exports = {
   getWibParts,
   formatWib,
   getUser,
+  getUserByUsername,
   addCoin,
   addCoinDirect,
   useLimit,
