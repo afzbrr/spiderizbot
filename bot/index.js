@@ -3,12 +3,13 @@ require('dotenv').config();
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const crypto = require('crypto');
 const { execFile } = require('child_process');
 const express = require('express');
 const axios = require('axios');
 const sharp = require('sharp');
 const { Telegraf, Markup } = require('telegraf');
-const { GoogleGenAI } = require('@google/genai');
+const { GoogleGenAI, Type } = require('@google/genai');
 
 const {
   db,
@@ -38,6 +39,9 @@ const {
   getTopCoinUsers,
   createOrder,
   getOrder,
+  getLatestPendingOrder,
+  isReceiptDuplicate,
+  approveOrderAtomically,
   updateOrderStatus,
   getTopGroups,
   getStats,
@@ -74,6 +78,7 @@ const { downloadMedia } = require('./downloader');
 
 const DEFAULT_WM = 'SPIDERIZ BOT ON TELEGRAM @spideriz_bot';
 const GROUP_REJECT_TEXT = 'halo kak maaf permintaan masukin bot ke grup di tolak, silahkan kirim permintaan masukin bot lagi';
+const QRIS_IMAGE_PATH = path.join(__dirname, '..', 'public', 'assets', 'aistudio', 'IMG_20260920_210457_246_ab87caf4.png');
 const PORT = Number(process.env.PORT || 3000);
 const BOT_TOKEN = (process.env.BOT_TOKEN || '').trim();
 const START_TIME = Date.now();
@@ -141,6 +146,74 @@ function getGeminiClient() {
       }
     }
   });
+}
+
+async function verifyQrisReceiptWithGemini(imageBuffer, mimeType, expectedPrice) {
+  const ai = getGeminiClient();
+  if (!ai) {
+    return { available: false, reason: 'GEMINI_API_KEY belum diisi.' };
+  }
+
+  try {
+    const prompt =
+      `Periksa gambar ini dengan ketat apakah ini adalah bukti pembayaran / screenshot transfer QRIS / e-wallet / m-banking Indonesia yang ASLI dan SUKSES. ` +
+      `Nominal yang diharapkan minimal Rp ${expectedPrice}. ` +
+      `Ekstrak nominal Rupiah yang dibayar (integer tanpa titik/koma desimal, misal Rp 500 atau Rp 500,00 -> 500), status berhasil/sukses, nama merchant/penerima (misal SPIVER STORE / QRIS jika tertera), dan nomor referensi/ID transaksi jika terlihat.`;
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: {
+        parts: [
+          {
+            inlineData: {
+              mimeType: mimeType || 'image/jpeg',
+              data: Buffer.from(imageBuffer).toString('base64')
+            }
+          },
+          { text: prompt }
+        ]
+      },
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            isPaymentReceipt: {
+              type: Type.BOOLEAN,
+              description: 'True only if the image is clearly a digital payment, QRIS, e-wallet, or bank transfer receipt.'
+            },
+            isSuccess: {
+              type: Type.BOOLEAN,
+              description: 'True only if the receipt clearly shows payment succeeded (Berhasil, Sukses, Selesai, Paid) and not pending/failed/canceled.'
+            },
+            amountPaid: {
+              type: Type.INTEGER,
+              description: 'Exact Rupiah amount paid as an integer (e.g. 200, 500, 1000).'
+            },
+            merchantName: {
+              type: Type.STRING,
+              description: 'Recipient or QRIS merchant name if visible.'
+            },
+            referenceId: {
+              type: Type.STRING,
+              description: 'Transaction reference number, RRN, or transaction ID if visible, else empty string.'
+            },
+            reason: {
+              type: Type.STRING,
+              description: 'Short Indonesian explanation of the verification result.'
+            }
+          },
+          required: ['isPaymentReceipt', 'isSuccess', 'amountPaid', 'merchantName', 'referenceId', 'reason']
+        }
+      }
+    });
+
+    const parsed = JSON.parse((response.text || '{}').trim());
+    return { available: true, ...parsed };
+  } catch (err) {
+    console.error(`[${formatWib()}] Gemini QRIS verify error:`, err.message);
+    return { available: true, error: true, isPaymentReceipt: false, isSuccess: false, amountPaid: 0, merchantName: '', referenceId: '', reason: 'Gagal membaca gambar bukti transfer.' };
+  }
 }
 
 // WebP EXIF watermark injection ("SPIDERIZ BOT ON TELEGRAM @spideriz_bot")
@@ -248,39 +321,102 @@ async function createBratSticker(text, user) {
   return applyStickerWatermark(rawWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
 }
 
-// WhatsApp-style .bratvid animated WebP sticker (word-by-word reveal on white canvas)
-async function createBratVidSticker(text, user) {
-  const words = String(text || '').trim().toLowerCase().split(/\s+/).slice(0, 12);
-  const frameBuffers = [];
-  const delays = [];
-
-  for (let i = 1; i <= words.length; i++) {
-    const partial = words.slice(0, i).join(' ');
-    const svg = buildBratSvg(partial);
-    const rawFrame = await sharp(Buffer.from(svg)).raw().ensureAlpha().toBuffer();
-    frameBuffers.push(rawFrame);
-    delays.push(i === words.length ? 1400 : 380);
-  }
-
+async function encodeFramesToWebmSticker(pngBuffers, fps = 4, transparent = false) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sp_stk_'));
+  const outPath = path.join(tmpDir, 'out.webm');
   try {
-    const stacked = Buffer.concat(frameBuffers);
-    const animatedWebp = await sharp(stacked, {
-      raw: { width: 512, height: 512 * frameBuffers.length, channels: 4 }
-    })
-      .webp({
-        pageHeight: 512,
-        loop: 0,
-        delay: delays,
-        quality: 82
-      })
-      .toBuffer();
-    return applyStickerWatermark(animatedWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
-  } catch (_) {
-    return createBratSticker(text, user);
+    pngBuffers.forEach((buf, idx) => {
+      const fname = `frame_${String(idx).padStart(3, '0')}.png`;
+      fs.writeFileSync(path.join(tmpDir, fname), buf);
+    });
+
+    const args = [
+      '-y',
+      '-framerate', String(fps),
+      '-i', path.join(tmpDir, 'frame_%03d.png'),
+      '-c:v', 'libvpx-vp9',
+      '-pix_fmt', transparent ? 'yuva420p' : 'yuv420p',
+      '-vf', 'scale=512:512',
+      '-b:v', '180k',
+      '-crf', '33',
+      '-an',
+      '-t', '2.8'
+    ];
+    if (transparent) {
+      args.push('-auto-alt-ref', '0');
+    }
+    args.push(outPath);
+
+    await new Promise((resolve, reject) => {
+      execFile('ffmpeg', args, { timeout: 20000 }, (err) => {
+        if (err) reject(err);
+        else resolve();
+      });
+    });
+
+    const webmBuf = fs.readFileSync(outPath);
+    if (webmBuf && webmBuf.length > 0 && webmBuf.length <= 255 * 1024) {
+      return webmBuf;
+    }
+    // Retry at higher compression if above Telegram 256KB video sticker limit
+    await new Promise((resolve, reject) => {
+      const retryArgs = args.map(a => (a === '180k' ? '95k' : a === '33' ? '40' : a));
+      execFile('ffmpeg', retryArgs, { timeout: 20000 }, (err) => {
+        if (err) reject(err);
+        else resolve();
+      });
+    });
+    return fs.readFileSync(outPath);
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
   }
 }
 
-// WhatsApp-style .ttp & .attp sticker (transparent bg, bold outlined text, smooth rainbow cycle for attp)
+// WhatsApp-style .bratvid animated WebM video sticker (word-by-word or typing reveal on white canvas)
+async function createBratVidSticker(text, user) {
+  const clean = String(text || '').trim().toLowerCase();
+  const words = clean.split(/\s+/).filter(Boolean).slice(0, 12);
+  const steps = [];
+
+  if (words.length > 1) {
+    for (let i = 1; i <= words.length; i++) {
+      steps.push(words.slice(0, i).join(' '));
+    }
+  } else {
+    const single = words[0] || 'brat';
+    const maxStep = Math.min(single.length, 10);
+    if (single.length <= 2) {
+      steps.push(single[0], single, ' ', single);
+    } else {
+      for (let i = 1; i <= maxStep; i++) {
+        const idx = Math.ceil((i / maxStep) * single.length);
+        const slice = single.slice(0, idx);
+        if (steps[steps.length - 1] !== slice) steps.push(slice);
+      }
+    }
+  }
+
+  // Repeat final frame so viewers can read the completed text cleanly before loop
+  const finalStep = steps[steps.length - 1] || clean;
+  steps.push(finalStep, finalStep, finalStep);
+
+  try {
+    const pngFrames = [];
+    for (const part of steps) {
+      const svg = buildBratSvg(part);
+      pngFrames.push(await sharp(Buffer.from(svg)).png().toBuffer());
+    }
+    const fps = Math.max(2, Math.min(5, Number((pngFrames.length / 2.4).toFixed(2))));
+    const webmBuf = await encodeFramesToWebmSticker(pngFrames, fps, false);
+    return { buffer: webmBuf, filename: 'bratvid.webm' };
+  } catch (err) {
+    console.error(`[${formatWib()}] createBratVidSticker ffmpeg fallback:`, err.message);
+    const webp = await createBratSticker(text, user);
+    return { buffer: webp, filename: 'brat.webp' };
+  }
+}
+
+// WhatsApp-style .ttp & .attp sticker (single centered bold outlined text, transparent WebM rainbow cycle for attp)
 async function createTtpSticker(text, user, animated = false) {
   const clean = String(text || '').trim();
   const maxChars = clean.length <= 20 ? 11 : 15;
@@ -294,27 +430,21 @@ async function createTtpSticker(text, user, animated = false) {
 
   if (animated) {
     try {
-      const frames = [];
+      const colorPngs = [];
       for (const color of palette) {
         const tspans = lines
           .map((line, idx) => `<text x="256" y="${startY + idx * lineHeight}" text-anchor="middle" dominant-baseline="middle" font-family="Impact, Arial Black, Helvetica Neue, Arial, sans-serif" font-weight="900" font-size="${fontSize}" stroke="#000000" stroke-width="10" stroke-linejoin="round" paint-order="stroke" fill="${color}">${escapeXml(line)}</text>`)
           .join('');
         const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">${tspans}</svg>`;
-        frames.push(await sharp(Buffer.from(svg)).raw().ensureAlpha().toBuffer());
+        colorPngs.push(await sharp(Buffer.from(svg)).png().toBuffer());
       }
-      const stacked = Buffer.concat(frames);
-      const animWebp = await sharp(stacked, {
-        raw: { width: 512, height: 512 * frames.length, channels: 4 }
-      })
-        .webp({
-          pageHeight: 512,
-          loop: 0,
-          delay: frames.map(() => 140),
-          quality: 85
-        })
-        .toBuffer();
-      return applyStickerWatermark(animWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
-    } catch (_) {}
+      // Two full rainbow cycles at 6 fps = 2.33s smooth animated transparent video sticker
+      const frames = [...colorPngs, ...colorPngs];
+      const webmBuf = await encodeFramesToWebmSticker(frames, 6, true);
+      return { buffer: webmBuf, filename: 'attp.webm' };
+    } catch (err) {
+      console.error(`[${formatWib()}] createTtpSticker animated fallback:`, err.message);
+    }
   }
 
   const tspans = lines
@@ -322,7 +452,8 @@ async function createTtpSticker(text, user, animated = false) {
     .join('');
   const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">${tspans}</svg>`;
   const rawWebp = await sharp(Buffer.from(svg)).webp({ quality: 92 }).toBuffer();
-  return applyStickerWatermark(rawWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
+  const wmWebp = await applyStickerWatermark(rawWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
+  return { buffer: wmWebp, filename: 'ttp.webp' };
 }
 
 // Compact WhatsApp-style .qc bubble with color selector
@@ -468,6 +599,45 @@ async function createIphoneTextSticker(text, senderName, user) {
     <text x="${cardX + cardWidth - 20}" y="${cardY + 33}" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="13" fill="#8e8e93">${escapeXml(timeText)}</text>
     <text x="${cardX + 22}" y="${cardY + 60}" font-family="-apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="18" font-weight="700" fill="#000000">${escapeXml(cleanSender)}</text>
     ${msgLines}
+  </svg>`;
+
+  const rawWebp = await sharp(Buffer.from(svg)).webp({ quality: 94 }).toBuffer();
+  return applyStickerWatermark(rawWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
+}
+
+// iPhone Notes / Catatan Screenshot Sticker (.stikerteksip2 - clean iOS text screenshot, NOT a notification)
+async function createIphoneNotesSticker(text, user) {
+  const lines = wrapTextLines(text, 25, 10);
+  const wib = getWibParts();
+  const months = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
+  const monthLabel = months[Math.max(0, Number(wib.month) - 1)] || wib.month;
+  const dateHeader = `${Number(wib.day)} ${monthLabel} ${wib.year} pukul ${wib.hour}.${wib.minute}`;
+
+  const cardWidth = 446;
+  const cardX = 33;
+  const cardHeight = Math.max(185, 118 + lines.length * 31);
+  const cardY = Math.max(24, Math.floor((512 - cardHeight) / 2));
+
+  const bodyTags = lines
+    .map((line, i) => `<text x="${cardX + 26}" y="${cardY + 114 + i * 31}" font-family="-apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="24" font-weight="400" fill="#1c1c1e">${escapeXml(line)}</text>`)
+    .join('');
+
+  const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <filter id="notesShadow" x="-10%" y="-10%" width="120%" height="120%">
+        <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#000000" flood-opacity="0.22"/>
+      </filter>
+    </defs>
+    <rect x="${cardX}" y="${cardY}" width="${cardWidth}" height="${cardHeight}" rx="24" fill="#ffffff" stroke="#e5e5ea" stroke-width="1.5" filter="url(#notesShadow)"/>
+    <path d="M${cardX + 28} ${cardY + 28} l-9 9 l9 9" fill="none" stroke="#e0a526" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="${cardX + 38}" y="${cardY + 43}" font-family="-apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="18" font-weight="500" fill="#e0a526">Catatan</text>
+    <circle cx="${cardX + cardWidth - 34}" cy="${cardY + 37}" r="12" fill="none" stroke="#e0a526" stroke-width="1.8"/>
+    <circle cx="${cardX + cardWidth - 39}" cy="${cardY + 37}" r="1.5" fill="#e0a526"/>
+    <circle cx="${cardX + cardWidth - 34}" cy="${cardY + 37}" r="1.5" fill="#e0a526"/>
+    <circle cx="${cardX + cardWidth - 29}" cy="${cardY + 37}" r="1.5" fill="#e0a526"/>
+    <line x1="${cardX + 18}" y1="${cardY + 58}" x2="${cardX + cardWidth - 18}" y2="${cardY + 58}" stroke="#f2f2f7" stroke-width="1.2"/>
+    <text x="256" y="${cardY + 78}" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="13" fill="#8e8e93">${escapeXml(dateHeader)}</text>
+    ${bodyTags}
   </svg>`;
 
   const rawWebp = await sharp(Buffer.from(svg)).webp({ quality: 94 }).toBuffer();
@@ -719,6 +889,35 @@ if (bot) {
 
   bot.use(async (ctx, next) => {
     try {
+      if (isGroupChat(ctx) && ctx.message && ctx.message.message_id) {
+        const origMsgId = ctx.message.message_id;
+        const injectReplyParam = (extra = {}) => {
+          const base = extra && typeof extra === 'object' ? { ...extra } : {};
+          if (!base.reply_parameters && !base.reply_to_message_id) {
+            base.reply_parameters = { message_id: origMsgId, allow_sending_without_reply: true };
+          }
+          return base;
+        };
+
+        const origReply = ctx.reply.bind(ctx);
+        ctx.reply = (msg, extra) => origReply(msg, injectReplyParam(extra));
+
+        const origPhoto = ctx.replyWithPhoto.bind(ctx);
+        ctx.replyWithPhoto = (photo, extra) => origPhoto(photo, injectReplyParam(extra));
+
+        const origVideo = ctx.replyWithVideo.bind(ctx);
+        ctx.replyWithVideo = (video, extra) => origVideo(video, injectReplyParam(extra));
+
+        const origAudio = ctx.replyWithAudio.bind(ctx);
+        ctx.replyWithAudio = (audio, extra) => origAudio(audio, injectReplyParam(extra));
+
+        const origSticker = ctx.replyWithSticker.bind(ctx);
+        ctx.replyWithSticker = (sticker, extra) => origSticker(sticker, injectReplyParam(extra));
+
+        const origDoc = ctx.replyWithDocument.bind(ctx);
+        ctx.replyWithDocument = (doc, extra) => origDoc(doc, injectReplyParam(extra));
+      }
+
       if (ctx.from) {
         getUser(ctx.from.id, ctx.from);
         if (ctx.message) {
@@ -743,7 +942,7 @@ if (bot) {
     return ctx.reply(WELCOME_TEXT);
   });
 
-  // Group Add / Admin Promotion Approval Flow
+  // Group Add / Admin Promotion Approval Flow (Popup only, ZERO chat in group)
   bot.on('my_chat_member', async (ctx) => {
     try {
       const update = ctx.myChatMember;
@@ -752,7 +951,6 @@ if (bot) {
       if (chat.type !== 'group' && chat.type !== 'supergroup') return;
 
       const newStatus = update.new_chat_member && update.new_chat_member.status;
-      const oldStatus = update.old_chat_member && update.old_chat_member.status;
       const fromUser = update.from;
 
       if (!newStatus || newStatus === 'left' || newStatus === 'kicked') return;
@@ -760,30 +958,18 @@ if (bot) {
       const groupRow = getGroup(chat.id, chat.title || 'Grup Telegram');
       const botIsAdmin = newStatus === 'administrator' || newStatus === 'creator';
 
-      // Owner Faiz adds bot -> auto-approve
+      // Owner Faiz adds bot -> auto-approve silently (no chat in group)
       if (fromUser && String(fromUser.id) === OWNER_ID) {
         setGroupApproved(chat.id, true);
-        if (!botIsAdmin) {
-          return ctx.reply('👑 Halo Owner Faiz! Jadikan bot sebagai Admin grup dulu ya agar semua fitur aktif.');
-        }
-        if (oldStatus !== 'administrator') {
-          return ctx.reply('👑 SPIDERIZ BOT aktif di grup ini (Ditambahkan oleh Owner Faiz). Ketik .menu untuk mulai!');
-        }
         return;
       }
 
-      // Already approved earlier
+      // Already approved earlier -> stay silent on status change
       if (groupRow.is_approved === 1) {
-        if (!botIsAdmin) {
-          return ctx.reply('⚠️ Bot wajib dijadikan Admin grup terlebih dahulu agar semua fitur SPIDERIZ BOT berjalan!');
-        }
-        if (oldStatus !== 'administrator') {
-          return ctx.reply('✅ Bot sudah menjadi Admin grup dan aktif! Ketik .menu untuk mulai.');
-        }
         return;
       }
 
-      // Pending Owner Faiz approval
+      // Pending Owner Faiz approval: stay completely silent in group, notify Owner Faiz privately
       const reqId = fromUser ? String(fromUser.id) : '0';
       const reqName = fromUser
         ? ([fromUser.first_name, fromUser.last_name].filter(Boolean).join(' ') || fromUser.username || 'Pengguna')
@@ -793,7 +979,7 @@ if (bot) {
       createGroupRequest(chat.id, chat.title || 'Grup Telegram', reqId, reqName, reqUsername, botIsAdmin);
 
       const unameLabel = reqUsername ? `@${reqUsername}` : `ID: ${reqId}`;
-      const notifText = `📩 PERMINTAAN MASUKIN BOT KE GRUP\n\nGrup: ${chat.title || 'Grup Telegram'}\nID Grup: ${chat.id}\nPengaju: ${reqName} (${unameLabel})\nStatus Bot: ${botIsAdmin ? '✅ Sudah Admin' : '⚠️ Belum Admin'}\nWaktu: ${formatWib()}\n\nSetujui bot masuk & aktif di grup ini?`;
+      const notifText = `📩 PERMINTAAN MASUKIN BOT KE GRUP\n\nGrup: ${chat.title || 'Grup Telegram'}\nID Grup: ${chat.id}\nPengaju: ${reqName} (${unameLabel})\nStatus Bot: ${botIsAdmin ? '✅ Sudah Admin' : '⚠️ Belum Admin'}\nWaktu: ${formatWib()}\n\nSetujui bot aktif di grup ini?`;
 
       try {
         await ctx.telegram.sendMessage(
@@ -809,11 +995,6 @@ if (bot) {
       } catch (err) {
         console.error(`[${formatWib()}] Gagal kirim notif persetujuan ke owner:`, err.message);
       }
-
-      if (!botIsAdmin) {
-        return ctx.reply('⚠️ Bot wajib dijadikan Admin grup dulu ya! Permintaan masukin bot sudah dikirim ke Owner Faiz (@istamina) untuk persetujuan.');
-      }
-      return ctx.reply('⏳ Bot sudah jadi Admin! Menunggu persetujuan Owner Faiz (@istamina) untuk aktif di grup ini.');
     } catch (e) {
       console.error(`[${formatWib()}] my_chat_member error:`, e.message);
     }
@@ -839,19 +1020,11 @@ if (bot) {
       botIsAdmin = Boolean(member && (member.status === 'administrator' || member.status === 'creator'));
     } catch (_) {}
 
-    await ctx.answerCbQuery('Permintaan disetujui!');
+    await ctx.answerCbQuery('✅ Disetujui! Bot aktif di grup tanpa mengirim chat ke grup.', { show_alert: true });
     try {
       await ctx.editMessageText(
         `✅ PERMINTAAN DISETUJUI\n\nGrup: ${groupTitle}\nID Grup: ${groupId}\nStatus Bot: ${botIsAdmin ? 'Sudah Admin & Aktif' : 'Belum Admin'}\nWaktu: ${formatWib()}`
       );
-    } catch (_) {}
-
-    try {
-      if (botIsAdmin) {
-        await ctx.telegram.sendMessage(groupId, '✅ Permintaan masukin bot disetujui oleh Owner Faiz (@istamina)! SPIDERIZ BOT sekarang aktif di grup ini. Ketik .menu untuk mulai.');
-      } else {
-        await ctx.telegram.sendMessage(groupId, '✅ Disetujui oleh Owner Faiz (@istamina)! Bot wajib dijadikan Admin grup dulu agar fitur aktif.');
-      }
     } catch (_) {}
 
     if (requesterId && requesterId !== '0') {
@@ -871,7 +1044,7 @@ if (bot) {
     setGroupApproved(groupId, false);
     updateGroupRequestStatus(groupId, 'rejected');
 
-    await ctx.answerCbQuery('Permintaan ditolak!');
+    await ctx.answerCbQuery('❌ Permintaan ditolak! Bot keluar dari grup.', { show_alert: true });
     try {
       await ctx.editMessageText(`❌ PERMINTAAN DITOLAK\n\nID Grup: ${groupId}\nBot keluar dari grup tersebut.\nWaktu: ${formatWib()}`);
     } catch (_) {}
@@ -882,46 +1055,59 @@ if (bot) {
       } catch (_) {}
     }
     try {
-      await ctx.telegram.sendMessage(groupId, GROUP_REJECT_TEXT);
-    } catch (_) {}
-    try {
       await ctx.telegram.leaveChat(groupId);
     } catch (_) {}
   });
 
-  // Order Purchase Approval Flow (.buylimit / .buycoin)
-  bot.action(/^approve_order:(\d+)$/, async (ctx) => {
-    if (!isOwner(ctx)) {
-      return ctx.answerCbQuery('Khusus owner!', { show_alert: true });
-    }
+  // Order Cancel & Approval Flow (.buylimit / .buycoin)
+  bot.action(/^cancel_order:(\d+)$/, async (ctx) => {
     const orderId = Number(ctx.match[1]);
     const order = getOrder(orderId);
     if (!order) {
       return ctx.answerCbQuery('Pesanan tidak ditemukan.', { show_alert: true });
     }
+    if (String(ctx.from.id) !== String(order.user_id) && !isOwner(ctx)) {
+      return ctx.answerCbQuery('Bukan pesanan kamu!', { show_alert: true });
+    }
     if (order.status !== 'pending') {
       return ctx.answerCbQuery(`Pesanan sudah berstatus: ${order.status}`, { show_alert: true });
     }
-
-    let nextTotal = 0;
-    let buyerMsg = '';
-    if (order.item_type === 'limit') {
-      nextTotal = addLimit(order.user_id, order.amount);
-      buyerMsg = `hore ada kiriman limit dari owner faiz (@istamina), limit kamu bertambah ${order.amount} dan total limit kamu saat ini ${nextTotal}`;
-    } else {
-      nextTotal = addCoinDirect(order.user_id, order.amount);
-      buyerMsg = `hore ada kiriman coin dari owner faiz (@istamina), coin kamu bertambah ${order.amount} dan total coin kamu saat ini ${nextTotal}`;
+    updateOrderStatus(order.id, 'cancelled');
+    await ctx.answerCbQuery('Pesanan dibatalkan.');
+    try {
+      await ctx.editMessageCaption(`❌ PESANAN #${order.id} DIBATALKAN\n\nSilakan ketik .buylimit atau .buycoin lagi jika ingin memesan.`);
+    } catch (_) {
+      try {
+        await ctx.editMessageText(`❌ PESANAN #${order.id} DIBATALKAN.`);
+      } catch (__) {}
     }
+  });
 
-    updateOrderStatus(order.id, 'approved');
-    await ctx.answerCbQuery('Pesanan dikonfirmasi & otomatis terkirim!');
+  bot.action(/^approve_order:(\d+)$/, async (ctx) => {
+    if (!isOwner(ctx)) {
+      return ctx.answerCbQuery('Khusus owner!', { show_alert: true });
+    }
+    const orderId = Number(ctx.match[1]);
+    const res = approveOrderAtomically(orderId, 'owner', '', '');
+    if (!res.ok) {
+      return ctx.answerCbQuery(res.order ? `Pesanan sudah berstatus: ${res.order.status}` : 'Pesanan tidak ditemukan.', { show_alert: true });
+    }
+    const { order, nextTotal } = res;
+    const buyerMsg = order.item_type === 'limit'
+      ? `hore ada kiriman limit dari owner faiz (@istamina), limit kamu bertambah ${order.amount} dan total limit kamu saat ini ${nextTotal}`
+      : `hore ada kiriman coin dari owner faiz (@istamina), coin kamu bertambah ${order.amount} dan total coin kamu saat ini ${nextTotal}`;
+
+    await ctx.answerCbQuery('Pesanan dikonfirmasi & otomatis terkirim!', { show_alert: true });
 
     const buyerLabel = order.username ? `@${order.username}` : `${order.user_name} (ID: ${order.user_id})`;
+    const doneText = `✅ ORDER #${order.id} DIKONFIRMASI\n\nPembeli: ${order.user_name} (${buyerLabel})\nItem: ${order.amount} ${order.item_type.toUpperCase()}\nHarga: ${order.price}p\nTotal Baru Pembeli: ${nextTotal} ${order.item_type}\nWaktu: ${formatWib()}`;
     try {
-      await ctx.editMessageText(
-        `✅ ORDER #${order.id} DIKONFIRMASI\n\nPembeli: ${order.user_name} (${buyerLabel})\nItem: ${order.amount} ${order.item_type.toUpperCase()}\nHarga: ${order.price}p\nTotal Baru Pembeli: ${nextTotal} ${order.item_type}\nWaktu: ${formatWib()}`
-      );
-    } catch (_) {}
+      await ctx.editMessageCaption(doneText);
+    } catch (_) {
+      try {
+        await ctx.editMessageText(doneText);
+      } catch (__) {}
+    }
 
     try {
       await ctx.telegram.sendMessage(order.user_id, buyerMsg);
@@ -942,19 +1128,22 @@ if (bot) {
     }
 
     updateOrderStatus(order.id, 'rejected');
-    await ctx.answerCbQuery('Pesanan ditolak.');
+    await ctx.answerCbQuery('Pesanan ditolak.', { show_alert: true });
 
     const buyerLabel = order.username ? `@${order.username}` : `${order.user_name} (ID: ${order.user_id})`;
+    const rejText = `❌ ORDER #${order.id} DITOLAK\n\nPembeli: ${order.user_name} (${buyerLabel})\nItem: ${order.amount} ${order.item_type.toUpperCase()}\nHarga: ${order.price}p\nWaktu: ${formatWib()}`;
     try {
-      await ctx.editMessageText(
-        `❌ ORDER #${order.id} DITOLAK\n\nPembeli: ${order.user_name} (${buyerLabel})\nItem: ${order.amount} ${order.item_type.toUpperCase()}\nHarga: ${order.price}p\nWaktu: ${formatWib()}`
-      );
-    } catch (_) {}
+      await ctx.editMessageCaption(rejText);
+    } catch (_) {
+      try {
+        await ctx.editMessageText(rejText);
+      } catch (__) {}
+    }
 
     try {
       await ctx.telegram.sendMessage(
         order.user_id,
-        `❌ Maaf, pesanan #${order.id} (${order.amount} ${order.item_type} - ${order.price}p) ditolak oleh Owner Faiz (@istamina).`
+        `❌ Maaf, pesanan #${order.id} (${order.amount} ${order.item_type} - ${order.price}p) ditolak.`
       );
     } catch (_) {}
   });
@@ -962,6 +1151,7 @@ if (bot) {
   bot.on('new_chat_members', async (ctx) => {
     if (!isGroupChat(ctx)) return;
     const group = await syncGroupMetadata(ctx);
+    if (group.is_approved !== 1) return;
     for (const member of ctx.message.new_chat_members) {
       if (member.is_bot) continue;
       getUser(member.id, member);
@@ -977,6 +1167,7 @@ if (bot) {
   bot.on('left_chat_member', async (ctx) => {
     if (!isGroupChat(ctx)) return;
     const group = await syncGroupMetadata(ctx);
+    if (group.is_approved !== 1) return;
     const member = ctx.message.left_chat_member;
     if (member && !member.is_bot && group && group.welcome_on && group.left_text) {
       const msg = group.left_text.replace(/\{nama\}/gi, member.first_name || 'Member').replace(/\{grup\}/gi, ctx.chat.title || 'Grup');
@@ -986,7 +1177,8 @@ if (bot) {
 
   bot.on('photo', async (ctx) => {
     if (isGroupChat(ctx)) {
-      const group = getGroup(ctx.chat.id);
+      const group = getGroup(ctx.chat.id, ctx.chat.title);
+      if (group.is_approved !== 1) return;
       if (group.antifoto && !isOwner(ctx) && !(await isGroupAdmin(ctx))) {
         try {
           await ctx.deleteMessage();
@@ -994,18 +1186,14 @@ if (bot) {
         } catch (_) {}
         return;
       }
+    } else if (isPrivateBotBlocked(ctx)) {
+      return ctx.reply(PRIVATE_BOT_BLOCKED_TEXT);
     }
 
     const caption = (ctx.message.caption || '').trim().toLowerCase();
     if (caption === '.stiker' || caption === '.sticker') {
-      if (isGroupChat(ctx) && !isOwner(ctx)) {
-        const grp = getGroup(ctx.chat.id, ctx.chat.title);
-        if (grp.is_approved !== 1) {
-          return ctx.reply('⏳ Grup ini belum mendapat persetujuan Owner Faiz (@istamina).');
-        }
-        if (!(await isBotAdminInGroup(ctx))) {
-          return ctx.reply('⚠️ Bot wajib dijadikan Admin grup dulu agar bisa digunakan di grup ini!');
-        }
+      if (isGroupChat(ctx) && !isOwner(ctx) && !(await isBotAdminInGroup(ctx))) {
+        return ctx.reply('⚠️ Bot wajib dijadikan Admin grup dulu agar bisa digunakan di grup ini!');
       }
       const limitCheck = useLimit(ctx.from.id, 1);
       if (!limitCheck.ok) {
@@ -1025,10 +1213,96 @@ if (bot) {
       return ctx.replyWithSticker({ source: wmWebp });
     }
 
-    if (!isGroupChat(ctx)) {
-      if (isPrivateBotBlocked(ctx)) {
-        return ctx.reply(PRIVATE_BOT_BLOCKED_TEXT);
+    // Automatic QRIS Payment Verification (no need to DM Owner Faiz)
+    const isPayCaption = /^\.(bayar|bukti|cek)\b/i.test(caption);
+    const replyMsg = ctx.message.reply_to_message;
+    const replyTxt = replyMsg ? (replyMsg.caption || replyMsg.text || '') : '';
+    const isReplyToOrder = Boolean(replyTxt && /PESANAN\s*#\d+/i.test(replyTxt));
+    const pendingOrder = getLatestPendingOrder(ctx.from.id);
+
+    if (isPayCaption || isReplyToOrder || (!isGroupChat(ctx) && pendingOrder)) {
+      if (!pendingOrder) {
+        return ctx.reply('Kamu tidak memiliki pesanan aktif. Ketik .buylimit 200 atau .buycoin 500 terlebih dahulu.');
       }
+
+      const photos = ctx.message.photo;
+      const largest = photos[photos.length - 1];
+      await ctx.reply(`⏳ Sistem sedang mengecek bukti pembayaran QRIS untuk Pesanan #${pendingOrder.id} (Rp ${pendingOrder.price})...`);
+
+      try {
+        const fileLink = await ctx.telegram.getFileLink(largest.file_id);
+        const imgRes = await axios.get(fileLink.href, { responseType: 'arraybuffer', timeout: 20000 });
+        const imgBuf = Buffer.from(imgRes.data);
+        const receiptHash = crypto.createHash('sha256').update(imgBuf).digest('hex');
+
+        const dupHashCheck = isReceiptDuplicate(receiptHash, null);
+        if (dupHashCheck.duplicate) {
+          return ctx.reply(`❌ Bukti pembayaran ditolak otomatis: ${dupHashCheck.reason}`);
+        }
+
+        const verification = await verifyQrisReceiptWithGemini(imgBuf, 'image/jpeg', pendingOrder.price);
+
+        if (!verification.available) {
+          // Fallback to Owner buttons only if GEMINI_API_KEY is not configured on host
+          const buyerLabel = pendingOrder.username ? `@${pendingOrder.username}` : `${pendingOrder.user_name} (ID: ${pendingOrder.user_id})`;
+          try {
+            await ctx.telegram.sendPhoto(
+              OWNER_ID,
+              largest.file_id,
+              {
+                caption:
+                  `🧾 BUKTI QRIS ORDER #${pendingOrder.id}\n` +
+                  `Pembeli: ${pendingOrder.user_name} (${buyerLabel})\n` +
+                  `Item: ${pendingOrder.amount} ${pendingOrder.item_type.toUpperCase()} (${pendingOrder.price}p)`,
+                ...Markup.inlineKeyboard([
+                  [
+                    Markup.button.callback('✅ Konfirmasi & Kirim', `approve_order:${pendingOrder.id}`),
+                    Markup.button.callback('❌ Tolak', `reject_order:${pendingOrder.id}`)
+                  ]
+                ])
+              }
+            );
+          } catch (_) {}
+          return ctx.reply('⚠️ Verifikasi otomatis AI sedang nonaktif (GEMINI_API_KEY belum diisi). Bukti pembayaran sudah diteruskan untuk dicek.');
+        }
+
+        if (!verification.isPaymentReceipt || !verification.isSuccess) {
+          return ctx.reply(
+            `❌ Bukti pembayaran ditolak otomatis oleh sistem.\nAlasan: ${verification.reason || 'Bukan screenshot bukti transfer QRIS yang berhasil.'}\nPastikan mengirim foto bukti transfer dengan status BERHASIL dan nominal Rp ${pendingOrder.price}.`
+          );
+        }
+
+        if (Number(verification.amountPaid || 0) < Number(pendingOrder.price)) {
+          return ctx.reply(
+            `❌ Nominal transfer kurang / tidak sesuai!\nTerbaca sistem: Rp ${Number(verification.amountPaid || 0)}\nHarga Pesanan #${pendingOrder.id}: Rp ${pendingOrder.price}`
+          );
+        }
+
+        const dupRefCheck = isReceiptDuplicate(null, verification.referenceId);
+        if (dupRefCheck.duplicate) {
+          return ctx.reply(`❌ Bukti pembayaran ditolak otomatis: ${dupRefCheck.reason}`);
+        }
+
+        const approval = approveOrderAtomically(pendingOrder.id, 'auto_qris_ai', receiptHash, verification.referenceId || '');
+        if (!approval.ok) {
+          return ctx.reply('Pesanan ini sudah diproses sebelumnya.');
+        }
+
+        const itemLabel = pendingOrder.item_type;
+        const deliveryMsg = `hore ada kiriman ${itemLabel} dari owner faiz (@istamina), ${itemLabel} kamu bertambah ${pendingOrder.amount} dan total ${itemLabel} kamu saat ini ${approval.nextTotal}`;
+
+        return ctx.reply(
+          `✅ PEMBAYARAN OTOMATIS TERVERIFIKASI!\n` +
+          `Order #${pendingOrder.id} (${pendingOrder.amount} ${itemLabel.toUpperCase()} - Rp ${pendingOrder.price}) lunas!\n\n` +
+          `${deliveryMsg}`
+        );
+      } catch (err) {
+        console.error(`[${formatWib()}] Auto QRIS photo check error:`, err.message);
+        return ctx.reply('Gagal memproses foto bukti pembayaran. Silakan kirim ulang foto bukti transfer yang jelas.');
+      }
+    }
+
+    if (!isGroupChat(ctx)) {
       const anon = getAnonymousSession(ctx.from.id);
       if (anon && anon.status === 'paired' && anon.partner_id) {
         const largest = ctx.message.photo[ctx.message.photo.length - 1];
@@ -1040,7 +1314,8 @@ if (bot) {
 
   bot.on('sticker', async (ctx) => {
     if (isGroupChat(ctx)) {
-      const group = getGroup(ctx.chat.id);
+      const group = getGroup(ctx.chat.id, ctx.chat.title);
+      if (group.is_approved !== 1) return;
       if (group.antistiker && !isOwner(ctx) && !(await isGroupAdmin(ctx))) {
         try {
           await ctx.deleteMessage();
@@ -1062,7 +1337,8 @@ if (bot) {
 
   bot.on('video', async (ctx) => {
     if (isGroupChat(ctx)) {
-      const group = getGroup(ctx.chat.id);
+      const group = getGroup(ctx.chat.id, ctx.chat.title);
+      if (group.is_approved !== 1) return;
       if (group.antivideo && !isOwner(ctx) && !(await isGroupAdmin(ctx))) {
         try {
           await ctx.deleteMessage();
@@ -1085,6 +1361,11 @@ if (bot) {
   bot.on('text', async (ctx) => {
     const text = (ctx.message.text || '').trim();
     if (!text) return;
+
+    if (isGroupChat(ctx)) {
+      const grp = getGroup(ctx.chat.id, ctx.chat.title);
+      if (grp.is_approved !== 1) return;
+    }
 
     if (isPrivateBotBlocked(ctx)) {
       return ctx.reply(PRIVATE_BOT_BLOCKED_TEXT);
@@ -1240,34 +1521,34 @@ if (bot) {
 
       // --- .me ---
       if (cmd === 'me') {
-        let postinganCount = Number(freshUser.total_postingan || 0);
-        let giftCount = Number(freshUser.total_gift || 0);
+        let giftCount = 0;
         let bestPhotoId = null;
 
         try {
           const photos = await ctx.telegram.getUserProfilePhotos(ctx.from.id, 0, 1);
-          postinganCount = Number(photos && photos.total_count ? photos.total_count : 0);
           if (photos && photos.total_count > 0 && photos.photos[0] && photos.photos[0].length > 0) {
             bestPhotoId = photos.photos[0][photos.photos[0].length - 1].file_id;
           }
         } catch (_) {}
 
         try {
-          const ownedGifts = await ctx.telegram.callApi('getUserGifts', { user_id: Number(ctx.from.id) });
+          const ownedGifts = await ctx.telegram.callApi('getUserGifts', {
+            user_id: Number(ctx.from.id),
+            limit: 100
+          });
           if (ownedGifts && typeof ownedGifts.total_count === 'number') {
             giftCount = ownedGifts.total_count;
           } else if (ownedGifts && Array.isArray(ownedGifts.gifts)) {
             giftCount = ownedGifts.gifts.length;
           }
-        } catch (_) {}
+        } catch (err) {
+          console.error(`[${formatWib()}] getUserGifts error for ${ctx.from.id}:`, err.message);
+        }
 
-        db.prepare('UPDATE users SET total_postingan = ?, total_gift = ? WHERE id = ?')
-          .run(postinganCount, giftCount, String(ctx.from.id));
+        db.prepare('UPDATE users SET total_postingan = 0, total_gift = ? WHERE id = ?')
+          .run(giftCount, String(ctx.from.id));
 
-        const caption = formatMeText(freshUser, isOwner(ctx), {
-          postingan: postinganCount,
-          gift: giftCount
-        });
+        const caption = formatMeText(freshUser, isOwner(ctx), { gift: giftCount });
 
         if (bestPhotoId) {
           try {
@@ -1277,22 +1558,23 @@ if (bot) {
         return ctx.reply(caption);
       }
 
-      // --- MENU RANDOM: .buylimit & .buycoin ---
+      // --- MENU RANDOM: .buylimit & .buycoin (QRIS Otomatis) ---
       if (cmd === 'buylimit' || cmd === 'buycoin') {
         const itemType = cmd === 'buylimit' ? 'limit' : 'coin';
         const amount = parseInt(args[0] || '', 10);
-        if (!amount || Number.isNaN(amount) || amount < 100 || amount > 1000 || amount % 100 !== 0) {
+        const validPackages = [200, 500, 1000];
+        if (!validPackages.includes(amount)) {
           return ctx.reply(
-            `🛒 BELI ${itemType.toUpperCase()} SPIDERIZ BOT\n\n` +
-            `Masukkan kelipatan 100 (minimal 100, maksimal 1000).\n` +
-            `Daftar Harga:\n` +
-            `• 100 = 200p\n• 200 = 300p\n• 300 = 400p\n• 400 = 500p\n• 500 = 600p\n` +
-            `• 600 = 700p\n• 700 = 800p\n• 800 = 900p\n• 900 = 1000p\n• 1000 = 1100p\n\n` +
-            `Contoh: .${cmd} 100`
+            `🛒 BELI ${itemType.toUpperCase()} SPIDERIZ BOT (QRIS OTOMATIS)\n\n` +
+            `Pilih paket yang tersedia (maksimal 1000):\n` +
+            `• 200 ${itemType} = Rp 200 (200p)\n` +
+            `• 500 ${itemType} = Rp 500 (500p)\n` +
+            `• 1000 ${itemType} = Rp 1.000 (1000p)\n\n` +
+            `Contoh: .${cmd} 200 atau .${cmd} 500 atau .${cmd} 1000`
           );
         }
 
-        const price = amount + 100;
+        const price = amount;
         const order = createOrder(
           ctx.from.id,
           freshUser.name,
@@ -1303,34 +1585,27 @@ if (bot) {
         );
 
         const buyerLabel = freshUser.push_name ? `@${freshUser.push_name}` : `${freshUser.name} (ID: ${ctx.from.id})`;
-        try {
-          await ctx.telegram.sendMessage(
-            OWNER_ID,
-            `🛒 PESANAN BARU #${order.id}\n\n` +
-            `Pembeli: ${freshUser.name} (${buyerLabel})\n` +
-            `ID Telegram: ${ctx.from.id}\n` +
-            `Item: ${amount} ${itemType.toUpperCase()}\n` +
-            `Total Harga: ${price}p\n` +
-            `Waktu: ${formatWib()}\n\n` +
-            `Klik Konfirmasi setelah pembayaran diterima untuk otomatis mengirim ${itemType} ke akun pembeli.`,
-            Markup.inlineKeyboard([
-              [
-                Markup.button.callback('✅ Konfirmasi & Kirim', `approve_order:${order.id}`),
-                Markup.button.callback('❌ Tolak', `reject_order:${order.id}`)
-              ]
-            ])
-          );
-        } catch (err) {
-          console.error(`[${formatWib()}] Gagal kirim notif order ke owner:`, err.message);
-        }
-
-        return ctx.reply(
-          `🧾 PESANAN #${order.id} DIBUAT\n\n` +
+        const orderCaption =
+          `🧾 PESANAN #${order.id}\n` +
+          `Akun Tujuan: ${buyerLabel}\n` +
           `Item: ${amount} ${itemType.toUpperCase()}\n` +
-          `Total Bayar: ${price}p\n` +
-          `Tujuan Akun: ${buyerLabel}\n\n` +
-          `Silakan lakukan pembayaran ke Owner Faiz (@istamina). Setelah Owner Faiz mengkonfirmasi, ${amount} ${itemType} akan otomatis masuk ke akun kamu dan bot akan mengirim notifikasi!`
-        );
+          `Total Bayar: Rp ${price.toLocaleString('id-ID')} (${price}p)\n\n` +
+          `📲 Scan QRIS di atas untuk membayar (tanpa perlu chat owner).\n` +
+          `Setelah bayar, kirim foto / screenshot bukti transfer ke bot ini ` +
+          (isGroupChat(ctx) ? `(reply pesan ini dengan foto + caption .bayar)` : `(langsung kirim fotonya di chat ini)`) +
+          ` untuk dicek & dikirim OTOMATIS oleh sistem!`;
+
+        const cancelKb = Markup.inlineKeyboard([
+          [Markup.button.callback('❌ Batalkan Pesanan', `cancel_order:${order.id}`)]
+        ]);
+
+        if (fs.existsSync(QRIS_IMAGE_PATH)) {
+          return ctx.replyWithPhoto(
+            { source: QRIS_IMAGE_PATH },
+            { caption: orderCaption, ...cancelKb }
+          );
+        }
+        return ctx.reply(orderCaption, cancelKb);
       }
 
       // --- TRANSFER LIMIT & COIN (.tflimit & .tfcoin) ---
@@ -1723,24 +1998,24 @@ if (bot) {
         if (!argsText) return ctx.reply('Contoh: .bratvid spideriz bot keren');
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-        const webp = await createBratVidSticker(argsText, freshUser);
-        return ctx.replyWithSticker({ source: webp });
+        const res = await createBratVidSticker(argsText, freshUser);
+        return ctx.replyWithSticker({ source: res.buffer, filename: res.filename });
       }
 
       if (cmd === 'ttp') {
         if (!argsText) return ctx.reply('Contoh: .ttp halo dunia');
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-        const webp = await createTtpSticker(argsText, freshUser, false);
-        return ctx.replyWithSticker({ source: webp });
+        const res = await createTtpSticker(argsText, freshUser, false);
+        return ctx.replyWithSticker({ source: res.buffer, filename: res.filename });
       }
 
       if (cmd === 'attp') {
         if (!argsText) return ctx.reply('Contoh: .attp spideriz bot');
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-        const webp = await createTtpSticker(argsText, freshUser, true);
-        return ctx.replyWithSticker({ source: webp });
+        const res = await createTtpSticker(argsText, freshUser, true);
+        return ctx.replyWithSticker({ source: res.buffer, filename: res.filename });
       }
 
       if (cmd === 'qc') {
@@ -1774,6 +2049,20 @@ if (bot) {
           ? displayNameWithOwner(getUser(replyMsg.from.id, replyMsg.from))
           : displayNameWithOwner(freshUser);
         const webp = await createIphoneTextSticker(targetText, sender, freshUser);
+        return ctx.replyWithSticker({ source: webp });
+      }
+
+      if (cmd === 'stikerteksip2') {
+        const replyMsg = ctx.message.reply_to_message;
+        const repliedText = replyMsg ? (replyMsg.text || replyMsg.caption || '') : '';
+        const targetText = argsText || repliedText;
+        if (!targetText) {
+          return ctx.reply('Contoh: .stikerteksip2 halo guys atau reply chat dengan .stikerteksip2');
+        }
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+
+        const webp = await createIphoneNotesSticker(targetText, freshUser);
         return ctx.replyWithSticker({ source: webp });
       }
 
@@ -1860,13 +2149,44 @@ if (bot) {
 
       if (cmd === 'daftarhbd') {
         if (!isGroupChat(ctx)) return ctx.reply('Perintah ini hanya bisa dipakai di dalam grup.');
-        if (!/^\d{2}-\d{2}-\d{4}$/.test(args[0] || '')) {
-          return ctx.reply('Format salah! Gunakan: .daftarhbd DD-MM-YYYY\nContoh: .daftarhbd 17-08-2004');
+        const monthMap = {
+          januari: 1, jan: 1, january: 1,
+          februari: 2, feb: 2, february: 2,
+          maret: 3, mar: 3, march: 3,
+          april: 4, apr: 4,
+          mei: 5, may: 5,
+          juni: 6, jun: 6, june: 6,
+          juli: 7, jul: 7, july: 7,
+          agustus: 8, agu: 8, agt: 8, aug: 8, august: 8,
+          september: 9, sep: 9, sept: 9,
+          oktober: 10, okt: 10, oct: 10, october: 10,
+          november: 11, nov: 11,
+          desember: 12, des: 12, dec: 12, december: 12
+        };
+        const monthNames = ['', 'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
+        const maxDays = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+        let dd = 0;
+        let mm = 0;
+        const cleanInput = String(argsText || '').trim().toLowerCase();
+        const textMatch = cleanInput.match(/^(\d{1,2})\s+([a-z]+)$/);
+        const numMatch = cleanInput.match(/^(\d{1,2})[-/\s](\d{1,2})(?:[-/]\d{2,4})?$/);
+
+        if (textMatch) {
+          dd = Number(textMatch[1]);
+          mm = monthMap[textMatch[2]] || 0;
+        } else if (numMatch) {
+          dd = Number(numMatch[1]);
+          mm = Number(numMatch[2]);
         }
-        const [dd, mm, yyyy] = args[0].split('-').map(Number);
-        if (dd < 1 || dd > 31 || mm < 1 || mm > 12 || yyyy < 1940 || yyyy > 2025) {
-          return ctx.reply('Tanggal lahir tidak valid!');
+
+        if (!dd || !mm || mm < 1 || mm > 12 || dd < 1 || dd > maxDays[mm]) {
+          return ctx.reply('Format salah! Cukup tanggal & bulan.\nContoh: .daftarhbd 18 maret');
         }
+
+        const ddmm = `${String(dd).padStart(2, '0')}-${String(mm).padStart(2, '0')}`;
+        const prettyDate = `${dd} ${monthNames[mm]}`;
+
         db.prepare(`
           INSERT INTO hbd (group_id, user_id, username, name, birth_date, last_wished_year, created_at)
           VALUES (?, ?, ?, ?, ?, 0, ?)
@@ -1874,20 +2194,54 @@ if (bot) {
             username = excluded.username,
             name = excluded.name,
             birth_date = excluded.birth_date
-        `).run(String(ctx.chat.id), String(ctx.from.id), ctx.from.username || '', freshUser.name, args[0], Date.now());
-        return ctx.reply(`🎂 Berhasil daftar HBD untuk ${displayNameWithOwner(freshUser)} (${args[0]}). Bot akan mengucapkan tepat jam 00:00 WIB!`);
+        `).run(String(ctx.chat.id), String(ctx.from.id), ctx.from.username || '', freshUser.name, ddmm, Date.now());
+        return ctx.reply(`🎂 Berhasil daftar HBD untuk ${displayNameWithOwner(freshUser)} (${prettyDate}). Bot akan mengucapkan tepat jam 00:00 WIB!`);
       }
 
       if (cmd === 'listdaftarhbd') {
         if (!isGroupChat(ctx)) return ctx.reply('Perintah ini hanya bisa dipakai di dalam grup.');
         const list = db.prepare('SELECT * FROM hbd WHERE group_id = ? ORDER BY birth_date ASC').all(String(ctx.chat.id));
-        if (list.length === 0) return ctx.reply('Belum ada yang daftar HBD di grup ini. Ketik .daftarhbd DD-MM-YYYY');
+        if (list.length === 0) return ctx.reply('Belum ada yang daftar HBD di grup ini. Ketik .daftarhbd 18 maret');
+        const monthNames = ['', 'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
         const lines = list.map((r, i) => {
           const isOwn = String(r.user_id) === OWNER_ID;
           const nm = isOwn ? 'Faiz 👑 [OWNER]' : r.name;
-          return `${i + 1}. ${nm} — ${r.birth_date}`;
+          const parts = String(r.birth_date || '').split('-');
+          const pretty = parts.length >= 2 && monthNames[Number(parts[1])]
+            ? `${Number(parts[0])} ${monthNames[Number(parts[1])]}`
+            : r.birth_date;
+          return `${i + 1}. ${nm} — ${pretty}`;
         });
         return ctx.reply(`🎂 DAFTAR HBD GRUP\n\n${lines.join('\n')}`);
+      }
+
+      if (cmd === 'hapushbd') {
+        if (!isGroupChat(ctx)) return ctx.reply('Perintah ini hanya bisa dipakai di dalam grup.');
+        const adminOrOwner = isOwner(ctx) || (await isGroupAdmin(ctx));
+        if (adminOrOwner) {
+          const info = db.prepare('DELETE FROM hbd WHERE group_id = ?').run(String(ctx.chat.id));
+          return ctx.reply(`🗑️ Semua daftar HBD di grup ini (${info.changes} data) telah dihapus oleh ${displayNameWithOwner(freshUser)}!`);
+        }
+        const info = db.prepare('DELETE FROM hbd WHERE group_id = ? AND user_id = ?').run(String(ctx.chat.id), String(ctx.from.id));
+        if (info.changes === 0) {
+          return ctx.reply('Kamu belum terdaftar di daftar HBD grup ini.');
+        }
+        return ctx.reply(`✅ Daftar HBD milik ${displayNameWithOwner(freshUser)} berhasil dihapus!`);
+      }
+
+      if (cmd === 'hapusabsen') {
+        if (!isGroupChat(ctx)) return ctx.reply('Perintah ini hanya bisa dipakai di dalam grup.');
+        const adminOrOwner = isOwner(ctx) || (await isGroupAdmin(ctx));
+        if (adminOrOwner) {
+          const info = db.prepare('DELETE FROM absen WHERE group_id = ?').run(String(ctx.chat.id));
+          db.prepare('DELETE FROM absen_sessions WHERE group_id = ?').run(String(ctx.chat.id));
+          return ctx.reply(`🗑️ Semua daftar absen di grup ini (${info.changes} peserta) telah dihapus oleh ${displayNameWithOwner(freshUser)}!`);
+        }
+        const info = db.prepare('DELETE FROM absen WHERE group_id = ? AND user_id = ?').run(String(ctx.chat.id), String(ctx.from.id));
+        if (info.changes === 0) {
+          return ctx.reply('Kamu belum mengisi absen di sesi ini.');
+        }
+        return ctx.reply(`✅ Absen milik ${displayNameWithOwner(freshUser)} berhasil dihapus!`);
       }
 
       if (cmd === 'cekabsen' || cmd === 'absen') {
@@ -2167,8 +2521,8 @@ if (bot) {
         return ctx.reply(`🪞 SIAPAKAH AKU?\n${displayNameWithOwner(freshUser)} adalah: ${roles[Math.floor(Math.random() * roles.length)]}`);
       }
 
-      if (cmd === 'alay') {
-        if (!argsText) return ctx.reply('Contoh: .alay aku keren banget');
+      if (cmd === 'alaykata') {
+        if (!argsText) return ctx.reply('Contoh: .alaykata aku keren banget');
         const map = { a: '4', e: '3', i: '1', o: '0', s: '5', g: '9' };
         const converted = argsText
           .split('')
@@ -2179,6 +2533,19 @@ if (bot) {
           })
           .join('');
         return ctx.reply(converted);
+      }
+
+      if (cmd === 'alay') {
+        const replyMsg = ctx.message.reply_to_message;
+        const targetLabel = argsText ||
+          (replyMsg && replyMsg.from ? displayNameWithOwner(getUser(replyMsg.from.id, replyMsg.from)) : displayNameWithOwner(freshUser));
+        const pct = Math.floor(Math.random() * 101);
+        let verdict = 'Kalem & normal banget!';
+        if (pct >= 85) verdict = 'Alay stadium akhir, tolong selamatkan keyboardnya!';
+        else if (pct >= 65) verdict = 'Lumayan alay, sering ngetik 4l4y nih pasti!';
+        else if (pct >= 40) verdict = 'Setengah alay, masih aman lah ya.';
+        else if (pct >= 15) verdict = 'Sedikit alay tapi masih elegan.';
+        return ctx.reply(`😎 CEK SEBERAPA ALAY\nTarget: ${targetLabel}\nTingkat Alay: ${pct}%\nKeterangan: ${verdict}`);
       }
 
       if (cmd === 'tarot') {
@@ -2279,12 +2646,9 @@ if (bot) {
       }
     }
 
-    // 6. Non-command text fallback: Exact Welcome Message (skip in unapproved/non-admin groups)
+    // 6. Non-command text fallback: Exact Welcome Message ONLY in private chat (no group spam!)
     if (isGroupChat(ctx)) {
-      const grp = getGroup(ctx.chat.id, ctx.chat.title);
-      if (grp.is_approved !== 1 || !(await isBotAdminInGroup(ctx))) {
-        return;
-      }
+      return;
     }
     return ctx.reply(WELCOME_TEXT);
   });

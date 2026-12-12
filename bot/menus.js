@@ -10,7 +10,6 @@ function formatMeText(user, isOwnerFlag, telegramCounts = {}) {
     : (user.push_name ? `@${user.push_name}` : '-');
   const limitDisplay = isOwnerFlag ? 'Unlimited' : `${Number(user.limit_count ?? 100)} limit`;
   const coinDisplay = isOwnerFlag ? 'Unlimited' : `${Number(user.coin ?? 0)} coin`;
-  const postinganVal = Number(telegramCounts.postingan ?? user.total_postingan ?? 0);
   const giftVal = Number(telegramCounts.gift ?? user.total_gift ?? 0);
   const roleVal = isOwnerFlag ? 'OWNER' : 'MEMBER';
 
@@ -20,7 +19,6 @@ function formatMeText(user, isOwnerFlag, telegramCounts = {}) {
 🕸 username: ${uname}
 🔥 limit: ${limitDisplay}
 🪙 coin: ${coinDisplay}
-💥 postingan: ${postinganVal}
 🎁 gift: ${giftVal}
 👑 ${roleVal}`;
 }
@@ -106,7 +104,9 @@ const MENU_GRUP = `MENU GRUP
 .open
 .close
 .mulaiabsen
+.absen
 .cekabsen
+.hapusabsen
 .linkgrup
 .listadmin
 .tagme
@@ -115,6 +115,7 @@ const MENU_GRUP = `MENU GRUP
 .sider
 .daftarhbd
 .listdaftarhbd
+.hapushbd
 .hidetag
 .pinchat
 .unpinchat`;
@@ -129,6 +130,7 @@ const MENU_FUN = `MENU FUN
 .santet
 .siapakahaku
 .alay
+.alaykata
 .couplegc
 .listcouplegc
 .tarot
@@ -142,6 +144,7 @@ const MENU_STIKER = `MENU STIKER
 .bratvid
 .qc (teks) (warna)
 .stikerteksip (teks / reply chat)
+.stikerteksip2 (teks / reply chat)
 .emojimix
 .stiker
 .wm
@@ -166,19 +169,14 @@ const MENU_RANDOM = `MENU RANDOM
 .buylimit
 .buycoin
 
-Harga Limit / Coin:
-100 = 200p
-200 = 300p
-300 = 400p
-400 = 500p
-500 = 600p
-600 = 700p
-700 = 800p
-800 = 900p
-900 = 1000p
-1000 = 1100p (Max 1000)
+Harga Limit / Coin (QRIS Otomatis):
+200 = 200p
+500 = 500p
+1000 = 1000p (Max 1000)
 
-Cara pakai: .buylimit 100 atau .buycoin 100`;
+Cara pakai:
+Ketik .buylimit 200 atau .buycoin 500
+Bot akan kirim QRIS, lalu kirim bukti bayar ke bot untuk dicek otomatis oleh sistem!`;
 
 const MENU_AI = `MENU AI
 .ngobrolai

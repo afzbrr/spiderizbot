@@ -175,6 +175,9 @@ function initDb() {
       amount INTEGER NOT NULL,
       price INTEGER NOT NULL,
       status TEXT DEFAULT 'pending',
+      receipt_ref TEXT DEFAULT '',
+      receipt_hash TEXT DEFAULT '',
+      verified_by TEXT DEFAULT '',
       created_at INTEGER
     );
   `);
@@ -193,6 +196,9 @@ function initDb() {
   ensureColumn('groups', 'member_count', 'INTEGER DEFAULT 0');
   ensureColumn('groups', 'is_approved', 'INTEGER DEFAULT 0');
   ensureColumn('hbd', 'last_wished_year', 'INTEGER DEFAULT 0');
+  ensureColumn('orders', 'receipt_ref', "TEXT DEFAULT ''");
+  ensureColumn('orders', 'receipt_hash', "TEXT DEFAULT ''");
+  ensureColumn('orders', 'verified_by', "TEXT DEFAULT ''");
 
   const now = Date.now();
   db.prepare(`
@@ -448,6 +454,42 @@ function getOrder(orderId) {
   return db.prepare('SELECT * FROM orders WHERE id = ?').get(Number(orderId));
 }
 
+function getLatestPendingOrder(userId) {
+  return db.prepare("SELECT * FROM orders WHERE user_id = ? AND status = 'pending' ORDER BY id DESC LIMIT 1").get(String(userId));
+}
+
+function isReceiptDuplicate(receiptHash, receiptRef) {
+  if (receiptHash) {
+    const byHash = db.prepare("SELECT id FROM orders WHERE status = 'approved' AND receipt_hash = ? LIMIT 1").get(String(receiptHash));
+    if (byHash) return { duplicate: true, orderId: byHash.id, reason: 'Foto bukti transfer ini sudah pernah dipakai.' };
+  }
+  const cleanRef = String(receiptRef || '').trim();
+  if (cleanRef && cleanRef.length >= 5) {
+    const byRef = db.prepare("SELECT id FROM orders WHERE status = 'approved' AND LOWER(receipt_ref) = LOWER(?) LIMIT 1").get(cleanRef);
+    if (byRef) return { duplicate: true, orderId: byRef.id, reason: `Nomor referensi (${cleanRef}) sudah pernah dipakai.` };
+  }
+  return { duplicate: false };
+}
+
+function approveOrderAtomically(orderId, verifiedBy = 'auto_qris_ai', receiptHash = '', receiptRef = '') {
+  const tx = db.transaction(() => {
+    const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(Number(orderId));
+    if (!order || order.status !== 'pending') {
+      return { ok: false, order };
+    }
+    db.prepare(
+      "UPDATE orders SET status = 'approved', verified_by = ?, receipt_hash = ?, receipt_ref = ? WHERE id = ? AND status = 'pending'"
+    ).run(verifiedBy, String(receiptHash || ''), String(receiptRef || ''), Number(orderId));
+
+    const nextTotal = order.item_type === 'limit'
+      ? addLimit(order.user_id, order.amount)
+      : addCoinDirect(order.user_id, order.amount);
+
+    return { ok: true, order, nextTotal };
+  });
+  return tx();
+}
+
 function updateOrderStatus(orderId, status) {
   db.prepare('UPDATE orders SET status = ? WHERE id = ?').run(status, Number(orderId));
 }
@@ -522,6 +564,9 @@ module.exports = {
   getTopCoinUsers,
   createOrder,
   getOrder,
+  getLatestPendingOrder,
+  isReceiptDuplicate,
+  approveOrderAtomically,
   updateOrderStatus,
   getTopGroups,
   getStats,
