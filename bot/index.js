@@ -732,59 +732,29 @@ async function createIphoneChatQuoteSticker(text, _senderName, user) {
     })
     .join('');
 
-  const emojiCenterY = reactionY + 17.5;
-  const emojiSvg = `
-    <!-- 👍 Thumbs Up -->
-    <g transform="translate(${reactionX + 24}, ${emojiCenterY})">
-      <path d="M-4,-1 L-1,-7.5 C-0.5,-8.5 1.2,-8.2 1.2,-6.5 L1,-2.5 L5.5,-2.5 C6.8,-2.5 7.5,-1.5 7.2,-0.3 L6.1,5.2 C5.8,6.4 4.8,7 3.5,7 L-3.5,7 L-3.5,-1 Z" fill="#fbbf24" stroke="#b45309" stroke-width="0.7" stroke-linejoin="round"/>
-      <rect x="-7.2" y="-0.8" width="3.7" height="7.8" rx="1" fill="#f59e0b" stroke="#b45309" stroke-width="0.7"/>
-      <line x1="2.5" y1="0.2" x2="6" y2="0.2" stroke="#d97706" stroke-width="0.6" stroke-linecap="round"/>
-      <line x1="2.5" y1="2.6" x2="5.7" y2="2.6" stroke="#d97706" stroke-width="0.6" stroke-linecap="round"/>
-      <line x1="2.5" y1="4.8" x2="5.2" y2="4.8" stroke="#d97706" stroke-width="0.6" stroke-linecap="round"/>
-    </g>
-    <!-- ❤️ Red Heart -->
-    <g transform="translate(${reactionX + 53}, ${emojiCenterY})">
-      <path d="M0,7.2 C-0.6,6.8 -7.8,2.2 -7.8,-2.8 C-7.8,-5.5 -5.7,-7.3 -3.3,-7.3 C-1.6,-7.3 -0.4,-6.3 0,-5.1 C0.4,-6.3 1.6,-7.3 3.3,-7.3 C5.7,-7.3 7.8,-5.5 7.8,-2.8 C7.8,2.2 0.6,6.8 0,7.2 Z" fill="#ef4444" stroke="#b91c1c" stroke-width="0.6"/>
-      <ellipse cx="-3.6" cy="-4.1" rx="1.6" ry="1" transform="rotate(-25 -3.6 -4.1)" fill="#fca5a5" fill-opacity="0.7"/>
-    </g>
-    <!-- 😂 Laughing with Tears -->
-    <g transform="translate(${reactionX + 82}, ${emojiCenterY})">
-      <circle r="8.2" fill="#fbbf24" stroke="#d97706" stroke-width="0.6"/>
-      <path d="M-4.8,-2.6 Q-3.2,-4.4 -1.6,-2.6" fill="none" stroke="#451a03" stroke-width="1.2" stroke-linecap="round"/>
-      <path d="M1.6,-2.6 Q3.2,-4.4 4.8,-2.6" fill="none" stroke="#451a03" stroke-width="1.2" stroke-linecap="round"/>
-      <path d="M-5.2,0.5 Q0,1.6 5.2,0.5 C5.2,4.5 2.8,6.2 0,6.2 C-2.8,6.2 -5.2,4.5 -5.2,0.5 Z" fill="#7f1d1d"/>
-      <path d="M-4.3,0.9 Q0,1.7 4.3,0.9 L4.1,2.2 Q0,2.7 -4.1,2.2 Z" fill="#ffffff"/>
-      <ellipse cx="0" cy="4.9" rx="2.5" ry="1.1" fill="#fb7185"/>
-      <path d="M-6.2,-0.5 C-7.8,1.2 -9.3,1.8 -8.8,3.2 C-8.3,4.2 -6.8,3.6 -6.2,2.1 Z" fill="#38bdf8"/>
-      <path d="M6.2,-0.5 C7.8,1.2 9.3,1.8 8.8,3.2 C8.3,4.2 6.8,3.6 6.2,2.1 Z" fill="#38bdf8"/>
-    </g>
-    <!-- 😮 Surprised -->
-    <g transform="translate(${reactionX + 111}, ${emojiCenterY})">
-      <circle r="8.2" fill="#fbbf24" stroke="#d97706" stroke-width="0.6"/>
-      <path d="M-4.5,-4.4 Q-3,-5.4 -1.6,-4.4" fill="none" stroke="#78350f" stroke-width="0.9" stroke-linecap="round"/>
-      <path d="M1.6,-4.4 Q3,-5.4 4.5,-4.4" fill="none" stroke="#78350f" stroke-width="0.9" stroke-linecap="round"/>
-      <ellipse cx="-2.9" cy="-1.6" rx="1.1" ry="1.5" fill="#291509"/>
-      <ellipse cx="2.9" cy="-1.6" rx="1.1" ry="1.5" fill="#291509"/>
-      <ellipse cx="0" cy="3.3" rx="2.3" ry="2.8" fill="#5c1d0c"/>
-    </g>
-    <!-- 😢 Crying Sad -->
-    <g transform="translate(${reactionX + 140}, ${emojiCenterY})">
-      <circle r="8.2" fill="#fbbf24" stroke="#d97706" stroke-width="0.6"/>
-      <path d="M-4.7,-3.2 L-1.8,-4.2" fill="none" stroke="#78350f" stroke-width="0.9" stroke-linecap="round"/>
-      <path d="M4.7,-3.2 L1.8,-4.2" fill="none" stroke="#78350f" stroke-width="0.9" stroke-linecap="round"/>
-      <circle cx="-2.9" cy="-1.3" r="1.15" fill="#291509"/>
-      <circle cx="2.9" cy="-1.3" r="1.15" fill="#291509"/>
-      <path d="M-3.2,4.4 Q0,2.2 3.2,4.4" fill="none" stroke="#451a03" stroke-width="1.2" stroke-linecap="round"/>
-      <path d="M-4.5,0 C-5.4,2 -6.2,3.4 -5.3,4.6 C-4.6,5.3 -3.5,4.9 -3.4,3.8 C-3.3,2.5 -4,1.2 -4.5,0 Z" fill="#38bdf8"/>
-    </g>
-    <!-- 🙏 Praying Hands -->
-    <g transform="translate(${reactionX + 169}, ${emojiCenterY})">
-      <path d="M-0.5,-7.5 C-1.5,-7.5 -2,-6.5 -2,-5 L-5.2,3.2 L-1,5.2 L-0.5,-7.5 Z" fill="#fcd34d" stroke="#b45309" stroke-width="0.65" stroke-linejoin="round"/>
-      <path d="M0.5,-7.5 C1.5,-7.5 2,-6.5 2,-5 L5.2,3.2 L1,5.2 L0.5,-7.5 Z" fill="#fbbf24" stroke="#b45309" stroke-width="0.65" stroke-linejoin="round"/>
-      <path d="M-6.4,2.8 L-2.2,4.5 L-3.2,7.5 L-7.2,6 Z" fill="#3b82f6" stroke="#1d4ed8" stroke-width="0.5"/>
-      <path d="M6.4,2.8 L2.2,4.5 L3.2,7.5 L7.2,6 Z" fill="#3b82f6" stroke="#1d4ed8" stroke-width="0.5"/>
-    </g>
-  `;
+  const emojiPngs = [];
+  const emojiFiles = ['1f44d.png', '2764-fe0f.png', '1f602.png', '1f62e.png', '1f622.png', '1f64f.png'];
+  const emojiDir = path.join(__dirname, 'assets', 'emoji');
+  const useAppleEmojiAssets = emojiFiles.every(f => fs.existsSync(path.join(emojiDir, f)));
+  if (useAppleEmojiAssets) {
+    for (let idx = 0; idx < emojiFiles.length; idx++) {
+      const iconBuf = await sharp(path.join(emojiDir, emojiFiles[idx]))
+        .resize(20, 20, { fit: 'contain' })
+        .png()
+        .toBuffer();
+      emojiPngs.push({
+        input: iconBuf,
+        left: Math.round(reactionX + 24 + idx * 29 - 10),
+        top: Math.round(reactionY + 17.5 - 10)
+      });
+    }
+  }
+
+  const emojiFallbackSvg = useAppleEmojiAssets
+    ? ''
+    : ['👍', '❤️', '😂', '😮', '😢', '🙏']
+        .map((em, idx) => `<text x="${reactionX + 24 + idx * 29}" y="${reactionY + 23}" text-anchor="middle" font-family="Noto Color Emoji, Noto Sans, sans-serif" font-size="16">${em}</text>`)
+        .join('');
 
   const svg = `<svg width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg">
     <defs>
@@ -837,7 +807,7 @@ async function createIphoneChatQuoteSticker(text, _senderName, user) {
 
     <!-- Floating iOS Emoji Reaction Bar -->
     <rect x="${reactionX}" y="${reactionY}" width="${reactionW}" height="${reactionH}" rx="17.5" fill="#2c2d30" stroke="rgba(255,255,255,0.08)" stroke-width="0.8" filter="url(#iosCardShadow)"/>
-    ${emojiSvg}
+    ${emojiFallbackSvg}
     <circle cx="${reactionX + reactionW - 18}" cy="${reactionY + reactionH / 2}" r="10.5" fill="rgba(255,255,255,0.13)"/>
     <line x1="${reactionX + reactionW - 22.5}" y1="${reactionY + reactionH / 2}" x2="${reactionX + reactionW - 13.5}" y2="${reactionY + reactionH / 2}" stroke="#d1d5db" stroke-width="1.6" stroke-linecap="round"/>
     <line x1="${reactionX + reactionW - 18}" y1="${reactionY + reactionH / 2 - 4.5}" x2="${reactionX + reactionW - 18}" y2="${reactionY + reactionH / 2 + 4.5}" stroke="#d1d5db" stroke-width="1.6" stroke-linecap="round"/>
@@ -853,7 +823,11 @@ async function createIphoneChatQuoteSticker(text, _senderName, user) {
     ${menuItemsSvg}
   </svg>`;
 
-  const rawWebp = await sharp(Buffer.from(svg)).webp({ quality: 95 }).toBuffer();
+  const basePng = await sharp(Buffer.from(svg)).png().toBuffer();
+  const finalPng = emojiPngs.length > 0
+    ? await sharp(basePng).composite(emojiPngs).png().toBuffer()
+    : basePng;
+  const rawWebp = await sharp(finalPng).webp({ quality: 95 }).toBuffer();
   return applyStickerWatermark(rawWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
 }
 
@@ -956,6 +930,382 @@ async function convertStickerToFullImage(rawBuffer, isVideo = false) {
   }
 
   return pipeline.png().toBuffer();
+}
+
+function decodeHtmlEntities(str) {
+  return String(str || '')
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))
+    .trim();
+}
+
+async function fetchTelegramProfileData(ctx, rawUsername = '', fallbackFrom = null) {
+  let cleanUsername = String(rawUsername || '').trim().replace(/^@+/, '').replace(/^https?:\/\/t\.me\//i, '').split(/[/?#\s]/)[0];
+  let userId = fallbackFrom && fallbackFrom.id ? String(fallbackFrom.id) : null;
+  let name = fallbackFrom
+    ? [fallbackFrom.first_name, fallbackFrom.last_name].filter(Boolean).join(' ').trim() || fallbackFrom.username || 'Telegram User'
+    : '';
+  if (!cleanUsername && fallbackFrom && fallbackFrom.username) {
+    cleanUsername = fallbackFrom.username;
+  }
+
+  let bio = '';
+  let avatarBuffer = null;
+  let channel = null;
+  let giftCount = 0;
+  let found = false;
+
+  if (cleanUsername) {
+    const dbRow = getUserByUsername(cleanUsername);
+    if (dbRow) {
+      userId = String(dbRow.id);
+      if (!name) name = dbRow.name || cleanUsername;
+      giftCount = Number(dbRow.total_gift || 0);
+      found = true;
+    }
+  }
+
+  const chatTarget = userId || (cleanUsername ? `@${cleanUsername}` : null);
+  if (chatTarget && ctx && ctx.telegram) {
+    try {
+      const chatInfo = await ctx.telegram.getChat(chatTarget);
+      if (chatInfo) {
+        found = true;
+        userId = String(chatInfo.id || userId || '');
+        const full = [chatInfo.first_name, chatInfo.last_name].filter(Boolean).join(' ').trim();
+        if (full) name = full;
+        if (chatInfo.username) cleanUsername = chatInfo.username;
+        if (chatInfo.bio) bio = chatInfo.bio;
+
+        if (chatInfo.photo && chatInfo.photo.big_file_id) {
+          try {
+            const link = await ctx.telegram.getFileLink(chatInfo.photo.big_file_id);
+            const res = await axios.get(link.href, { responseType: 'arraybuffer', timeout: 7000 });
+            avatarBuffer = Buffer.from(res.data);
+          } catch (_) {}
+        }
+
+        if (chatInfo.personal_chat && chatInfo.personal_chat.title) {
+          let chAvatar = null;
+          if (chatInfo.personal_chat.photo && chatInfo.personal_chat.photo.big_file_id) {
+            try {
+              const chLink = await ctx.telegram.getFileLink(chatInfo.personal_chat.photo.big_file_id);
+              const chRes = await axios.get(chLink.href, { responseType: 'arraybuffer', timeout: 6000 });
+              chAvatar = Buffer.from(chRes.data);
+            } catch (_) {}
+          }
+          channel = {
+            title: chatInfo.personal_chat.title,
+            username: chatInfo.personal_chat.username ? `@${chatInfo.personal_chat.username}` : 'Channel',
+            avatarBuffer: chAvatar
+          };
+        }
+      }
+    } catch (_) {}
+
+    if (userId) {
+      if (!avatarBuffer) {
+        try {
+          const photos = await ctx.telegram.getUserProfilePhotos(Number(userId), 0, 1);
+          if (photos && photos.total_count > 0 && photos.photos[0] && photos.photos[0].length > 0) {
+            const fileId = photos.photos[0][photos.photos[0].length - 1].file_id;
+            const link = await ctx.telegram.getFileLink(fileId);
+            const res = await axios.get(link.href, { responseType: 'arraybuffer', timeout: 7000 });
+            avatarBuffer = Buffer.from(res.data);
+          }
+        } catch (_) {}
+      }
+      try {
+        const ownedGifts = await ctx.telegram.callApi('getUserGifts', { user_id: Number(userId), limit: 100 });
+        if (ownedGifts && typeof ownedGifts.total_count === 'number') {
+          giftCount = ownedGifts.total_count;
+        } else if (ownedGifts && Array.isArray(ownedGifts.gifts)) {
+          giftCount = ownedGifts.gifts.length;
+        }
+      } catch (_) {}
+    }
+  }
+
+  // Fallback / enrichment from public https://t.me/<username> page
+  if (cleanUsername) {
+    try {
+      const pageRes = await axios.get(`https://t.me/${encodeURIComponent(cleanUsername)}`, {
+        timeout: 7000,
+        headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15' }
+      });
+      const html = String(pageRes.data || '');
+      const titleMatch = html.match(/<div class="tgme_page_title"[^>]*>([\s\S]*?)<\/div>/i);
+      const descMatch = html.match(/<div class="tgme_page_description[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+      const photoMatch = html.match(/<img class="tgme_page_photo_image"[^>]*src="([^"]+)"/i);
+
+      if (titleMatch) {
+        found = true;
+        const pageTitle = decodeHtmlEntities(titleMatch[1]);
+        if (pageTitle && (!name || name === cleanUsername)) {
+          name = pageTitle;
+        }
+      }
+      if (descMatch && !bio) {
+        const pageBio = decodeHtmlEntities(descMatch[1]);
+        if (pageBio && !/^You can contact @/i.test(pageBio)) {
+          bio = pageBio;
+        }
+      }
+      if (photoMatch && photoMatch[1] && !avatarBuffer) {
+        try {
+          const imgRes = await axios.get(photoMatch[1], { responseType: 'arraybuffer', timeout: 7000 });
+          if (imgRes.data && imgRes.data.length > 500) {
+            avatarBuffer = Buffer.from(imgRes.data);
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
+
+  if (!found && fallbackFrom) {
+    found = true;
+  }
+
+  return {
+    found,
+    id: userId,
+    name: name || cleanUsername || 'Telegram User',
+    username: cleanUsername ? `@${cleanUsername}` : '',
+    bio: bio || '',
+    avatarBuffer,
+    channel,
+    giftCount
+  };
+}
+
+async function makeCircularAvatar(imageBuffer, size) {
+  const circleMask = Buffer.from(
+    `<svg width="${size}" height="${size}" xmlns="http://www.w3.org/2000/svg"><circle cx="${size / 2}" cy="${size / 2}" r="${size / 2}" fill="#ffffff"/></svg>`
+  );
+  return sharp(imageBuffer)
+    .resize(size, size, { fit: 'cover' })
+    .composite([{ input: circleMask, blend: 'dest-in' }])
+    .png()
+    .toBuffer();
+}
+
+async function createIphoneProfileScreenshot(profile, variant = '18') {
+  const is18Pro = String(variant) === '18';
+  const width = 540;
+  const height = 1170;
+  const wib = getWibParts();
+  const timeText = `${wib.hour}.${wib.minute}`;
+  const batteryPct = is18Pro ? '94' : '25';
+  const statusLabel = is18Pro ? 'last seen recently' : 'online';
+  const cardBg = is18Pro ? '#161618' : '#1c1c1e';
+  const cardStroke = is18Pro ? 'rgba(255,255,255,0.14)' : 'rgba(255,255,255,0.06)';
+  const cardRadius = is18Pro ? 24 : 20;
+
+  const avatarSize = 124;
+  const avatarX = Math.round((width - avatarSize) / 2);
+  const avatarY = 82;
+
+  const cleanName = String(profile.name || 'User').slice(0, 26);
+  const initial = cleanName.trim().charAt(0).toUpperCase() || 'T';
+
+  const composites = [];
+  let fallbackAvatarSvg = '';
+  if (profile.avatarBuffer) {
+    try {
+      const circleAvatar = await makeCircularAvatar(profile.avatarBuffer, avatarSize);
+      composites.push({ input: circleAvatar, left: avatarX, top: avatarY });
+    } catch (_) {
+      fallbackAvatarSvg = `<circle cx="${width / 2}" cy="${avatarY + avatarSize / 2}" r="${avatarSize / 2}" fill="#2563eb"/><text x="${width / 2}" y="${avatarY + avatarSize / 2 + 18}" text-anchor="middle" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="52" font-weight="700" fill="#ffffff">${escapeXml(initial)}</text>`;
+    }
+  } else {
+    fallbackAvatarSvg = `<circle cx="${width / 2}" cy="${avatarY + avatarSize / 2}" r="${avatarSize / 2}" fill="#2563eb"/><text x="${width / 2}" y="${avatarY + avatarSize / 2 + 18}" text-anchor="middle" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="52" font-weight="700" fill="#ffffff">${escapeXml(initial)}</text>`;
+  }
+
+  // Action Buttons Row
+  const actionsY = 294;
+  let actionsSvg = '';
+  if (is18Pro) {
+    const btns = [
+      { label: 'call', icon: '<path d="M6.6 10.8a15.4 15.4 0 0 0 6.6 6.6l2.2-2.2a1 1 0 0 1 1-.25c1.1.36 2.3.55 3.6.55a1 1 0 0 1 1 1V20a1 1 0 0 1-1 1C10.6 21 3 13.4 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.45.55 3.6a1 1 0 0 1-.25 1l-2.2 2.2z" fill="#ffffff"/>' },
+      { label: 'mute', icon: '<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9zM13.73 21a2 2 0 0 1-3.46 0" fill="#ffffff" stroke="#ffffff" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>' },
+      { label: 'search', icon: '<circle cx="11" cy="11" r="7" fill="none" stroke="#ffffff" stroke-width="2"/><line x1="16.5" y1="16.5" x2="21" y2="21" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>' },
+      { label: 'more', icon: '<circle cx="5" cy="12" r="2" fill="#ffffff"/><circle cx="12" cy="12" r="2" fill="#ffffff"/><circle cx="19" cy="12" r="2" fill="#ffffff"/>' }
+    ];
+    const btnW = 116;
+    const gap = 10;
+    btns.forEach((b, i) => {
+      const bx = 23 + i * (btnW + gap);
+      actionsSvg += `
+        <rect x="${bx}" y="${actionsY}" width="${btnW}" height="68" rx="18" fill="#18181b" stroke="rgba(255,255,255,0.14)" stroke-width="1"/>
+        <g transform="translate(${bx + btnW / 2 - 12}, ${actionsY + 13})">${b.icon}</g>
+        <text x="${bx + btnW / 2}" y="${actionsY + 54}" text-anchor="middle" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="13" fill="#ffffff">${b.label}</text>`;
+    });
+  } else {
+    const btns = [
+      { label: 'call', icon: '<path d="M6.6 10.8a15.4 15.4 0 0 0 6.6 6.6l2.2-2.2a1 1 0 0 1 1-.25c1.1.36 2.3.55 3.6.55a1 1 0 0 1 1 1V20a1 1 0 0 1-1 1C10.6 21 3 13.4 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.45.55 3.6a1 1 0 0 1-.25 1l-2.2 2.2z" fill="#ffffff"/>' },
+      { label: 'video', icon: '<rect x="3" y="6" width="13" height="12" rx="2.5" fill="#ffffff"/><polygon points="17,10 22,7 22,17 17,14" fill="#ffffff"/>' },
+      { label: 'mute', icon: '<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9zM13.73 21a2 2 0 0 1-3.46 0" fill="#ffffff" stroke="#ffffff" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>' },
+      { label: 'search', icon: '<circle cx="11" cy="11" r="7" fill="none" stroke="#ffffff" stroke-width="2"/><line x1="16.5" y1="16.5" x2="21" y2="21" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>' },
+      { label: 'more', icon: '<circle cx="5" cy="12" r="2" fill="#ffffff"/><circle cx="12" cy="12" r="2" fill="#ffffff"/><circle cx="19" cy="12" r="2" fill="#ffffff"/>' }
+    ];
+    const btnW = 91;
+    const gap = 10;
+    btns.forEach((b, i) => {
+      const bx = 22 + i * (btnW + gap);
+      actionsSvg += `
+        <rect x="${bx}" y="${actionsY}" width="${btnW}" height="64" rx="15" fill="#1c1c1e" stroke="rgba(255,255,255,0.06)" stroke-width="0.8"/>
+        <g transform="translate(${bx + btnW / 2 - 12}, ${actionsY + 11})">${b.icon}</g>
+        <text x="${bx + btnW / 2}" y="${actionsY + 51}" text-anchor="middle" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="12.5" fill="#ffffff">${b.label}</text>`;
+    });
+  }
+
+  let cursorY = actionsY + 90;
+
+  // Optional Linked Channel Card (when user has personal_chat channel in Telegram)
+  let channelSvg = '';
+  if (profile.channel && profile.channel.title) {
+    const chTitle = String(profile.channel.title).slice(0, 28);
+    const chSub = String(profile.channel.username || 'Channel').slice(0, 28);
+    const chInitial = chTitle.charAt(0).toUpperCase() || 'C';
+    channelSvg += `
+      <text x="38" y="${cursorY + 12}" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="12.5" font-weight="500" letter-spacing="0.4" fill="#8e8e93">CHANNEL</text>
+      <text x="502" y="${cursorY + 12}" text-anchor="end" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="12.5" fill="#8e8e93">${escapeXml(chSub)}</text>
+      <rect x="22" y="${cursorY + 22}" width="496" height="74" rx="${cardRadius}" fill="${cardBg}" stroke="${cardStroke}" stroke-width="1"/>
+      <circle cx="66" cy="${cursorY + 59}" r="23" fill="#2c2c2e"/>
+      <text x="66" y="${cursorY + 65}" text-anchor="middle" font-family="Noto Sans, sans-serif" font-size="18" font-weight="700" fill="#ffffff">${escapeXml(chInitial)}</text>
+      <text x="102" y="${cursorY + 53}" font-family="Noto Sans, Noto Sans Arabic, DejaVu Sans, Liberation Sans, sans-serif" font-size="17" font-weight="600" fill="#ffffff">${escapeXml(chTitle)}</text>
+      <text x="102" y="${cursorY + 75}" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="14" fill="#8e8e93">— Telegram Channel</text>
+    `;
+    if (profile.channel.avatarBuffer) {
+      try {
+        const chCirc = await makeCircularAvatar(profile.channel.avatarBuffer, 46);
+        composites.push({ input: chCirc, left: 43, top: cursorY + 36 });
+      } catch (_) {}
+    }
+    cursorY += 116;
+  }
+
+  // Main Info Card: username + bio + Add to Contacts + Block User
+  const cardX = 22;
+  const cardW = 496;
+  const cardY = cursorY;
+  let innerY = cardY;
+  let rowsSvg = '';
+
+  const primaryFieldLabel = profile.username ? 'username' : 'telegram id';
+  const primaryFieldValue = profile.username || (profile.id ? String(profile.id) : '-');
+  rowsSvg += `
+    <text x="${cardX + 20}" y="${innerY + 26}" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="13.5" fill="#ffffff">${escapeXml(primaryFieldLabel)}</text>
+    <text x="${cardX + 20}" y="${innerY + 52}" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="18" fill="#ffffff">${escapeXml(primaryFieldValue)}</text>
+    <g transform="translate(${cardX + cardW - 44}, ${innerY + 24})" stroke="#ffffff" stroke-width="1.7" fill="none">
+      <rect x="0" y="0" width="8" height="8" rx="1.5"/>
+      <rect x="12" y="0" width="8" height="8" rx="1.5"/>
+      <rect x="0" y="12" width="8" height="8" rx="1.5"/>
+      <rect x="12" y="12" width="3" height="3" fill="#ffffff" stroke="none"/>
+      <rect x="17" y="12" width="3" height="3" fill="#ffffff" stroke="none"/>
+      <rect x="12" y="17" width="3" height="3" fill="#ffffff" stroke="none"/>
+      <rect x="17" y="17" width="3" height="3" fill="#ffffff" stroke="none"/>
+    </g>
+  `;
+  innerY += 70;
+
+  if (profile.bio) {
+    const bioLines = wrapTextLines(profile.bio, 38, 4);
+    const bioH = 38 + bioLines.length * 23 + 12;
+    rowsSvg += `<line x1="${cardX + 20}" y1="${innerY}" x2="${cardX + cardW}" y2="${innerY}" stroke="rgba(255,255,255,0.1)" stroke-width="1"/>`;
+    rowsSvg += `<text x="${cardX + 20}" y="${innerY + 26}" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="13.5" fill="#ffffff">bio</text>`;
+    bioLines.forEach((line, idx) => {
+      rowsSvg += `<text x="${cardX + 20}" y="${innerY + 52 + idx * 23}" font-family="Noto Sans, Noto Sans Arabic, DejaVu Sans, Liberation Sans, sans-serif" font-size="17" fill="#ffffff">${escapeXml(line)}</text>`;
+    });
+    innerY += bioH;
+  }
+
+  // Add to Contacts
+  rowsSvg += `<line x1="${cardX + 20}" y1="${innerY}" x2="${cardX + cardW}" y2="${innerY}" stroke="rgba(255,255,255,0.1)" stroke-width="1"/>`;
+  rowsSvg += `<text x="${cardX + 20}" y="${innerY + 35}" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="18" fill="#ffffff">Add to Contacts</text>`;
+  innerY += 56;
+
+  // Block User
+  rowsSvg += `<line x1="${cardX + 20}" y1="${innerY}" x2="${cardX + cardW}" y2="${innerY}" stroke="rgba(255,255,255,0.1)" stroke-width="1"/>`;
+  rowsSvg += `<text x="${cardX + 20}" y="${innerY + 35}" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="18" fill="#ff453a">Block User</text>`;
+  innerY += 56;
+
+  const infoCardH = innerY - cardY;
+
+  // Subtle decorative sparkles for 18 Pro when user has gifts
+  const sparklesSvg = is18Pro && profile.giftCount > 0
+    ? `
+      <circle cx="${avatarX - 24}" cy="${avatarY + 46}" r="3.2" fill="#facc15" fill-opacity="0.85"/>
+      <circle cx="${avatarX - 36}" cy="${avatarY + 72}" r="2" fill="#fef08a" fill-opacity="0.7"/>
+      <circle cx="${avatarX + avatarSize + 24}" cy="${avatarY + 26}" r="3.4" fill="#a855f7" fill-opacity="0.85"/>
+      <circle cx="${avatarX + avatarSize + 36}" cy="${avatarY + 54}" r="2.2" fill="#e9d5ff" fill-opacity="0.75"/>
+    `
+    : '';
+
+  // Floating bottom capsule (Posts | Gifts) on iPhone 18 Pro
+  const bottomBarSvg = is18Pro
+    ? `
+      <rect x="142" y="1084" width="256" height="50" rx="25" fill="#18181b" fill-opacity="0.95" stroke="rgba(255,255,255,0.18)" stroke-width="1"/>
+      <rect x="147" y="1089" width="116" height="40" rx="20" fill="rgba(255,255,255,0.12)"/>
+      <text x="205" y="1115" text-anchor="middle" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="16" font-weight="600" fill="#ffffff">Posts</text>
+      <text x="328" y="1115" text-anchor="middle" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="16" font-weight="600" fill="#e5e5ea">${profile.giftCount > 0 ? `Gifts (${profile.giftCount})` : 'Gifts'}</text>
+    `
+    : '';
+
+  const svg = `<svg width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg">
+    <rect width="${width}" height="${height}" fill="#000000"/>
+
+    <!-- iPhone Top Status Bar -->
+    <text x="46" y="34" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="18.5" font-weight="600" fill="#ffffff">${escapeXml(timeText)}</text>
+    <rect x="392" y="29" width="3.5" height="6" rx="1" fill="#ffffff"/>
+    <rect x="398" y="26" width="3.5" height="9" rx="1" fill="#ffffff"/>
+    <rect x="404" y="23" width="3.5" height="12" rx="1" fill="#ffffff"/>
+    <rect x="410" y="20" width="3.5" height="15" rx="1" fill="rgba(255,255,255,0.35)"/>
+    <path d="M426 26 Q435 18 444 26 M429 30 Q435 24 441 30" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round"/>
+    <circle cx="435" cy="34" r="1.8" fill="#ffffff"/>
+    <rect x="456" y="19" width="36" height="18" rx="6" fill="#ffffff"/>
+    <rect x="493.5" y="24" width="2.5" height="8" rx="1" fill="rgba(255,255,255,0.6)"/>
+    <text x="474" y="33" text-anchor="middle" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="12.5" font-weight="700" fill="#000000">${batteryPct}</text>
+
+    <!-- Top Back Button -->
+    <circle cx="46" cy="96" r="24" fill="#18181b" stroke="${is18Pro ? 'rgba(255,255,255,0.2)' : 'rgba(255,255,255,0.08)'}" stroke-width="1"/>
+    <path d="M50 87 L41 96 L50 105" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Profile Avatar Placeholder / Initials -->
+    ${sparklesSvg}
+    ${fallbackAvatarSvg}
+
+    <!-- Display Name & Status -->
+    <text x="${width / 2}" y="244" text-anchor="middle" font-family="Noto Sans, Noto Sans Arabic, DejaVu Sans, Liberation Sans, sans-serif" font-size="30" font-weight="700" fill="#ffffff">${escapeXml(cleanName)}</text>
+    <text x="${width / 2}" y="274" text-anchor="middle" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="17" fill="#8e8e93">${statusLabel}</text>
+
+    <!-- Action Buttons -->
+    ${actionsSvg}
+
+    <!-- Linked Channel Card (if any) -->
+    ${channelSvg}
+
+    <!-- Profile Details Card -->
+    <rect x="${cardX}" y="${cardY}" width="${cardW}" height="${infoCardH}" rx="${cardRadius}" fill="${cardBg}" stroke="${cardStroke}" stroke-width="1"/>
+    ${rowsSvg}
+
+    <!-- Floating Bottom Capsule (18 Pro) & Home Indicator -->
+    ${bottomBarSvg}
+    <rect x="180" y="1152" width="180" height="5" rx="2.5" fill="rgba(255,255,255,0.34)"/>
+  </svg>`;
+
+  const basePng = await sharp(Buffer.from(svg)).png().toBuffer();
+  if (composites.length > 0) {
+    return sharp(basePng).composite(composites).png().toBuffer();
+  }
+  return basePng;
 }
 
 // Express App & Web Dashboard
@@ -1194,6 +1544,9 @@ if (bot) {
 
         const origDoc = ctx.replyWithDocument.bind(ctx);
         ctx.replyWithDocument = (doc, extra) => origDoc(doc, injectReplyParam(extra));
+
+        const origMediaGroup = ctx.replyWithMediaGroup.bind(ctx);
+        ctx.replyWithMediaGroup = (media, extra) => origMediaGroup(media, injectReplyParam(extra));
       }
 
       if (ctx.from) {
@@ -1884,6 +2237,62 @@ if (bot) {
           );
         }
         return ctx.reply(orderCaption, cancelKb);
+      }
+
+      // --- MENU RANDOM: .ssip (Screenshot Profil Telegram iPhone 17 Pro Max & 18 Pro) ---
+      if (cmd === 'ssip') {
+        const replyMsg = ctx.message.reply_to_message;
+        let variant = 'both';
+        let targetRaw = '';
+        const cleanedTokens = [];
+
+        for (const t of args) {
+          const low = t.toLowerCase();
+          if (low === '17' || low === '17pm' || low === '17pro' || low === '17promax') {
+            variant = '17';
+          } else if (low === '18' || low === '18p' || low === '18pro') {
+            variant = '18';
+          } else if (low === 'pro' || low === 'max') {
+            continue;
+          } else {
+            cleanedTokens.push(t);
+          }
+        }
+        targetRaw = cleanedTokens[0] || '';
+
+        if (!targetRaw && !replyMsg && !ctx.from.username) {
+          // Allow self screenshot even without username
+        }
+
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) {
+          return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+        }
+
+        const fallbackFrom = !targetRaw ? (replyMsg && replyMsg.from ? replyMsg.from : ctx.from) : null;
+        const profile = await fetchTelegramProfileData(ctx, targetRaw, fallbackFrom);
+        if (!profile.found) {
+          return ctx.reply(`❌ Akun Telegram ${targetRaw ? `@${targetRaw.replace(/^@+/, '')} ` : ''}tidak ditemukan atau belum mengatur username publik.`);
+        }
+
+        const label = profile.username || profile.name;
+        if (variant === '17') {
+          const png17 = await createIphoneProfileScreenshot(profile, '17');
+          return ctx.replyWithPhoto({ source: png17 }, { caption: `📱 iPhone 17 Pro Max • ${label}` });
+        }
+        if (variant === '18') {
+          const png18 = await createIphoneProfileScreenshot(profile, '18');
+          return ctx.replyWithPhoto({ source: png18 }, { caption: `📱 iPhone 18 Pro • ${label}` });
+        }
+
+        const [png17, png18] = await Promise.all([
+          createIphoneProfileScreenshot(profile, '17'),
+          createIphoneProfileScreenshot(profile, '18')
+        ]);
+        return ctx.replyWithMediaGroup([
+          { type: 'photo', media: { source: png17 }, caption: `📱 iPhone 17 Pro Max • ${label}` },
+          { type: 'photo', media: { source: png18 }, caption: `📱 iPhone 18 Pro • ${label}` }
+        ]);
       }
 
       // --- TRANSFER LIMIT & COIN (.tflimit & .tfcoin) ---

@@ -168,6 +168,7 @@ Ketik .leave / .stop untuk berhenti, .next untuk ganti pasangan.`;
 const MENU_RANDOM = `MENU RANDOM
 .buylimit
 .buycoin
+.ssip
 
 Harga Limit / Coin (QRIS Otomatis):
 200 = 200
@@ -175,8 +176,9 @@ Harga Limit / Coin (QRIS Otomatis):
 1000 = 1.000 (Max 1000)
 
 Cara pakai:
-Ketik .buylimit 200 atau .buycoin 500
-Bot akan kirim QRIS, lalu kirim bukti bayar ke bot untuk dicek otomatis oleh sistem!`;
+• Ketik .buylimit 200 atau .buycoin 500 -> kirim bukti bayar QRIS untuk dicek otomatis!
+• Ketik .ssip @username -> screenshot akun Telegram tampilan iPhone 17 Pro Max & 18 Pro.
+  (Bisa pilih model: .ssip @username 17 atau .ssip @username 18, atau reply chat dengan .ssip)`;
 
 const MENU_AI = `MENU AI
 .ngobrolai
