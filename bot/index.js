@@ -637,107 +637,223 @@ async function createIphoneTextSticker(text, senderName, user) {
   return applyStickerWatermark(rawWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
 }
 
-// iPhone Long-Press Chat Quote Screenshot Sticker (.stikerteksip2 - blurred chat bg + reaction pill + crisp bubble + iOS menu)
-async function createIphoneChatQuoteSticker(text, senderName, user) {
-  const lines = wrapTextLines(text, 24, 5);
+// iPhone Long-Press Chat Quote Screenshot Sticker (.stikerteksip2 - full-bleed portrait WhatsApp iOS screenshot)
+async function createIphoneChatQuoteSticker(text, _senderName, user) {
+  const width = 300;
+  const height = 512;
+  const cleanText = String(text || '').trim();
+  const lines = wrapTextLines(cleanText, 27, 6);
   const wib = getWibParts();
   const timeText = `${wib.hour}.${wib.minute}`;
 
-  const maxLineLen = Math.max(...lines.map(l => l.length), 6);
-  const bubbleW = Math.min(360, Math.max(178, Math.round(maxLineLen * 11.4 + 78)));
-  const bubbleH = Math.max(54, 28 + lines.length * 25 + 16);
+  const isSingleShort = lines.length === 1 && lines[0].length <= 23;
+  let bubbleW;
+  let bubbleH;
+  if (isSingleShort) {
+    bubbleW = Math.max(114, Math.min(248, Math.round(lines[0].length * 7.1 + 56)));
+    bubbleH = 31;
+  } else {
+    const maxLineLen = Math.max(...lines.map(l => l.length), 10);
+    bubbleW = Math.min(252, Math.max(150, Math.round(maxLineLen * 7.2 + 34)));
+    bubbleH = 22 + lines.length * 17 + 14;
+  }
 
-  const reactionW = 286;
-  const reactionH = 44;
-  const menuW = 224;
-  const rowH = 38;
+  const reactionW = 224;
+  const reactionH = 35;
+  const menuW = 196;
+  const rowH = 28;
   const menuRows = [
-    { label: 'Beri Bintang', icon: '★', color: '#f4f4f5' },
-    { label: 'Balas', icon: '↩', color: '#f4f4f5' },
-    { label: 'Teruskan', icon: '↪', color: '#f4f4f5' },
-    { label: 'Salin', icon: '❐', color: '#f4f4f5' },
-    { label: 'Hapus', icon: '🗑', color: '#ff453a' }
+    {
+      label: 'Beri Bintang',
+      color: '#f5f5f7',
+      iconPath: '<polygon points="12,3 14.7,8.6 21,9.5 16.4,13.9 17.5,20.1 12,17.2 6.5,20.1 7.6,13.9 3,9.5 9.3,8.6" fill="none" stroke="#f5f5f7" stroke-width="1.6" stroke-linejoin="round"/>'
+    },
+    {
+      label: 'Balas',
+      color: '#f5f5f7',
+      iconPath: '<path d="M9 14L4 9l5-5" fill="none" stroke="#f5f5f7" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M20 19v-3a6 6 0 0 0-6-6H4" fill="none" stroke="#f5f5f7" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>'
+    },
+    {
+      label: 'Teruskan',
+      color: '#f5f5f7',
+      iconPath: '<path d="M15 14l5-5-5-5" fill="none" stroke="#f5f5f7" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 19v-3a6 6 0 0 1 6-6h10" fill="none" stroke="#f5f5f7" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>'
+    },
+    {
+      label: 'Salin',
+      color: '#f5f5f7',
+      iconPath: '<rect x="8" y="8" width="11" height="12" rx="2" fill="none" stroke="#f5f5f7" stroke-width="1.6"/><path d="M5 16V6a2 2 0 0 1 2-2h8" fill="none" stroke="#f5f5f7" stroke-width="1.6" stroke-linecap="round"/>'
+    },
+    {
+      label: 'Sematkan',
+      color: '#f5f5f7',
+      iconPath: '<path d="M12 17v5M7 5h10l-1.5 5 2 3H6.5l2-3L7 5z" fill="none" stroke="#f5f5f7" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>'
+    },
+    {
+      label: 'Laporkan',
+      color: '#f5f5f7',
+      iconPath: '<path d="M12 4L3 20h18L12 4z" fill="none" stroke="#f5f5f7" stroke-width="1.6" stroke-linejoin="round"/><line x1="12" y1="10" x2="12" y2="14" stroke="#f5f5f7" stroke-width="1.7" stroke-linecap="round"/><circle cx="12" cy="17" r="0.9" fill="#f5f5f7"/>'
+    },
+    {
+      label: 'Hapus',
+      color: '#ff453a',
+      iconPath: '<path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v6M14 11v6" fill="none" stroke="#ff453a" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>'
+    }
   ];
   const menuH = menuRows.length * rowH;
 
-  const totalStackH = reactionH + 10 + bubbleH + 10 + menuH;
-  const topY = Math.max(22, Math.floor((512 - totalStackH) / 2));
+  const totalStackH = reactionH + 7 + bubbleH + 7 + menuH;
+  const topY = Math.max(78, Math.min(200, Math.floor((height - totalStackH) * 0.62)));
 
-  const rightEdge = 468;
-  const reactionX = rightEdge - reactionW;
+  const leftEdge = 14;
+  const reactionX = leftEdge;
   const reactionY = topY;
 
-  const bubbleX = rightEdge - bubbleW;
-  const bubbleY = reactionY + reactionH + 10;
+  const bubbleX = leftEdge;
+  const bubbleY = reactionY + reactionH + 7;
 
-  const menuX = rightEdge - menuW;
-  const menuY = bubbleY + bubbleH + 10;
+  const menuX = leftEdge;
+  const menuY = bubbleY + bubbleH + 7;
 
-  const msgLines = lines
-    .map((line, i) => `<text x="${bubbleX + 16}" y="${bubbleY + 28 + i * 25}" font-family="Noto Sans, Liberation Sans, Arial, sans-serif" font-size="19" fill="#e9edef">${escapeXml(line)}</text>`)
-    .join('');
+  const msgLines = isSingleShort
+    ? `<text x="${bubbleX + 12}" y="${bubbleY + 20}" font-family="Noto Sans, Liberation Sans, Arial, sans-serif" font-size="12.5" fill="#f5f5f7">${escapeXml(lines[0])}</text>`
+    : lines
+        .map((line, i) => `<text x="${bubbleX + 12}" y="${bubbleY + 22 + i * 17}" font-family="Noto Sans, Liberation Sans, Arial, sans-serif" font-size="12.5" fill="#f5f5f7">${escapeXml(line)}</text>`)
+        .join('');
+
+  const timeY = isSingleShort ? bubbleY + 21 : bubbleY + bubbleH - 8;
 
   const menuItemsSvg = menuRows
     .map((r, i) => {
       const y = menuY + i * rowH;
-      const divider = i > 0 ? `<line x1="${menuX}" y1="${y}" x2="${menuX + menuW}" y2="${y}" stroke="rgba(255,255,255,0.12)" stroke-width="1"/>` : '';
+      const divider = i > 0 ? `<line x1="${menuX}" y1="${y}" x2="${menuX + menuW}" y2="${y}" stroke="rgba(255,255,255,0.12)" stroke-width="0.8"/>` : '';
       return `${divider}
-        <text x="${menuX + 16}" y="${y + 24}" font-family="Noto Sans, Liberation Sans, Arial, sans-serif" font-size="15" font-weight="500" fill="${r.color}">${escapeXml(r.label)}</text>
-        <text x="${menuX + menuW - 18}" y="${y + 24}" text-anchor="end" font-family="Noto Color Emoji, Noto Sans, sans-serif" font-size="15" fill="${r.color}">${escapeXml(r.icon)}</text>`;
+        <text x="${menuX + 13}" y="${y + 18}" font-family="Noto Sans, Liberation Sans, Arial, sans-serif" font-size="11.5" font-weight="500" fill="${r.color}">${escapeXml(r.label)}</text>
+        <g transform="translate(${menuX + menuW - 26}, ${y + 6}) scale(0.68)">${r.iconPath}</g>`;
     })
     .join('');
 
-  const cleanHeaderName = String(senderName || 'Spideriz').slice(0, 18);
+  const emojiCenterY = reactionY + 17.5;
+  const emojiSvg = `
+    <!-- 👍 Thumbs Up -->
+    <g transform="translate(${reactionX + 24}, ${emojiCenterY})">
+      <path d="M-4,-1 L-1,-7.5 C-0.5,-8.5 1.2,-8.2 1.2,-6.5 L1,-2.5 L5.5,-2.5 C6.8,-2.5 7.5,-1.5 7.2,-0.3 L6.1,5.2 C5.8,6.4 4.8,7 3.5,7 L-3.5,7 L-3.5,-1 Z" fill="#fbbf24" stroke="#b45309" stroke-width="0.7" stroke-linejoin="round"/>
+      <rect x="-7.2" y="-0.8" width="3.7" height="7.8" rx="1" fill="#f59e0b" stroke="#b45309" stroke-width="0.7"/>
+      <line x1="2.5" y1="0.2" x2="6" y2="0.2" stroke="#d97706" stroke-width="0.6" stroke-linecap="round"/>
+      <line x1="2.5" y1="2.6" x2="5.7" y2="2.6" stroke="#d97706" stroke-width="0.6" stroke-linecap="round"/>
+      <line x1="2.5" y1="4.8" x2="5.2" y2="4.8" stroke="#d97706" stroke-width="0.6" stroke-linecap="round"/>
+    </g>
+    <!-- ❤️ Red Heart -->
+    <g transform="translate(${reactionX + 53}, ${emojiCenterY})">
+      <path d="M0,7.2 C-0.6,6.8 -7.8,2.2 -7.8,-2.8 C-7.8,-5.5 -5.7,-7.3 -3.3,-7.3 C-1.6,-7.3 -0.4,-6.3 0,-5.1 C0.4,-6.3 1.6,-7.3 3.3,-7.3 C5.7,-7.3 7.8,-5.5 7.8,-2.8 C7.8,2.2 0.6,6.8 0,7.2 Z" fill="#ef4444" stroke="#b91c1c" stroke-width="0.6"/>
+      <ellipse cx="-3.6" cy="-4.1" rx="1.6" ry="1" transform="rotate(-25 -3.6 -4.1)" fill="#fca5a5" fill-opacity="0.7"/>
+    </g>
+    <!-- 😂 Laughing with Tears -->
+    <g transform="translate(${reactionX + 82}, ${emojiCenterY})">
+      <circle r="8.2" fill="#fbbf24" stroke="#d97706" stroke-width="0.6"/>
+      <path d="M-4.8,-2.6 Q-3.2,-4.4 -1.6,-2.6" fill="none" stroke="#451a03" stroke-width="1.2" stroke-linecap="round"/>
+      <path d="M1.6,-2.6 Q3.2,-4.4 4.8,-2.6" fill="none" stroke="#451a03" stroke-width="1.2" stroke-linecap="round"/>
+      <path d="M-5.2,0.5 Q0,1.6 5.2,0.5 C5.2,4.5 2.8,6.2 0,6.2 C-2.8,6.2 -5.2,4.5 -5.2,0.5 Z" fill="#7f1d1d"/>
+      <path d="M-4.3,0.9 Q0,1.7 4.3,0.9 L4.1,2.2 Q0,2.7 -4.1,2.2 Z" fill="#ffffff"/>
+      <ellipse cx="0" cy="4.9" rx="2.5" ry="1.1" fill="#fb7185"/>
+      <path d="M-6.2,-0.5 C-7.8,1.2 -9.3,1.8 -8.8,3.2 C-8.3,4.2 -6.8,3.6 -6.2,2.1 Z" fill="#38bdf8"/>
+      <path d="M6.2,-0.5 C7.8,1.2 9.3,1.8 8.8,3.2 C8.3,4.2 6.8,3.6 6.2,2.1 Z" fill="#38bdf8"/>
+    </g>
+    <!-- 😮 Surprised -->
+    <g transform="translate(${reactionX + 111}, ${emojiCenterY})">
+      <circle r="8.2" fill="#fbbf24" stroke="#d97706" stroke-width="0.6"/>
+      <path d="M-4.5,-4.4 Q-3,-5.4 -1.6,-4.4" fill="none" stroke="#78350f" stroke-width="0.9" stroke-linecap="round"/>
+      <path d="M1.6,-4.4 Q3,-5.4 4.5,-4.4" fill="none" stroke="#78350f" stroke-width="0.9" stroke-linecap="round"/>
+      <ellipse cx="-2.9" cy="-1.6" rx="1.1" ry="1.5" fill="#291509"/>
+      <ellipse cx="2.9" cy="-1.6" rx="1.1" ry="1.5" fill="#291509"/>
+      <ellipse cx="0" cy="3.3" rx="2.3" ry="2.8" fill="#5c1d0c"/>
+    </g>
+    <!-- 😢 Crying Sad -->
+    <g transform="translate(${reactionX + 140}, ${emojiCenterY})">
+      <circle r="8.2" fill="#fbbf24" stroke="#d97706" stroke-width="0.6"/>
+      <path d="M-4.7,-3.2 L-1.8,-4.2" fill="none" stroke="#78350f" stroke-width="0.9" stroke-linecap="round"/>
+      <path d="M4.7,-3.2 L1.8,-4.2" fill="none" stroke="#78350f" stroke-width="0.9" stroke-linecap="round"/>
+      <circle cx="-2.9" cy="-1.3" r="1.15" fill="#291509"/>
+      <circle cx="2.9" cy="-1.3" r="1.15" fill="#291509"/>
+      <path d="M-3.2,4.4 Q0,2.2 3.2,4.4" fill="none" stroke="#451a03" stroke-width="1.2" stroke-linecap="round"/>
+      <path d="M-4.5,0 C-5.4,2 -6.2,3.4 -5.3,4.6 C-4.6,5.3 -3.5,4.9 -3.4,3.8 C-3.3,2.5 -4,1.2 -4.5,0 Z" fill="#38bdf8"/>
+    </g>
+    <!-- 🙏 Praying Hands -->
+    <g transform="translate(${reactionX + 169}, ${emojiCenterY})">
+      <path d="M-0.5,-7.5 C-1.5,-7.5 -2,-6.5 -2,-5 L-5.2,3.2 L-1,5.2 L-0.5,-7.5 Z" fill="#fcd34d" stroke="#b45309" stroke-width="0.65" stroke-linejoin="round"/>
+      <path d="M0.5,-7.5 C1.5,-7.5 2,-6.5 2,-5 L5.2,3.2 L1,5.2 L0.5,-7.5 Z" fill="#fbbf24" stroke="#b45309" stroke-width="0.65" stroke-linejoin="round"/>
+      <path d="M-6.4,2.8 L-2.2,4.5 L-3.2,7.5 L-7.2,6 Z" fill="#3b82f6" stroke="#1d4ed8" stroke-width="0.5"/>
+      <path d="M6.4,2.8 L2.2,4.5 L3.2,7.5 L7.2,6 Z" fill="#3b82f6" stroke="#1d4ed8" stroke-width="0.5"/>
+    </g>
+  `;
 
-  const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">
+  const svg = `<svg width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg">
     <defs>
-      <clipPath id="phoneScreen">
-        <rect x="16" y="10" width="480" height="492" rx="34"/>
-      </clipPath>
-      <filter id="chatBlur" x="-15%" y="-15%" width="130%" height="130%">
-        <feGaussianBlur stdDeviation="8.5"/>
+      <filter id="waBlur" x="-15%" y="-15%" width="130%" height="130%">
+        <feGaussianBlur stdDeviation="7.5"/>
       </filter>
-      <filter id="cardShadow" x="-15%" y="-15%" width="130%" height="130%">
-        <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#000000" flood-opacity="0.48"/>
+      <filter id="iosCardShadow" x="-20%" y="-20%" width="140%" height="140%">
+        <feDropShadow dx="0" dy="6" stdDeviation="7" flood-color="#000000" flood-opacity="0.45"/>
       </filter>
     </defs>
 
-    <g clip-path="url(#phoneScreen)">
-      <!-- Dark WhatsApp iOS screen behind blur -->
-      <rect x="16" y="10" width="480" height="492" fill="#0b141a"/>
-      <g filter="url(#chatBlur)">
-        <rect x="16" y="10" width="480" height="72" fill="#1f2c34"/>
-        <circle cx="72" cy="50" r="18" fill="#0ea5e9"/>
-        <text x="102" y="55" font-family="Noto Sans, sans-serif" font-size="16" font-weight="700" fill="#ffffff">${escapeXml(cleanHeaderName)}</text>
-        <rect x="44" y="102" width="230" height="48" rx="14" fill="#202c33"/>
-        <rect x="210" y="164" width="248" height="52" rx="14" fill="#005c4b"/>
-        <rect x="44" y="232" width="195" height="44" rx="14" fill="#202c33"/>
-        <rect x="180" y="294" width="280" height="54" rx="14" fill="#005c4b"/>
-        <rect x="44" y="366" width="260" height="46" rx="14" fill="#202c33"/>
-        <rect x="16" y="446" width="480" height="56" fill="#1f2c34"/>
-      </g>
-      <!-- Frosted dark dim overlay -->
-      <rect x="16" y="10" width="480" height="492" fill="#05080c" fill-opacity="0.56"/>
+    <!-- Full-bleed dark WhatsApp background -->
+    <rect width="${width}" height="${height}" fill="#0a110e"/>
 
-      <!-- Floating iOS Emoji Reaction Bar -->
-      <rect x="${reactionX}" y="${reactionY}" width="${reactionW}" height="${reactionH}" rx="22" fill="#242c33" stroke="rgba(255,255,255,0.12)" stroke-width="1" filter="url(#cardShadow)"/>
-      <text x="${reactionX + reactionW / 2}" y="${reactionY + 29}" text-anchor="middle" font-family="Noto Color Emoji, Noto Sans, sans-serif" font-size="21" letter-spacing="4" fill="#ffffff">👍 ❤️ 😂 😮 😢 🙏 +</text>
+    <!-- Blurred background WhatsApp conversation -->
+    <g filter="url(#waBlur)">
+      <rect x="0" y="0" width="${width}" height="64" fill="#18221e"/>
+      <circle cx="44" cy="42" r="14" fill="#525a57"/>
+      <rect x="66" y="34" width="110" height="12" rx="6" fill="#9ca3af" fill-opacity="0.55"/>
+      <rect x="242" y="35" width="42" height="10" rx="5" fill="#6b7280" fill-opacity="0.45"/>
 
-      <!-- Focused Crisp WhatsApp iOS Outgoing Chat Bubble -->
-      <polygon points="${bubbleX + bubbleW - 4},${bubbleY + 4} ${bubbleX + bubbleW + 10},${bubbleY + 4} ${bubbleX + bubbleW - 2},${bubbleY + 18}" fill="#005c4b"/>
-      <rect x="${bubbleX}" y="${bubbleY}" width="${bubbleW}" height="${bubbleH}" rx="15" fill="#005c4b" filter="url(#cardShadow)"/>
-      ${msgLines}
-      <text x="${bubbleX + bubbleW - 14}" y="${bubbleY + bubbleH - 10}" text-anchor="end" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="11" fill="rgba(233,237,239,0.72)">${escapeXml(timeText)} <tspan fill="#53bdeb">✓✓</tspan></text>
+      <rect x="14" y="78" width="170" height="32" rx="12" fill="#1e2723"/>
+      <rect x="112" y="122" width="174" height="38" rx="12" fill="#0d4b3c"/>
+      <rect x="14" y="172" width="150" height="30" rx="12" fill="#1e2723"/>
+      <rect x="86" y="216" width="200" height="44" rx="12" fill="#115c49"/>
+      <rect x="14" y="274" width="196" height="52" rx="12" fill="#1e2723"/>
+      <rect x="98" y="340" width="188" height="42" rx="12" fill="#0f5342"/>
+      <rect x="14" y="394" width="140" height="32" rx="12" fill="#1e2723"/>
+      <rect x="140" y="434" width="146" height="30" rx="12" fill="#0d4b3c"/>
 
-      <!-- Floating iOS Context Menu -->
-      <rect x="${menuX}" y="${menuY}" width="${menuW}" height="${menuH}" rx="15" fill="#1f2428" fill-opacity="0.96" stroke="rgba(255,255,255,0.12)" stroke-width="1" filter="url(#cardShadow)"/>
-      ${menuItemsSvg}
+      <rect x="0" y="472" width="${width}" height="40" fill="#141c19"/>
+      <rect x="38" y="480" width="212" height="22" rx="11" fill="#232d29"/>
+      <circle cx="272" cy="491" r="11" fill="#10b981" fill-opacity="0.7"/>
     </g>
-    <!-- Subtle iPhone screen bezel outline -->
-    <rect x="16" y="10" width="480" height="492" rx="34" fill="none" stroke="rgba(255,255,255,0.16)" stroke-width="2"/>
+
+    <!-- Soft dark frost overlay -->
+    <rect width="${width}" height="${height}" fill="#070a09" fill-opacity="0.34"/>
+
+    <!-- iPhone Top Status Bar -->
+    <text x="12" y="15" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="8.5" font-weight="600" letter-spacing="0.2" fill="#f2f2f7">INDOSAT</text>
+    <rect x="57" y="12.5" width="2" height="3" rx="0.5" fill="#f2f2f7"/>
+    <rect x="60.5" y="11" width="2" height="4.5" rx="0.5" fill="#f2f2f7"/>
+    <rect x="64" y="9.5" width="2" height="6" rx="0.5" fill="#f2f2f7"/>
+    <rect x="67.5" y="8" width="2" height="7.5" rx="0.5" fill="rgba(242,242,247,0.4)"/>
+    <text x="${width / 2}" y="15" text-anchor="middle" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="9.5" font-weight="600" fill="#f2f2f7">${escapeXml(timeText)}</text>
+    <text x="262" y="15" text-anchor="end" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="8.5" font-weight="600" fill="#f2f2f7">64%</text>
+    <rect x="266" y="7.5" width="18" height="9" rx="2.2" fill="none" stroke="rgba(255,255,255,0.65)" stroke-width="1"/>
+    <rect x="267.5" y="9" width="11.5" height="6" rx="1" fill="#30d158"/>
+    <rect x="285" y="10" width="1.6" height="4" rx="0.6" fill="rgba(255,255,255,0.65)"/>
+
+    <!-- Floating iOS Emoji Reaction Bar -->
+    <rect x="${reactionX}" y="${reactionY}" width="${reactionW}" height="${reactionH}" rx="17.5" fill="#2c2d30" stroke="rgba(255,255,255,0.08)" stroke-width="0.8" filter="url(#iosCardShadow)"/>
+    ${emojiSvg}
+    <circle cx="${reactionX + reactionW - 18}" cy="${reactionY + reactionH / 2}" r="10.5" fill="rgba(255,255,255,0.13)"/>
+    <line x1="${reactionX + reactionW - 22.5}" y1="${reactionY + reactionH / 2}" x2="${reactionX + reactionW - 13.5}" y2="${reactionY + reactionH / 2}" stroke="#d1d5db" stroke-width="1.6" stroke-linecap="round"/>
+    <line x1="${reactionX + reactionW - 18}" y1="${reactionY + reactionH / 2 - 4.5}" x2="${reactionX + reactionW - 18}" y2="${reactionY + reactionH / 2 + 4.5}" stroke="#d1d5db" stroke-width="1.6" stroke-linecap="round"/>
+
+    <!-- Focused Dark-Grey WhatsApp Bubble (Left-Aligned) -->
+    <polygon points="${bubbleX - 4},${bubbleY + 2} ${bubbleX + 8},${bubbleY + 2} ${bubbleX + 2},${bubbleY + 12}" fill="#28292b"/>
+    <rect x="${bubbleX}" y="${bubbleY}" width="${bubbleW}" height="${bubbleH}" rx="12" fill="#28292b" filter="url(#iosCardShadow)"/>
+    ${msgLines}
+    <text x="${bubbleX + bubbleW - 10}" y="${timeY}" text-anchor="end" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="9" fill="#98989f">${escapeXml(timeText)}</text>
+
+    <!-- Floating iOS Context Menu -->
+    <rect x="${menuX}" y="${menuY}" width="${menuW}" height="${menuH}" rx="12" fill="#232426" fill-opacity="0.96" stroke="rgba(255,255,255,0.1)" stroke-width="0.8" filter="url(#iosCardShadow)"/>
+    ${menuItemsSvg}
   </svg>`;
 
-  const rawWebp = await sharp(Buffer.from(svg)).webp({ quality: 94 }).toBuffer();
+  const rawWebp = await sharp(Buffer.from(svg)).webp({ quality: 95 }).toBuffer();
   return applyStickerWatermark(rawWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
 }
 
@@ -775,6 +891,71 @@ async function createEmojiMixSticker(e1, e2, user) {
   </svg>`;
   const fallbackWebp = await sharp(Buffer.from(svg)).webp({ quality: 90 }).toBuffer();
   return applyStickerWatermark(fallbackWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
+}
+
+async function convertStickerToFullImage(rawBuffer, isVideo = false) {
+  let imageBuf = rawBuffer;
+  if (isVideo) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sp_toimg_'));
+    const inPath = path.join(tmpDir, 'sticker.webm');
+    const outPath = path.join(tmpDir, 'frame.png');
+    try {
+      fs.writeFileSync(inPath, rawBuffer);
+      try {
+        await new Promise((resolve, reject) => {
+          execFile('ffmpeg', ['-y', '-sseof', '-0.3', '-i', inPath, '-frames:v', '1', outPath], { timeout: 15000 }, (err) => {
+            if (err) reject(err);
+            else resolve();
+          });
+        });
+      } catch (_) {
+        await new Promise((resolve, reject) => {
+          execFile('ffmpeg', ['-y', '-i', inPath, '-frames:v', '1', outPath], { timeout: 15000 }, (err) => {
+            if (err) reject(err);
+            else resolve();
+          });
+        });
+      }
+      imageBuf = fs.readFileSync(outPath);
+    } finally {
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
+    }
+  }
+
+  // Strip only transparent outer padding (never clips opaque white/dark backgrounds like .brat or .stikerteksip2)
+  const { data, info } = await sharp(imageBuf).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  const w = info.width;
+  const h = info.height;
+  let minX = w;
+  let minY = h;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const alpha = data[(y * w + x) * 4 + 3];
+      if (alpha > 12) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+
+  let pipeline = sharp(imageBuf);
+  if (maxX >= minX && maxY >= minY && (minX > 0 || minY > 0 || maxX < w - 1 || maxY < h - 1)) {
+    const cropW = maxX - minX + 1;
+    const cropH = maxY - minY + 1;
+    pipeline = pipeline.extract({ left: minX, top: minY, width: cropW, height: cropH });
+    if (Math.max(cropW, cropH) < 720) {
+      pipeline = pipeline.resize(720, 720, { fit: 'inside' });
+    }
+  } else if (Math.max(w, h) < 720) {
+    pipeline = pipeline.resize(720, 720, { fit: 'inside' });
+  }
+
+  return pipeline.png().toBuffer();
 }
 
 // Express App & Web Dashboard
@@ -1303,7 +1484,7 @@ if (bot) {
       const fileLink = await ctx.telegram.getFileLink(largest.file_id);
       const imgRes = await axios.get(fileLink.href, { responseType: 'arraybuffer' });
       const webp = await sharp(Buffer.from(imgRes.data))
-        .resize(512, 512, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
+        .resize(512, 512, { fit: 'inside' })
         .webp({ quality: 90 })
         .toBuffer();
       const wmWebp = await applyStickerWatermark(webp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
@@ -2054,7 +2235,7 @@ if (bot) {
           const fileLink = await ctx.telegram.getFileLink(fileId);
           const res = await axios.get(fileLink.href, { responseType: 'arraybuffer' });
           const webp = await sharp(Buffer.from(res.data))
-            .resize(512, 512, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
+            .resize(512, 512, { fit: 'inside' })
             .webp({ quality: 90 })
             .toBuffer();
           const wmWebp = await applyStickerWatermark(webp, freshUser.wm_pack || DEFAULT_WM, freshUser.wm_author || 'faiz @istamina');
@@ -2069,6 +2250,9 @@ if (bot) {
         if (!reply || !reply.sticker) {
           return ctx.reply('Reply stiker dengan perintah .toimage');
         }
+        if (reply.sticker.is_animated) {
+          return ctx.reply('Stiker animasi (.tgs) belum bisa diubah ke foto, gunakan stiker gambar atau video (.webm).');
+        }
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) {
           return ctx.reply(LIMIT_EXHAUSTED_TEXT);
@@ -2076,7 +2260,7 @@ if (bot) {
         try {
           const fileLink = await ctx.telegram.getFileLink(reply.sticker.file_id);
           const res = await axios.get(fileLink.href, { responseType: 'arraybuffer' });
-          const png = await sharp(Buffer.from(res.data)).png().toBuffer();
+          const png = await convertStickerToFullImage(Buffer.from(res.data), Boolean(reply.sticker.is_video));
           return ctx.replyWithPhoto({ source: png }, { caption: 'SPIDERIZ BOT ON TELEGRAM @spideriz_bot' });
         } catch (_) {
           return ctx.reply('Gagal mengubah stiker ke gambar.');
