@@ -25,6 +25,10 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+          const webDir = path.resolve(__dirname, 'web');
+          if (fs.existsSync(distDir) && fs.existsSync(webDir)) {
+            fs.cpSync(webDir, distDir, {recursive: true, force: true});
+          }
         },
       },
     ],

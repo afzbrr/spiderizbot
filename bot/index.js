@@ -47,7 +47,12 @@ const {
   getTopGroups,
   getStats,
   getSetting,
-  setSetting
+  setSetting,
+  IS_VERCEL,
+  isRemoteStoreConfigured,
+  hydrateDbFromRemote,
+  flushDbToRemote,
+  scheduleRemoteSync
 } = require('./db');
 
 const {
@@ -75,7 +80,7 @@ const {
   getTruthOrDare
 } = require('./games');
 
-const { downloadMedia } = require('./downloader');
+const { downloadMedia, downloadUrlAsBuffer } = require('./downloader');
 
 const DEFAULT_WM = 'SPIDERIZ BOT ON TELEGRAM @spideriz_bot';
 const GROUP_REJECT_TEXT = 'halo kak maaf permintaan masukin bot ke grup di tolak, silahkan kirim permintaan masukin bot lagi';
@@ -288,20 +293,20 @@ function wrapTextLines(text, maxChars = 18, maxLines = 8) {
   return lines.slice(0, maxLines);
 }
 
-// WhatsApp-style .brat sticker (white square, tight condensed lowercase left-aligned text + subtle brat blur)
+// WhatsApp-style .brat sticker (crisp black text on pure white square, zero blur)
 function buildBratLayout(text) {
   const clean = String(text || '').trim().toLowerCase();
   const charLen = clean.length;
-  const maxChars = charLen <= 14 ? 10 : (charLen <= 32 ? 12 : (charLen <= 64 ? 15 : 18));
+  const maxChars = charLen <= 12 ? 9 : (charLen <= 28 ? 11 : (charLen <= 56 ? 14 : 17));
   const lines = wrapTextLines(clean, maxChars, 8);
   const maxLineLen = Math.max(...lines.map(l => l.length), 1);
 
   let fontSize = Math.floor(
-    Math.min(450 / Math.max(maxLineLen * 0.48, 1), 430 / Math.max(lines.length * 1.15, 1))
+    Math.min(436 / Math.max(maxLineLen * 0.56, 1), 420 / Math.max(lines.length * 1.18, 1))
   );
-  fontSize = Math.max(38, Math.min(112, fontSize));
-  const lineHeight = Math.round(fontSize * 1.12);
-  const startY = 30 + fontSize * 0.85;
+  fontSize = Math.max(40, Math.min(126, fontSize));
+  const lineHeight = Math.round(fontSize * 1.14);
+  const startY = 34 + fontSize * 0.86;
   return { lines, fontSize, lineHeight, startY };
 }
 
@@ -310,73 +315,63 @@ function buildBratSvg(text, layoutOverride = null, linesOverride = null) {
   const lines = linesOverride || layout.lines;
 
   const tspans = lines
-    .map((line, i) => `<text x="28" y="${layout.startY + i * layout.lineHeight}" text-anchor="start" font-family="Liberation Sans Narrow, Arial Narrow, Liberation Sans, Noto Sans, sans-serif" font-weight="600" letter-spacing="-1.2" font-size="${layout.fontSize}" fill="#050505" filter="url(#bratBlur)">${escapeXml(line)}</text>`)
+    .map((line, i) => `<text x="34" y="${layout.startY + i * layout.lineHeight}" text-anchor="start" font-family="Liberation Sans, Arial, Noto Sans, sans-serif" font-weight="400" letter-spacing="-0.6" font-size="${layout.fontSize}" fill="#000000">${escapeXml(line)}</text>`)
     .join('');
 
   return `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">
-    <defs>
-      <filter id="bratBlur">
-        <feGaussianBlur stdDeviation="0.8"/>
-      </filter>
-    </defs>
     <rect width="512" height="512" fill="#ffffff"/>
     ${tspans}
   </svg>`;
 }
 
-function sliceLinesByWordCount(fullLines, wordLimit) {
-  const out = [];
-  let count = 0;
-  for (const line of fullLines) {
-    const words = line.split(/\s+/).filter(Boolean);
-    const taken = [];
-    for (const w of words) {
-      if (count >= wordLimit) break;
-      taken.push(w);
-      count++;
-    }
-    if (taken.length > 0) {
-      out.push(taken.join(' '));
-    }
-    if (count >= wordLimit) break;
-  }
-  return out;
-}
-
 async function createBratSticker(text, user) {
   const svg = buildBratSvg(text);
-  const rawWebp = await sharp(Buffer.from(svg)).webp({ quality: 92 }).toBuffer();
+  const rawWebp = await sharp(Buffer.from(svg)).webp({ lossless: true }).toBuffer();
   return applyStickerWatermark(rawWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
 }
 
-async function encodeFramesToWebmSticker(pngBuffers, inputFps = 4, transparent = false) {
+async function encodeFramesToWebmSticker(frameEntries, transparent = false) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sp_stk_'));
   const outPath = path.join(tmpDir, 'out.webm');
+  const concatPath = path.join(tmpDir, 'frames.txt');
   try {
-    pngBuffers.forEach((buf, idx) => {
+    const concatLines = ['ffconcat version 1.0'];
+    frameEntries.forEach((entry, idx) => {
+      const buf = Buffer.isBuffer(entry) ? entry : entry.buffer;
+      const dur = Buffer.isBuffer(entry) ? 0.25 : Number(entry.duration || 0.45);
       const fname = `frame_${String(idx).padStart(3, '0')}.png`;
       fs.writeFileSync(path.join(tmpDir, fname), buf);
+      concatLines.push(`file '${fname}'`);
+      concatLines.push(`duration ${dur.toFixed(3)}`);
     });
-
-    const args = [
-      '-y',
-      '-framerate', String(inputFps),
-      '-i', path.join(tmpDir, 'frame_%03d.png'),
-      '-c:v', 'libvpx-vp9',
-      '-pix_fmt', transparent ? 'yuva420p' : 'yuv420p',
-      '-vf', 'scale=512:512,fps=15',
-      '-b:v', '180k',
-      '-crf', '33',
-      '-an',
-      '-t', '2.8'
-    ];
-    if (transparent) {
-      args.push('-auto-alt-ref', '0');
+    if (frameEntries.length > 0) {
+      const lastName = `frame_${String(frameEntries.length - 1).padStart(3, '0')}.png`;
+      concatLines.push(`file '${lastName}'`);
     }
-    args.push(outPath);
+    fs.writeFileSync(concatPath, concatLines.join('\n'));
+
+    const buildArgs = (bitrate, crf) => {
+      const args = [
+        '-y',
+        '-f', 'concat',
+        '-safe', '0',
+        '-i', concatPath,
+        '-c:v', 'libvpx-vp9',
+        '-pix_fmt', transparent ? 'yuva420p' : 'yuv420p',
+        '-vf', 'scale=512:512,fps=30',
+        '-b:v', bitrate,
+        '-crf', crf,
+        '-deadline', 'good',
+        '-an',
+        '-t', '2.9'
+      ];
+      if (transparent) args.push('-auto-alt-ref', '0');
+      args.push(outPath);
+      return args;
+    };
 
     await new Promise((resolve, reject) => {
-      execFile('ffmpeg', args, { timeout: 20000 }, (err) => {
+      execFile('ffmpeg', buildArgs('260k', '24'), { timeout: 25000 }, (err) => {
         if (err) reject(err);
         else resolve();
       });
@@ -387,8 +382,7 @@ async function encodeFramesToWebmSticker(pngBuffers, inputFps = 4, transparent =
       return webmBuf;
     }
     await new Promise((resolve, reject) => {
-      const retryArgs = args.map(a => (a === '180k' ? '95k' : a === '33' ? '40' : a));
-      execFile('ffmpeg', retryArgs, { timeout: 20000 }, (err) => {
+      execFile('ffmpeg', buildArgs('140k', '34'), { timeout: 25000 }, (err) => {
         if (err) reject(err);
         else resolve();
       });
@@ -399,48 +393,51 @@ async function encodeFramesToWebmSticker(pngBuffers, inputFps = 4, transparent =
   }
 }
 
-// WhatsApp-style .bratvid animated WebM video sticker (fixed final fontSize, word-by-word reveal)
+// WhatsApp-style .bratvid animated WebM video sticker (word-by-word reveal, crisp black text on pure white)
 async function createBratVidSticker(text, user) {
   const clean = String(text || '').trim().toLowerCase();
-  const fullLayout = buildBratLayout(clean);
-  const totalWords = fullLayout.lines.join(' ').split(/\s+/).filter(Boolean).length;
-  const frameSvgs = [];
+  const words = clean.split(/\s+/).filter(Boolean);
+  const steps = [];
 
-  if (totalWords > 1) {
-    for (let k = 1; k <= totalWords; k++) {
-      const partialLines = sliceLinesByWordCount(fullLayout.lines, k);
-      frameSvgs.push(buildBratSvg(clean, fullLayout, partialLines));
+  if (words.length > 1) {
+    const capped = words.slice(0, 12);
+    for (let k = 1; k <= capped.length; k++) {
+      steps.push(capped.slice(0, k).join(' '));
     }
   } else {
-    const single = fullLayout.lines[0] || 'brat';
+    const single = words[0] || 'brat';
     const maxStep = Math.min(single.length, 8);
     if (single.length <= 2) {
-      frameSvgs.push(buildBratSvg(clean, fullLayout, [single[0]]));
-      frameSvgs.push(buildBratSvg(clean, fullLayout, [single]));
+      steps.push(single[0], single);
     } else {
       let prev = '';
       for (let i = 1; i <= maxStep; i++) {
         const idx = Math.ceil((i / maxStep) * single.length);
         const slice = single.slice(0, idx);
         if (slice !== prev) {
-          frameSvgs.push(buildBratSvg(clean, fullLayout, [slice]));
+          steps.push(slice);
           prev = slice;
         }
       }
     }
   }
 
-  // Hold final completed frame cleanly (~1.1s) before looping
-  const finalSvg = buildBratSvg(clean, fullLayout, fullLayout.lines);
-  frameSvgs.push(finalSvg, finalSvg, finalSvg);
+  // Reserve ~1.0s on final full phrase, distribute remaining ~1.8s evenly across reveal steps
+  const n = steps.length;
+  const stepDur = n > 1 ? Math.max(0.22, Math.min(0.65, 1.8 / (n - 1))) : 1.0;
 
   try {
-    const pngFrames = [];
-    for (const svg of frameSvgs) {
-      pngFrames.push(await sharp(Buffer.from(svg)).png().toBuffer());
+    const frameEntries = [];
+    for (let i = 0; i < n; i++) {
+      const partialText = steps[i];
+      const svg = buildBratSvg(partialText);
+      const png = await sharp(Buffer.from(svg)).png().toBuffer();
+      frameEntries.push({
+        buffer: png,
+        duration: i === n - 1 ? 1.05 : stepDur
+      });
     }
-    const inputFps = Math.max(2, Math.min(5, Number((pngFrames.length / 2.4).toFixed(2))));
-    const webmBuf = await encodeFramesToWebmSticker(pngFrames, inputFps, false);
+    const webmBuf = await encodeFramesToWebmSticker(frameEntries, false);
     return { buffer: webmBuf, filename: 'bratvid.webm' };
   } catch (err) {
     console.error(`[${formatWib()}] createBratVidSticker ffmpeg fallback:`, err.message);
@@ -471,9 +468,8 @@ async function createTtpSticker(text, user, animated = false) {
         const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">${tspans}</svg>`;
         colorPngs.push(await sharp(Buffer.from(svg)).png().toBuffer());
       }
-      // Two full rainbow cycles at 6 fps = 2.33s smooth animated transparent video sticker
-      const frames = [...colorPngs, ...colorPngs];
-      const webmBuf = await encodeFramesToWebmSticker(frames, 6, true);
+      const frames = [...colorPngs, ...colorPngs].map(buf => ({ buffer: buf, duration: 0.17 }));
+      const webmBuf = await encodeFramesToWebmSticker(frames, true);
       return { buffer: webmBuf, filename: 'attp.webm' };
     } catch (err) {
       console.error(`[${formatWib()}] createTtpSticker animated fallback:`, err.message);
@@ -638,10 +634,11 @@ async function createIphoneTextSticker(text, senderName, user) {
   return applyStickerWatermark(rawWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
 }
 
-// iPhone Long-Press Chat Quote Screenshot Sticker (.stikerteksip2 - full-bleed portrait WhatsApp iOS screenshot)
+// iPhone Long-Press Chat Quote Screenshot Sticker (.stikerteksip2 - 2x supersampled lossless WebP, crystal clear!)
 async function createIphoneChatQuoteSticker(text, _senderName, user) {
-  const width = 300;
-  const height = 512;
+  const scale = 2;
+  const width = 312 * scale;   // 624 render -> 312 final
+  const height = 512 * scale;  // 1024 render -> 512 final
   const cleanText = String(text || '').trim();
   const lines = wrapTextLines(cleanText, 27, 6);
   const wib = getWibParts();
@@ -651,85 +648,85 @@ async function createIphoneChatQuoteSticker(text, _senderName, user) {
   let bubbleW;
   let bubbleH;
   if (isSingleShort) {
-    bubbleW = Math.max(114, Math.min(248, Math.round(lines[0].length * 7.1 + 56)));
-    bubbleH = 31;
+    bubbleW = Math.max(122, Math.min(258, Math.round(lines[0].length * 7.6 + 62))) * scale;
+    bubbleH = 34 * scale;
   } else {
     const maxLineLen = Math.max(...lines.map(l => l.length), 10);
-    bubbleW = Math.min(252, Math.max(150, Math.round(maxLineLen * 7.2 + 34)));
-    bubbleH = 22 + lines.length * 17 + 14;
+    bubbleW = Math.min(264, Math.max(160, Math.round(maxLineLen * 7.6 + 38))) * scale;
+    bubbleH = (24 + lines.length * 18 + 15) * scale;
   }
 
-  const reactionW = 224;
-  const reactionH = 35;
-  const menuW = 196;
-  const rowH = 28;
+  const reactionW = 234 * scale;
+  const reactionH = 38 * scale;
+  const menuW = 204 * scale;
+  const rowH = 29 * scale;
   const menuRows = [
     {
       label: 'Beri Bintang',
-      color: '#f5f5f7',
-      iconPath: '<polygon points="12,3 14.7,8.6 21,9.5 16.4,13.9 17.5,20.1 12,17.2 6.5,20.1 7.6,13.9 3,9.5 9.3,8.6" fill="none" stroke="#f5f5f7" stroke-width="1.6" stroke-linejoin="round"/>'
+      color: '#ffffff',
+      iconPath: '<polygon points="12,3 14.7,8.6 21,9.5 16.4,13.9 17.5,20.1 12,17.2 6.5,20.1 7.6,13.9 3,9.5 9.3,8.6" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/>'
     },
     {
       label: 'Balas',
-      color: '#f5f5f7',
-      iconPath: '<path d="M9 14L4 9l5-5" fill="none" stroke="#f5f5f7" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M20 19v-3a6 6 0 0 0-6-6H4" fill="none" stroke="#f5f5f7" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>'
+      color: '#ffffff',
+      iconPath: '<path d="M9 14L4 9l5-5" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M20 19v-3a6 6 0 0 0-6-6H4" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>'
     },
     {
       label: 'Teruskan',
-      color: '#f5f5f7',
-      iconPath: '<path d="M15 14l5-5-5-5" fill="none" stroke="#f5f5f7" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 19v-3a6 6 0 0 1 6-6h10" fill="none" stroke="#f5f5f7" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>'
+      color: '#ffffff',
+      iconPath: '<path d="M15 14l5-5-5-5" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 19v-3a6 6 0 0 1 6-6h10" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>'
     },
     {
       label: 'Salin',
-      color: '#f5f5f7',
-      iconPath: '<rect x="8" y="8" width="11" height="12" rx="2" fill="none" stroke="#f5f5f7" stroke-width="1.6"/><path d="M5 16V6a2 2 0 0 1 2-2h8" fill="none" stroke="#f5f5f7" stroke-width="1.6" stroke-linecap="round"/>'
+      color: '#ffffff',
+      iconPath: '<rect x="8" y="8" width="11" height="12" rx="2" fill="none" stroke="#ffffff" stroke-width="1.8"/><path d="M5 16V6a2 2 0 0 1 2-2h8" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/>'
     },
     {
       label: 'Sematkan',
-      color: '#f5f5f7',
-      iconPath: '<path d="M12 17v5M7 5h10l-1.5 5 2 3H6.5l2-3L7 5z" fill="none" stroke="#f5f5f7" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>'
+      color: '#ffffff',
+      iconPath: '<path d="M12 17v5M7 5h10l-1.5 5 2 3H6.5l2-3L7 5z" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>'
     },
     {
       label: 'Laporkan',
-      color: '#f5f5f7',
-      iconPath: '<path d="M12 4L3 20h18L12 4z" fill="none" stroke="#f5f5f7" stroke-width="1.6" stroke-linejoin="round"/><line x1="12" y1="10" x2="12" y2="14" stroke="#f5f5f7" stroke-width="1.7" stroke-linecap="round"/><circle cx="12" cy="17" r="0.9" fill="#f5f5f7"/>'
+      color: '#ffffff',
+      iconPath: '<path d="M12 4L3 20h18L12 4z" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/><line x1="12" y1="10" x2="12" y2="14" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round"/><circle cx="12" cy="17" r="1.0" fill="#ffffff"/>'
     },
     {
       label: 'Hapus',
       color: '#ff453a',
-      iconPath: '<path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v6M14 11v6" fill="none" stroke="#ff453a" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>'
+      iconPath: '<path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v6M14 11v6" fill="none" stroke="#ff453a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>'
     }
   ];
   const menuH = menuRows.length * rowH;
 
-  const totalStackH = reactionH + 7 + bubbleH + 7 + menuH;
-  const topY = Math.max(78, Math.min(200, Math.floor((height - totalStackH) * 0.62)));
+  const totalStackH = reactionH + 8 * scale + bubbleH + 8 * scale + menuH;
+  const topY = Math.max(78 * scale, Math.min(198 * scale, Math.floor((height - totalStackH) * 0.62)));
 
-  const leftEdge = 14;
+  const leftEdge = 15 * scale;
   const reactionX = leftEdge;
   const reactionY = topY;
 
   const bubbleX = leftEdge;
-  const bubbleY = reactionY + reactionH + 7;
+  const bubbleY = reactionY + reactionH + 8 * scale;
 
   const menuX = leftEdge;
-  const menuY = bubbleY + bubbleH + 7;
+  const menuY = bubbleY + bubbleH + 8 * scale;
 
   const msgLines = isSingleShort
-    ? `<text x="${bubbleX + 12}" y="${bubbleY + 20}" font-family="Noto Sans, Liberation Sans, Arial, sans-serif" font-size="12.5" fill="#f5f5f7">${escapeXml(lines[0])}</text>`
+    ? `<text x="${bubbleX + 13 * scale}" y="${bubbleY + 22 * scale}" font-family="Noto Sans, Liberation Sans, Arial, sans-serif" font-size="${13.5 * scale}" font-weight="400" fill="#ffffff">${escapeXml(lines[0])}</text>`
     : lines
-        .map((line, i) => `<text x="${bubbleX + 12}" y="${bubbleY + 22 + i * 17}" font-family="Noto Sans, Liberation Sans, Arial, sans-serif" font-size="12.5" fill="#f5f5f7">${escapeXml(line)}</text>`)
+        .map((line, i) => `<text x="${bubbleX + 13 * scale}" y="${bubbleY + (23 + i * 18) * scale}" font-family="Noto Sans, Liberation Sans, Arial, sans-serif" font-size="${13.5 * scale}" font-weight="400" fill="#ffffff">${escapeXml(line)}</text>`)
         .join('');
 
-  const timeY = isSingleShort ? bubbleY + 21 : bubbleY + bubbleH - 8;
+  const timeY = isSingleShort ? bubbleY + 22.5 * scale : bubbleY + bubbleH - 9 * scale;
 
   const menuItemsSvg = menuRows
     .map((r, i) => {
       const y = menuY + i * rowH;
-      const divider = i > 0 ? `<line x1="${menuX}" y1="${y}" x2="${menuX + menuW}" y2="${y}" stroke="rgba(255,255,255,0.12)" stroke-width="0.8"/>` : '';
+      const divider = i > 0 ? `<line x1="${menuX}" y1="${y}" x2="${menuX + menuW}" y2="${y}" stroke="rgba(255,255,255,0.14)" stroke-width="${1.2}"/>` : '';
       return `${divider}
-        <text x="${menuX + 13}" y="${y + 18}" font-family="Noto Sans, Liberation Sans, Arial, sans-serif" font-size="11.5" font-weight="500" fill="${r.color}">${escapeXml(r.label)}</text>
-        <g transform="translate(${menuX + menuW - 26}, ${y + 6}) scale(0.68)">${r.iconPath}</g>`;
+        <text x="${menuX + 14 * scale}" y="${y + 19 * scale}" font-family="Noto Sans, Liberation Sans, Arial, sans-serif" font-size="${12.5 * scale}" font-weight="500" fill="${r.color}">${escapeXml(r.label)}</text>
+        <g transform="translate(${menuX + menuW - 28 * scale}, ${y + 6 * scale}) scale(${0.72 * scale})">${r.iconPath}</g>`;
     })
     .join('');
 
@@ -738,15 +735,16 @@ async function createIphoneChatQuoteSticker(text, _senderName, user) {
   const emojiDir = path.join(__dirname, 'assets', 'emoji');
   const useAppleEmojiAssets = emojiFiles.every(f => fs.existsSync(path.join(emojiDir, f)));
   if (useAppleEmojiAssets) {
+    const iconPx = 21 * scale;
     for (let idx = 0; idx < emojiFiles.length; idx++) {
       const iconBuf = await sharp(path.join(emojiDir, emojiFiles[idx]))
-        .resize(20, 20, { fit: 'contain' })
+        .resize(iconPx, iconPx, { fit: 'contain', kernel: 'lanczos3' })
         .png()
         .toBuffer();
       emojiPngs.push({
         input: iconBuf,
-        left: Math.round(reactionX + 24 + idx * 29 - 10),
-        top: Math.round(reactionY + 17.5 - 10)
+        left: Math.round(reactionX + (25 + idx * 30) * scale - iconPx / 2),
+        top: Math.round(reactionY + reactionH / 2 - iconPx / 2)
       });
     }
   }
@@ -754,16 +752,16 @@ async function createIphoneChatQuoteSticker(text, _senderName, user) {
   const emojiFallbackSvg = useAppleEmojiAssets
     ? ''
     : ['👍', '❤️', '😂', '😮', '😢', '🙏']
-        .map((em, idx) => `<text x="${reactionX + 24 + idx * 29}" y="${reactionY + 23}" text-anchor="middle" font-family="Noto Color Emoji, Noto Sans, sans-serif" font-size="16">${em}</text>`)
+        .map((em, idx) => `<text x="${reactionX + (25 + idx * 30) * scale}" y="${reactionY + 25 * scale}" text-anchor="middle" font-family="Noto Color Emoji, Noto Sans, sans-serif" font-size="${17 * scale}">${em}</text>`)
         .join('');
 
   const svg = `<svg width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg">
     <defs>
       <filter id="waBlur" x="-15%" y="-15%" width="130%" height="130%">
-        <feGaussianBlur stdDeviation="7.5"/>
+        <feGaussianBlur stdDeviation="${6.5 * scale}"/>
       </filter>
       <filter id="iosCardShadow" x="-20%" y="-20%" width="140%" height="140%">
-        <feDropShadow dx="0" dy="6" stdDeviation="7" flood-color="#000000" flood-opacity="0.45"/>
+        <feDropShadow dx="0" dy="${5 * scale}" stdDeviation="${6 * scale}" flood-color="#000000" flood-opacity="0.45"/>
       </filter>
     </defs>
 
@@ -772,63 +770,72 @@ async function createIphoneChatQuoteSticker(text, _senderName, user) {
 
     <!-- Blurred background WhatsApp conversation -->
     <g filter="url(#waBlur)">
-      <rect x="0" y="0" width="${width}" height="64" fill="#18221e"/>
-      <circle cx="44" cy="42" r="14" fill="#525a57"/>
-      <rect x="66" y="34" width="110" height="12" rx="6" fill="#9ca3af" fill-opacity="0.55"/>
-      <rect x="242" y="35" width="42" height="10" rx="5" fill="#6b7280" fill-opacity="0.45"/>
+      <rect x="0" y="0" width="${width}" height="${64 * scale}" fill="#18221e"/>
+      <circle cx="${44 * scale}" cy="${42 * scale}" r="${14 * scale}" fill="#525a57"/>
+      <rect x="${66 * scale}" y="${34 * scale}" width="${110 * scale}" height="${12 * scale}" rx="${6 * scale}" fill="#9ca3af" fill-opacity="0.55"/>
+      <rect x="${248 * scale}" y="${35 * scale}" width="${42 * scale}" height="${10 * scale}" rx="${5 * scale}" fill="#6b7280" fill-opacity="0.45"/>
 
-      <rect x="14" y="78" width="170" height="32" rx="12" fill="#1e2723"/>
-      <rect x="112" y="122" width="174" height="38" rx="12" fill="#0d4b3c"/>
-      <rect x="14" y="172" width="150" height="30" rx="12" fill="#1e2723"/>
-      <rect x="86" y="216" width="200" height="44" rx="12" fill="#115c49"/>
-      <rect x="14" y="274" width="196" height="52" rx="12" fill="#1e2723"/>
-      <rect x="98" y="340" width="188" height="42" rx="12" fill="#0f5342"/>
-      <rect x="14" y="394" width="140" height="32" rx="12" fill="#1e2723"/>
-      <rect x="140" y="434" width="146" height="30" rx="12" fill="#0d4b3c"/>
+      <rect x="${14 * scale}" y="${78 * scale}" width="${176 * scale}" height="${32 * scale}" rx="${12 * scale}" fill="#1e2723"/>
+      <rect x="${116 * scale}" y="${122 * scale}" width="${180 * scale}" height="${38 * scale}" rx="${12 * scale}" fill="#0d4b3c"/>
+      <rect x="${14 * scale}" y="${172 * scale}" width="${156 * scale}" height="${30 * scale}" rx="${12 * scale}" fill="#1e2723"/>
+      <rect x="${92 * scale}" y="${216 * scale}" width="${204 * scale}" height="${44 * scale}" rx="${12 * scale}" fill="#115c49"/>
+      <rect x="${14 * scale}" y="${274 * scale}" width="${198 * scale}" height="${52 * scale}" rx="${12 * scale}" fill="#1e2723"/>
+      <rect x="${104 * scale}" y="${340 * scale}" width="${192 * scale}" height="${42 * scale}" rx="${12 * scale}" fill="#0f5342"/>
+      <rect x="${14 * scale}" y="${394 * scale}" width="${146 * scale}" height="${32 * scale}" rx="${12 * scale}" fill="#1e2723"/>
+      <rect x="${146 * scale}" y="${434 * scale}" width="${150 * scale}" height="${30 * scale}" rx="${12 * scale}" fill="#0d4b3c"/>
 
-      <rect x="0" y="472" width="${width}" height="40" fill="#141c19"/>
-      <rect x="38" y="480" width="212" height="22" rx="11" fill="#232d29"/>
-      <circle cx="272" cy="491" r="11" fill="#10b981" fill-opacity="0.7"/>
+      <rect x="0" y="${472 * scale}" width="${width}" height="${40 * scale}" fill="#141c19"/>
+      <rect x="${38 * scale}" y="${480 * scale}" width="${220 * scale}" height="${22 * scale}" rx="${11 * scale}" fill="#232d29"/>
+      <circle cx="${280 * scale}" cy="${491 * scale}" r="${11 * scale}" fill="#10b981" fill-opacity="0.7"/>
     </g>
 
     <!-- Soft dark frost overlay -->
-    <rect width="${width}" height="${height}" fill="#070a09" fill-opacity="0.34"/>
+    <rect width="${width}" height="${height}" fill="#070a09" fill-opacity="0.32"/>
 
     <!-- iPhone Top Status Bar -->
-    <text x="12" y="15" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="8.5" font-weight="600" letter-spacing="0.2" fill="#f2f2f7">INDOSAT</text>
-    <rect x="57" y="12.5" width="2" height="3" rx="0.5" fill="#f2f2f7"/>
-    <rect x="60.5" y="11" width="2" height="4.5" rx="0.5" fill="#f2f2f7"/>
-    <rect x="64" y="9.5" width="2" height="6" rx="0.5" fill="#f2f2f7"/>
-    <rect x="67.5" y="8" width="2" height="7.5" rx="0.5" fill="rgba(242,242,247,0.4)"/>
-    <text x="${width / 2}" y="15" text-anchor="middle" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="9.5" font-weight="600" fill="#f2f2f7">${escapeXml(timeText)}</text>
-    <text x="262" y="15" text-anchor="end" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="8.5" font-weight="600" fill="#f2f2f7">64%</text>
-    <rect x="266" y="7.5" width="18" height="9" rx="2.2" fill="none" stroke="rgba(255,255,255,0.65)" stroke-width="1"/>
-    <rect x="267.5" y="9" width="11.5" height="6" rx="1" fill="#30d158"/>
-    <rect x="285" y="10" width="1.6" height="4" rx="0.6" fill="rgba(255,255,255,0.65)"/>
+    <text x="${12 * scale}" y="${16 * scale}" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="${9.5 * scale}" font-weight="700" letter-spacing="0.2" fill="#f5f5f7">INDOSAT</text>
+    <rect x="${60 * scale}" y="${13 * scale}" width="${2 * scale}" height="${3.2 * scale}" rx="${0.6 * scale}" fill="#f5f5f7"/>
+    <rect x="${63.5 * scale}" y="${11.5 * scale}" width="${2 * scale}" height="${4.7 * scale}" rx="${0.6 * scale}" fill="#f5f5f7"/>
+    <rect x="${67 * scale}" y="${10 * scale}" width="${2 * scale}" height="${6.2 * scale}" rx="${0.6 * scale}" fill="#f5f5f7"/>
+    <rect x="${70.5 * scale}" y="${8.5 * scale}" width="${2 * scale}" height="${7.7 * scale}" rx="${0.6 * scale}" fill="rgba(245,245,247,0.4)"/>
+    <text x="${width / 2}" y="${16 * scale}" text-anchor="middle" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="${10.5 * scale}" font-weight="700" fill="#f5f5f7">${escapeXml(timeText)}</text>
+    <text x="${272 * scale}" y="${16 * scale}" text-anchor="end" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="${9.5 * scale}" font-weight="700" fill="#f5f5f7">64%</text>
+    <rect x="${276 * scale}" y="${8 * scale}" width="${19 * scale}" height="${9.5 * scale}" rx="${2.4 * scale}" fill="none" stroke="rgba(255,255,255,0.7)" stroke-width="${1.2}"/>
+    <rect x="${277.6 * scale}" y="${9.6 * scale}" width="${12 * scale}" height="${6.3 * scale}" rx="${1.2 * scale}" fill="#30d158"/>
+    <rect x="${296 * scale}" y="${10.5 * scale}" width="${1.8 * scale}" height="${4.5 * scale}" rx="${0.7 * scale}" fill="rgba(255,255,255,0.7)"/>
 
     <!-- Floating iOS Emoji Reaction Bar -->
-    <rect x="${reactionX}" y="${reactionY}" width="${reactionW}" height="${reactionH}" rx="17.5" fill="#2c2d30" stroke="rgba(255,255,255,0.08)" stroke-width="0.8" filter="url(#iosCardShadow)"/>
+    <rect x="${reactionX}" y="${reactionY}" width="${reactionW}" height="${reactionH}" rx="${reactionH / 2}" fill="#2c2d30" stroke="rgba(255,255,255,0.12)" stroke-width="${1.2}" filter="url(#iosCardShadow)"/>
     ${emojiFallbackSvg}
-    <circle cx="${reactionX + reactionW - 18}" cy="${reactionY + reactionH / 2}" r="10.5" fill="rgba(255,255,255,0.13)"/>
-    <line x1="${reactionX + reactionW - 22.5}" y1="${reactionY + reactionH / 2}" x2="${reactionX + reactionW - 13.5}" y2="${reactionY + reactionH / 2}" stroke="#d1d5db" stroke-width="1.6" stroke-linecap="round"/>
-    <line x1="${reactionX + reactionW - 18}" y1="${reactionY + reactionH / 2 - 4.5}" x2="${reactionX + reactionW - 18}" y2="${reactionY + reactionH / 2 + 4.5}" stroke="#d1d5db" stroke-width="1.6" stroke-linecap="round"/>
+    <circle cx="${reactionX + reactionW - 19 * scale}" cy="${reactionY + reactionH / 2}" r="${11 * scale}" fill="rgba(255,255,255,0.14)"/>
+    <line x1="${reactionX + reactionW - 23.5 * scale}" y1="${reactionY + reactionH / 2}" x2="${reactionX + reactionW - 14.5 * scale}" y2="${reactionY + reactionH / 2}" stroke="#e5e7eb" stroke-width="${1.8 * scale}" stroke-linecap="round"/>
+    <line x1="${reactionX + reactionW - 19 * scale}" y1="${reactionY + reactionH / 2 - 4.5 * scale}" x2="${reactionX + reactionW - 19 * scale}" y2="${reactionY + reactionH / 2 + 4.5 * scale}" stroke="#e5e7eb" stroke-width="${1.8 * scale}" stroke-linecap="round"/>
 
     <!-- Focused Dark-Grey WhatsApp Bubble (Left-Aligned) -->
-    <polygon points="${bubbleX - 4},${bubbleY + 2} ${bubbleX + 8},${bubbleY + 2} ${bubbleX + 2},${bubbleY + 12}" fill="#28292b"/>
-    <rect x="${bubbleX}" y="${bubbleY}" width="${bubbleW}" height="${bubbleH}" rx="12" fill="#28292b" filter="url(#iosCardShadow)"/>
+    <polygon points="${bubbleX - 4 * scale},${bubbleY + 2 * scale} ${bubbleX + 8 * scale},${bubbleY + 2 * scale} ${bubbleX + 2 * scale},${bubbleY + 12 * scale}" fill="#28292b"/>
+    <rect x="${bubbleX}" y="${bubbleY}" width="${bubbleW}" height="${bubbleH}" rx="${13 * scale}" fill="#28292b" filter="url(#iosCardShadow)"/>
     ${msgLines}
-    <text x="${bubbleX + bubbleW - 10}" y="${timeY}" text-anchor="end" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="9" fill="#98989f">${escapeXml(timeText)}</text>
+    <text x="${bubbleX + bubbleW - 10 * scale}" y="${timeY}" text-anchor="end" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="${9.5 * scale}" font-weight="500" fill="#a1a1aa">${escapeXml(timeText)}</text>
 
     <!-- Floating iOS Context Menu -->
-    <rect x="${menuX}" y="${menuY}" width="${menuW}" height="${menuH}" rx="12" fill="#232426" fill-opacity="0.96" stroke="rgba(255,255,255,0.1)" stroke-width="0.8" filter="url(#iosCardShadow)"/>
+    <rect x="${menuX}" y="${menuY}" width="${menuW}" height="${menuH}" rx="${13 * scale}" fill="#232426" fill-opacity="0.97" stroke="rgba(255,255,255,0.12)" stroke-width="${1.2}" filter="url(#iosCardShadow)"/>
     ${menuItemsSvg}
   </svg>`;
 
   const basePng = await sharp(Buffer.from(svg)).png().toBuffer();
-  const finalPng = emojiPngs.length > 0
+  const compositedPng = emojiPngs.length > 0
     ? await sharp(basePng).composite(emojiPngs).png().toBuffer()
     : basePng;
-  const rawWebp = await sharp(finalPng).webp({ quality: 95 }).toBuffer();
+
+  // Downscale 2x supersampled render cleanly + lossless WebP for ultra-crisp text & icons
+  const crispDownscaled = sharp(compositedPng)
+    .resize(312, 512, { fit: 'fill', kernel: 'lanczos3' })
+    .sharpen({ sigma: 0.45, m1: 0.3, m2: 1.2 });
+
+  let rawWebp = await crispDownscaled.clone().webp({ lossless: true }).toBuffer();
+  if (rawWebp.length > 495 * 1024) {
+    rawWebp = await crispDownscaled.webp({ nearLossless: true, quality: 94 }).toBuffer();
+  }
   return applyStickerWatermark(rawWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
 }
 
@@ -923,681 +930,60 @@ async function convertStickerToFullImage(rawBuffer, isVideo = false) {
     const cropW = maxX - minX + 1;
     const cropH = maxY - minY + 1;
     pipeline = pipeline.extract({ left: minX, top: minY, width: cropW, height: cropH });
-    if (Math.max(cropW, cropH) < 720) {
-      pipeline = pipeline.resize(720, 720, { fit: 'inside' });
+    if (Math.max(cropW, cropH) < 1080) {
+      pipeline = pipeline.resize(1080, 1080, { fit: 'inside', kernel: 'lanczos3' });
     }
-  } else if (Math.max(w, h) < 720) {
-    pipeline = pipeline.resize(720, 720, { fit: 'inside' });
+  } else if (Math.max(w, h) < 1080) {
+    pipeline = pipeline.resize(1080, 1080, { fit: 'inside', kernel: 'lanczos3' });
   }
 
-  return pipeline.png().toBuffer();
-}
-
-function decodeHtmlEntities(str) {
-  return String(str || '')
-    .replace(/<br\s*\/?>/gi, ' ')
-    .replace(/<[^>]+>/g, '')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))
-    .trim();
-}
-
-async function fetchTelegramProfileData(ctx, rawUsername = '', fallbackFrom = null) {
-  let cleanUsername = String(rawUsername || '').trim().replace(/^@+/, '').replace(/^https?:\/\/t\.me\//i, '').split(/[/?#\s]/)[0];
-  let userId = fallbackFrom && fallbackFrom.id ? String(fallbackFrom.id) : null;
-  let name = fallbackFrom
-    ? [fallbackFrom.first_name, fallbackFrom.last_name].filter(Boolean).join(' ').trim() || fallbackFrom.username || 'Telegram User'
-    : '';
-  if (!cleanUsername && fallbackFrom && fallbackFrom.username) {
-    cleanUsername = fallbackFrom.username;
-  }
-
-  let bio = '';
-  let avatarBuffer = null;
-  let channel = null;
-  let giftCount = 0;
-  const giftThumbs = [];
-  let found = false;
-
-  if (cleanUsername) {
-    const dbRow = getUserByUsername(cleanUsername);
-    if (dbRow) {
-      userId = String(dbRow.id);
-      if (!name) name = dbRow.name || cleanUsername;
-      giftCount = Number(dbRow.total_gift || 0);
-      found = true;
-    }
-  }
-
-  const chatTarget = userId || (cleanUsername ? `@${cleanUsername}` : null);
-  if (chatTarget && ctx && ctx.telegram) {
-    try {
-      const chatInfo = await ctx.telegram.getChat(chatTarget);
-      if (chatInfo) {
-        found = true;
-        userId = String(chatInfo.id || userId || '');
-        const full = [chatInfo.first_name, chatInfo.last_name].filter(Boolean).join(' ').trim();
-        if (full) name = full;
-        if (chatInfo.username) cleanUsername = chatInfo.username;
-        if (chatInfo.bio) bio = chatInfo.bio;
-
-        if (chatInfo.photo && chatInfo.photo.big_file_id) {
-          try {
-            const link = await ctx.telegram.getFileLink(chatInfo.photo.big_file_id);
-            const res = await axios.get(link.href, { responseType: 'arraybuffer', timeout: 7000 });
-            avatarBuffer = Buffer.from(res.data);
-          } catch (_) {}
-        }
-
-        if (chatInfo.personal_chat && chatInfo.personal_chat.title) {
-          let chAvatar = null;
-          let chMembers = null;
-          try {
-            const chFull = await ctx.telegram.getChat(chatInfo.personal_chat.id);
-            if (chFull && chFull.photo && chFull.photo.big_file_id) {
-              const chLink = await ctx.telegram.getFileLink(chFull.photo.big_file_id);
-              const chRes = await axios.get(chLink.href, { responseType: 'arraybuffer', timeout: 6000 });
-              chAvatar = Buffer.from(chRes.data);
-            }
-          } catch (_) {}
-          try {
-            chMembers = await ctx.telegram.getChatMembersCount(chatInfo.personal_chat.id);
-          } catch (_) {}
-          if (!chAvatar && chatInfo.personal_chat.username) {
-            try {
-              const chPage = await axios.get(`https://t.me/${encodeURIComponent(chatInfo.personal_chat.username)}`, { timeout: 5000 });
-              const chPhotoMatch = String(chPage.data || '').match(/<img class="tgme_page_photo_image"[^>]*src="([^"]+)"/i);
-              if (chPhotoMatch && chPhotoMatch[1]) {
-                const chImg = await axios.get(chPhotoMatch[1], { responseType: 'arraybuffer', timeout: 5000 });
-                if (chImg.data && chImg.data.length > 300) chAvatar = Buffer.from(chImg.data);
-              }
-            } catch (_) {}
-          }
-          const subText = typeof chMembers === 'number'
-            ? `${chMembers} ${chMembers === 1 ? 'subscriber' : 'subscribers'}`
-            : (chatInfo.personal_chat.username ? `@${chatInfo.personal_chat.username}` : '1 subscriber');
-          channel = {
-            title: chatInfo.personal_chat.title,
-            username: chatInfo.personal_chat.username ? `@${chatInfo.personal_chat.username}` : '',
-            subscriberText: subText,
-            avatarBuffer: chAvatar
-          };
-        }
-      }
-    } catch (_) {}
-
-    if (userId) {
-      if (!avatarBuffer) {
-        try {
-          const photos = await ctx.telegram.getUserProfilePhotos(Number(userId), 0, 1);
-          if (photos && photos.total_count > 0 && photos.photos[0] && photos.photos[0].length > 0) {
-            const fileId = photos.photos[0][photos.photos[0].length - 1].file_id;
-            const link = await ctx.telegram.getFileLink(fileId);
-            const res = await axios.get(link.href, { responseType: 'arraybuffer', timeout: 7000 });
-            avatarBuffer = Buffer.from(res.data);
-          }
-        } catch (_) {}
-      }
-      try {
-        const ownedGifts = await ctx.telegram.callApi('getUserGifts', { user_id: Number(userId), limit: 100 });
-        if (ownedGifts && typeof ownedGifts.total_count === 'number') {
-          giftCount = ownedGifts.total_count;
-        } else if (ownedGifts && Array.isArray(ownedGifts.gifts)) {
-          giftCount = ownedGifts.gifts.length;
-        }
-        if (ownedGifts && Array.isArray(ownedGifts.gifts)) {
-          const thumbIds = [];
-          for (const g of ownedGifts.gifts) {
-            if (thumbIds.length >= 5) break;
-            const st = (g && g.gift && (g.gift.sticker || (g.gift.model && g.gift.model.sticker))) || (g && g.sticker);
-            const tid = st && ((st.thumbnail && st.thumbnail.file_id) || (st.thumb && st.thumb.file_id) || (!st.is_animated && !st.is_video ? st.file_id : null));
-            if (tid) thumbIds.push(tid);
-          }
-          const downloaded = await Promise.all(thumbIds.map(async (fid) => {
-            try {
-              const link = await ctx.telegram.getFileLink(fid);
-              const res = await axios.get(link.href, { responseType: 'arraybuffer', timeout: 5000 });
-              return Buffer.from(res.data);
-            } catch (_) {
-              return null;
-            }
-          }));
-          for (const buf of downloaded) {
-            if (buf) giftThumbs.push(buf);
-          }
-        }
-      } catch (_) {}
-    }
-  }
-
-  // Fallback / enrichment from public https://t.me/<username> page
-  if (cleanUsername) {
-    try {
-      const pageRes = await axios.get(`https://t.me/${encodeURIComponent(cleanUsername)}`, {
-        timeout: 7000,
-        headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15' }
-      });
-      const html = String(pageRes.data || '');
-      const titleMatch = html.match(/<div class="tgme_page_title"[^>]*>([\s\S]*?)<\/div>/i);
-      const descMatch = html.match(/<div class="tgme_page_description[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
-      const photoMatch = html.match(/<img class="tgme_page_photo_image"[^>]*src="([^"]+)"/i);
-
-      if (titleMatch) {
-        found = true;
-        const pageTitle = decodeHtmlEntities(titleMatch[1]);
-        if (pageTitle && (!name || name === cleanUsername)) {
-          name = pageTitle;
-        }
-      }
-      if (descMatch && !bio) {
-        const pageBio = decodeHtmlEntities(descMatch[1]);
-        if (pageBio && !/^You can contact @/i.test(pageBio)) {
-          bio = pageBio;
-        }
-      }
-      if (photoMatch && photoMatch[1] && !avatarBuffer) {
-        try {
-          const imgRes = await axios.get(photoMatch[1], { responseType: 'arraybuffer', timeout: 7000 });
-          if (imgRes.data && imgRes.data.length > 500) {
-            avatarBuffer = Buffer.from(imgRes.data);
-          }
-        } catch (_) {}
-      }
-    } catch (_) {}
-  }
-
-  if (!found && fallbackFrom) {
-    found = true;
-  }
-
-  return {
-    found,
-    id: userId,
-    name: name || cleanUsername || 'Telegram User',
-    username: cleanUsername ? `@${cleanUsername}` : '',
-    bio: bio || '',
-    avatarBuffer,
-    channel,
-    giftCount,
-    giftThumbs
-  };
-}
-
-async function makeCircularAvatar(imageBuffer, size) {
-  const circleMask = Buffer.from(
-    `<svg width="${size}" height="${size}" xmlns="http://www.w3.org/2000/svg"><circle cx="${size / 2}" cy="${size / 2}" r="${size / 2}" fill="#ffffff"/></svg>`
-  );
-  return sharp(imageBuffer)
-    .resize(size, size, { fit: 'cover' })
-    .composite([{ input: circleMask, blend: 'dest-in' }])
-    .png()
+  return pipeline
+    .sharpen({ sigma: 0.75, m1: 0.4, m2: 1.5 })
+    .png({ compressionLevel: 6 })
     .toBuffer();
 }
 
-const SSIP_IOS_FONT = 'Noto Sans Display, Noto Sans, Noto Sans Arabic, Noto Sans Symbols, Noto Sans Symbols2, Noto Sans Linear B, Noto Sans Anatolian Hieroglyphs, Noto Sans Egyptian Hieroglyphs, DejaVu Sans, Liberation Sans, sans-serif';
-
-const SSIP_THEMES = {
-  dark: {
-    bg: '#000000',
-    cardBg17: '#1c1c1e',
-    cardBg18: '#18181b',
-    cardStroke17: 'none',
-    cardStroke18: 'rgba(255,255,255,0.08)',
-    btnBg17: '#1c1c1e',
-    btnBg18: '#18181b',
-    btnIcon: '#ffffff',
-    btnLabel: '#ffffff',
-    textPrimary: '#ffffff',
-    textSecondary: '#8e8e93',
-    accentText: '#ffffff',
-    dangerText: '#ff453a',
-    divider: 'rgba(255,255,255,0.09)',
-    statusFill: '#ffffff',
-    statusSignalFade: 'rgba(255,255,255,0.34)',
-    batteryBg: 'rgba(255,255,255,0.92)',
-    batteryText: '#000000',
-    backBg: '#1c1c1e',
-    backStroke: 'rgba(255,255,255,0.12)',
-    backIcon: '#ffffff',
-    bottomPillBg: '#18181b',
-    bottomPillActive: 'rgba(255,255,255,0.14)',
-    bottomPillText: '#ffffff',
-    homeBar: 'rgba(255,255,255,0.34)',
-    avatarFallbackBg: '#2563eb'
-  },
-  putih: {
-    bg: '#f2f2f7',
-    cardBg17: '#ffffff',
-    cardBg18: '#ffffff',
-    cardStroke17: 'none',
-    cardStroke18: 'rgba(0,0,0,0.06)',
-    btnBg17: '#ffffff',
-    btnBg18: '#ffffff',
-    btnIcon: '#007aff',
-    btnLabel: '#007aff',
-    textPrimary: '#000000',
-    textSecondary: '#6e6e73',
-    accentText: '#007aff',
-    dangerText: '#ff3b30',
-    divider: 'rgba(60,60,67,0.12)',
-    statusFill: '#000000',
-    statusSignalFade: 'rgba(0,0,0,0.24)',
-    batteryBg: '#1c1c1e',
-    batteryText: '#ffffff',
-    backBg: '#ffffff',
-    backStroke: 'rgba(0,0,0,0.08)',
-    backIcon: '#007aff',
-    bottomPillBg: '#ffffff',
-    bottomPillActive: 'rgba(0,122,255,0.12)',
-    bottomPillText: '#111827',
-    homeBar: 'rgba(0,0,0,0.24)',
-    avatarFallbackBg: '#007aff'
-  },
-  pink: {
-    bg: '#ffe8f1',
-    cardBg17: '#fff7fa',
-    cardBg18: '#fff7fa',
-    cardStroke17: 'rgba(219,39,119,0.10)',
-    cardStroke18: 'rgba(219,39,119,0.16)',
-    btnBg17: '#fff7fa',
-    btnBg18: '#fff7fa',
-    btnIcon: '#db2777',
-    btnLabel: '#db2777',
-    textPrimary: '#3b0a22',
-    textSecondary: '#9d4b71',
-    accentText: '#db2777',
-    dangerText: '#e11d48',
-    divider: 'rgba(219,39,119,0.13)',
-    statusFill: '#3b0a22',
-    statusSignalFade: 'rgba(59,10,34,0.26)',
-    batteryBg: '#db2777',
-    batteryText: '#ffffff',
-    backBg: '#fff7fa',
-    backStroke: 'rgba(219,39,119,0.16)',
-    backIcon: '#db2777',
-    bottomPillBg: '#fff7fa',
-    bottomPillActive: 'rgba(219,39,119,0.14)',
-    bottomPillText: '#3b0a22',
-    homeBar: 'rgba(219,39,119,0.32)',
-    avatarFallbackBg: '#ec4899'
-  }
-};
-
-function getFallbackAppleGiftBuffers() {
-  const names = ['1f396-fe0f.png', '1f5e1-fe0f.png', '1f381.png'];
-  const bufs = [];
-  for (const n of names) {
-    const p = path.join(__dirname, 'assets', 'emoji', n);
-    if (fs.existsSync(p)) {
-      bufs.push(fs.readFileSync(p));
-    }
-  }
-  return bufs;
-}
-
-async function createIphoneProfileScreenshot(profile, options = '18') {
-  const opts = typeof options === 'string'
-    ? { variant: options, theme: 'dark', zoom: false }
-    : (options || {});
-  const is18Pro = String(opts.variant || '18') === '18';
-  const themeKey = SSIP_THEMES[opts.theme] ? opts.theme : 'dark';
-  const th = SSIP_THEMES[themeKey];
-  const isZoom = Boolean(opts.zoom);
-
-  const width = 540;
-  const height = 1170;
-  const wib = getWibParts();
-  const timeText = `${wib.hour}.${wib.minute}`;
-  const batteryPct = is18Pro ? '94' : '42';
-  const statusLabel = is18Pro ? 'last seen recently' : 'online';
-  const cardBg = is18Pro ? th.cardBg18 : th.cardBg17;
-  const cardStroke = is18Pro ? th.cardStroke18 : th.cardStroke17;
-  const cardRadius = is18Pro ? 24 : 18;
-
-  const cleanName = String(profile.name || 'User').slice(0, 26);
-  const initial = (cleanName.match(/[A-Za-z0-9]/)?.[0] || 'T').toUpperCase();
-
-  const composites = [];
-  let avatarSectionSvg = '';
-  const headerH = isZoom ? 560 : 0;
-
-  if (isZoom) {
-    if (profile.avatarBuffer) {
-      try {
-        const zoomedPhoto = await sharp(profile.avatarBuffer)
-          .resize(width, headerH, { fit: 'cover', position: 'attention' })
-          .png()
-          .toBuffer();
-        composites.push({ input: zoomedPhoto, left: 0, top: 0 });
-
-        // Soft Gaussian-blurred lower portion blended cleanly just like real iOS Telegram zoom
-        const blurBandH = 210;
-        const blurMask = Buffer.from(
-          `<svg width="${width}" height="${blurBandH}" xmlns="http://www.w3.org/2000/svg">
-            <defs>
-              <linearGradient id="bm" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>
-                <stop offset="45%" stop-color="#ffffff" stop-opacity="0.88"/>
-                <stop offset="100%" stop-color="#ffffff" stop-opacity="1"/>
-              </linearGradient>
-            </defs>
-            <rect width="${width}" height="${blurBandH}" fill="url(#bm)"/>
-          </svg>`
-        );
-        const blurredStrip = await sharp(zoomedPhoto)
-          .extract({ left: 0, top: headerH - blurBandH, width, height: blurBandH })
-          .blur(18)
-          .ensureAlpha()
-          .composite([{ input: blurMask, blend: 'dest-in' }])
-          .png()
-          .toBuffer();
-        composites.push({ input: blurredStrip, left: 0, top: headerH - blurBandH });
-      } catch (_) {
-        avatarSectionSvg += `<rect x="0" y="0" width="${width}" height="${headerH}" fill="${th.avatarFallbackBg}"/><text x="${width / 2}" y="275" text-anchor="middle" font-family="${SSIP_IOS_FONT}" font-size="140" font-weight="600" fill="rgba(255,255,255,0.28)">${escapeXml(initial)}</text>`;
-      }
-    } else {
-      avatarSectionSvg += `<rect x="0" y="0" width="${width}" height="${headerH}" fill="${th.avatarFallbackBg}"/><text x="${width / 2}" y="275" text-anchor="middle" font-family="${SSIP_IOS_FONT}" font-size="140" font-weight="600" fill="rgba(255,255,255,0.28)">${escapeXml(initial)}</text>`;
-    }
-  } else {
-    const avatarSize = 132;
-    const avatarX = Math.round((width - avatarSize) / 2);
-    const avatarY = 76;
-    if (profile.avatarBuffer) {
-      try {
-        const circleAvatar = await makeCircularAvatar(profile.avatarBuffer, avatarSize);
-        composites.push({ input: circleAvatar, left: avatarX, top: avatarY });
-      } catch (_) {
-        avatarSectionSvg += `<circle cx="${width / 2}" cy="${avatarY + avatarSize / 2}" r="${avatarSize / 2}" fill="${th.avatarFallbackBg}"/><text x="${width / 2}" y="${avatarY + avatarSize / 2 + 18}" text-anchor="middle" font-family="${SSIP_IOS_FONT}" font-size="52" font-weight="600" fill="#ffffff">${escapeXml(initial)}</text>`;
-      }
-    } else {
-      avatarSectionSvg += `<circle cx="${width / 2}" cy="${avatarY + avatarSize / 2}" r="${avatarSize / 2}" fill="${th.avatarFallbackBg}"/><text x="${width / 2}" y="${avatarY + avatarSize / 2 + 18}" text-anchor="middle" font-family="${SSIP_IOS_FONT}" font-size="52" font-weight="600" fill="#ffffff">${escapeXml(initial)}</text>`;
-    }
-
-    // Floating Telegram Gifts around avatar on iPhone 18 (real gift thumbnails + sparkles)
-    if (is18Pro && (profile.giftCount > 0 || (profile.giftThumbs && profile.giftThumbs.length > 0))) {
-      const sourceGifts = (profile.giftThumbs && profile.giftThumbs.length > 0)
-        ? profile.giftThumbs
-        : getFallbackAppleGiftBuffers();
-      const orbitSlots = [
-        { x: avatarX - 58, y: avatarY + 58, size: 36 },
-        { x: avatarX + avatarSize + 24, y: avatarY + 6, size: 38 },
-        { x: avatarX - 46, y: avatarY + 8, size: 30 },
-        { x: avatarX + avatarSize + 28, y: avatarY + 74, size: 32 }
-      ];
-      for (let i = 0; i < Math.min(orbitSlots.length, Math.max(2, sourceGifts.length)); i++) {
-        const slot = orbitSlots[i];
-        const giftBuf = sourceGifts[i % sourceGifts.length];
-        if (!giftBuf) continue;
-        try {
-          const resizedGift = await sharp(giftBuf).resize(slot.size, slot.size, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } }).png().toBuffer();
-          composites.push({ input: resizedGift, left: slot.x, top: slot.y });
-          const cx = slot.x + slot.size / 2;
-          const cy = slot.y + slot.size / 2;
-          avatarSectionSvg += `
-            <circle cx="${cx}" cy="${cy}" r="${slot.size * 0.72}" fill="${themeKey === 'dark' ? 'rgba(255,255,255,0.06)' : 'rgba(219,39,119,0.08)'}"/>
-            <path d="M${cx - 18},${cy - 16} l1.5,3.5 l3.5,1.5 l-3.5,1.5 l-1.5,3.5 l-1.5,-3.5 l-3.5,-1.5 l3.5,-1.5 z" fill="${th.textSecondary}" fill-opacity="0.75"/>
-            <circle cx="${cx + 18}" cy="${cy + 14}" r="1.8" fill="${th.textSecondary}" fill-opacity="0.65"/>
-          `;
-        } catch (_) {}
-      }
-    }
-  }
-
-  // Action Buttons Row
-  const actionsY = isZoom ? 464 : 302;
-  const actBg = isZoom ? 'rgba(255,255,255,0.18)' : (is18Pro ? th.btnBg18 : th.btnBg17);
-  const actStroke = isZoom ? 'none' : (is18Pro ? 'rgba(255,255,255,0.09)' : th.cardStroke17);
-  const actIconColor = isZoom ? '#ffffff' : th.btnIcon;
-  const actLabelColor = isZoom ? '#ffffff' : th.btnLabel;
-
-  let actionsSvg = '';
-  if (is18Pro) {
-    const btns = [
-      { label: 'call', icon: `<path d="M6.6 10.8a15.4 15.4 0 0 0 6.6 6.6l2.2-2.2a1 1 0 0 1 1-.25c1.1.36 2.3.55 3.6.55a1 1 0 0 1 1 1V20a1 1 0 0 1-1 1C10.6 21 3 13.4 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.45.55 3.6a1 1 0 0 1-.25 1l-2.2 2.2z" fill="${actIconColor}"/>` },
-      { label: 'mute', icon: `<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9zM13.73 21a2 2 0 0 1-3.46 0" fill="${actIconColor}" stroke="${actIconColor}" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>` },
-      { label: 'search', icon: `<circle cx="11" cy="11" r="7" fill="none" stroke="${actIconColor}" stroke-width="2"/><line x1="16.5" y1="16.5" x2="21" y2="21" stroke="${actIconColor}" stroke-width="2" stroke-linecap="round"/>` },
-      { label: 'more', icon: `<circle cx="5" cy="12" r="2" fill="${actIconColor}"/><circle cx="12" cy="12" r="2" fill="${actIconColor}"/><circle cx="19" cy="12" r="2" fill="${actIconColor}"/>` }
-    ];
-    const btnW = 117;
-    const gap = 9;
-    btns.forEach((b, i) => {
-      const bx = 22 + i * (btnW + gap);
-      actionsSvg += `
-        <rect x="${bx}" y="${actionsY}" width="${btnW}" height="70" rx="18" fill="${actBg}" ${actStroke !== 'none' ? `stroke="${actStroke}" stroke-width="0.8"` : ''}/>
-        <g transform="translate(${bx + btnW / 2 - 12}, ${actionsY + 14})">${b.icon}</g>
-        <text x="${bx + btnW / 2}" y="${actionsY + 56}" text-anchor="middle" font-family="${SSIP_IOS_FONT}" font-size="13" font-weight="400" fill="${actLabelColor}">${b.label}</text>`;
-    });
-  } else {
-    const btns = [
-      { label: 'call', icon: `<path d="M6.6 10.8a15.4 15.4 0 0 0 6.6 6.6l2.2-2.2a1 1 0 0 1 1-.25c1.1.36 2.3.55 3.6.55a1 1 0 0 1 1 1V20a1 1 0 0 1-1 1C10.6 21 3 13.4 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.45.55 3.6a1 1 0 0 1-.25 1l-2.2 2.2z" fill="${actIconColor}"/>` },
-      { label: 'video', icon: `<rect x="3" y="6" width="13" height="12" rx="2.5" fill="${actIconColor}"/><polygon points="17,10 22,7 22,17 17,14" fill="${actIconColor}"/>` },
-      { label: 'mute', icon: `<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9zM13.73 21a2 2 0 0 1-3.46 0" fill="${actIconColor}" stroke="${actIconColor}" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>` },
-      { label: 'search', icon: `<circle cx="11" cy="11" r="7" fill="none" stroke="${actIconColor}" stroke-width="2"/><line x1="16.5" y1="16.5" x2="21" y2="21" stroke="${actIconColor}" stroke-width="2" stroke-linecap="round"/>` },
-      { label: 'more', icon: `<circle cx="5" cy="12" r="2" fill="${actIconColor}"/><circle cx="12" cy="12" r="2" fill="${actIconColor}"/><circle cx="19" cy="12" r="2" fill="${actIconColor}"/>` }
-    ];
-    const btnW = 91;
-    const gap = 10;
-    btns.forEach((b, i) => {
-      const bx = 22 + i * (btnW + gap);
-      actionsSvg += `
-        <rect x="${bx}" y="${actionsY}" width="${btnW}" height="66" rx="14" fill="${actBg}" ${actStroke !== 'none' ? `stroke="${actStroke}" stroke-width="0.8"` : ''}/>
-        <g transform="translate(${bx + btnW / 2 - 12}, ${actionsY + 12})">${b.icon}</g>
-        <text x="${bx + btnW / 2}" y="${actionsY + 52}" text-anchor="middle" font-family="${SSIP_IOS_FONT}" font-size="12.5" font-weight="400" fill="${actLabelColor}">${b.label}</text>`;
+// Remote DB Hydration Helper (shared across cold-start requests on Vercel)
+let remoteReadyPromise = null;
+async function ensureRemoteReady() {
+  if (!isRemoteStoreConfigured()) return false;
+  if (!remoteReadyPromise) {
+    remoteReadyPromise = hydrateDbFromRemote().catch((err) => {
+      console.error(`[${formatWib()}] ensureRemoteReady error:`, err.message);
+      remoteReadyPromise = null;
+      return false;
     });
   }
-
-  let cursorY = isZoom ? 580 : (actionsY + 96);
-
-  // Optional Linked Channel Card (when user has personal_chat channel in Telegram)
-  let channelSvg = '';
-  if (profile.channel && profile.channel.title) {
-    const chTitle = String(profile.channel.title).slice(0, 26);
-    const chSubRight = String(profile.channel.subscriberText || '1 subscriber').slice(0, 24);
-    const chInitial = (chTitle.match(/[A-Za-z0-9]/)?.[0] || 'C').toUpperCase();
-    const hasChAvatar = Boolean(profile.channel.avatarBuffer);
-    let chAvatarRendered = false;
-    if (hasChAvatar) {
-      try {
-        const chCirc = await makeCircularAvatar(profile.channel.avatarBuffer, 50);
-        composites.push({ input: chCirc, left: 42, top: cursorY + 36 });
-        chAvatarRendered = true;
-      } catch (_) {}
-    }
-    channelSvg += `
-      <text x="38" y="${cursorY + 12}" font-family="${SSIP_IOS_FONT}" font-size="12.5" font-weight="400" letter-spacing="0.4" fill="${th.textSecondary}">CHANNEL</text>
-      <text x="502" y="${cursorY + 12}" text-anchor="end" font-family="${SSIP_IOS_FONT}" font-size="12.5" font-weight="400" fill="${th.textSecondary}">${escapeXml(chSubRight)}</text>
-      <rect x="22" y="${cursorY + 22}" width="496" height="78" rx="${cardRadius}" fill="${cardBg}" ${cardStroke !== 'none' ? `stroke="${cardStroke}" stroke-width="0.8"` : ''}/>
-      ${chAvatarRendered ? '' : `<circle cx="67" cy="${cursorY + 61}" r="25" fill="${th.avatarFallbackBg}"/><text x="67" y="${cursorY + 68}" text-anchor="middle" font-family="${SSIP_IOS_FONT}" font-size="20" font-weight="600" fill="#ffffff">${escapeXml(chInitial)}</text>`}
-      <text x="106" y="${cursorY + 54}" font-family="${SSIP_IOS_FONT}" font-size="17.5" font-weight="600" fill="${th.textPrimary}">${escapeXml(chTitle)}</text>
-      <text x="106" y="${cursorY + 78}" font-family="${SSIP_IOS_FONT}" font-size="14.5" font-weight="400" fill="${th.textSecondary}">— Telegram Channel</text>
-    `;
-    cursorY += 120;
-  }
-
-  // Main Info Card: username + bio + Add to Contacts + Block User
-  const cardX = 22;
-  const cardW = 496;
-  const cardY = cursorY;
-  let innerY = cardY;
-  let rowsSvg = '';
-
-  const primaryFieldLabel = profile.username ? 'username' : 'telegram id';
-  const primaryFieldValue = profile.username || (profile.id ? String(profile.id) : '-');
-  rowsSvg += `
-    <text x="${cardX + 20}" y="${innerY + 28}" font-family="${SSIP_IOS_FONT}" font-size="13.5" font-weight="400" fill="${th.textSecondary}">${escapeXml(primaryFieldLabel)}</text>
-    <text x="${cardX + 20}" y="${innerY + 56}" font-family="${SSIP_IOS_FONT}" font-size="18.5" font-weight="400" fill="${th.textPrimary}">${escapeXml(primaryFieldValue)}</text>
-    <g transform="translate(${cardX + cardW - 44}, ${innerY + 26})" stroke="${th.accentText}" stroke-width="1.7" fill="none">
-      <rect x="0" y="0" width="8" height="8" rx="1.5"/>
-      <rect x="12" y="0" width="8" height="8" rx="1.5"/>
-      <rect x="0" y="12" width="8" height="8" rx="1.5"/>
-      <rect x="12" y="12" width="3" height="3" fill="${th.accentText}" stroke="none"/>
-      <rect x="17" y="12" width="3" height="3" fill="${th.accentText}" stroke="none"/>
-      <rect x="12" y="17" width="3" height="3" fill="${th.accentText}" stroke="none"/>
-      <rect x="17" y="17" width="3" height="3" fill="${th.accentText}" stroke="none"/>
-    </g>
-  `;
-  innerY += 76;
-
-  if (profile.bio) {
-    const bioLines = wrapTextLines(profile.bio, 42, 4);
-    const bioH = 42 + bioLines.length * 25 + 14;
-    rowsSvg += `<line x1="${cardX + 20}" y1="${innerY}" x2="${cardX + cardW}" y2="${innerY}" stroke="${th.divider}" stroke-width="0.9"/>`;
-    rowsSvg += `<text x="${cardX + 20}" y="${innerY + 28}" font-family="${SSIP_IOS_FONT}" font-size="13.5" font-weight="400" fill="${th.textSecondary}">bio</text>`;
-    bioLines.forEach((line, idx) => {
-      rowsSvg += `<text x="${cardX + 20}" y="${innerY + 56 + idx * 25}" font-family="${SSIP_IOS_FONT}" font-size="17.5" font-weight="400" fill="${th.textPrimary}">${escapeXml(line)}</text>`;
-    });
-    innerY += bioH;
-  }
-
-  rowsSvg += `<line x1="${cardX + 20}" y1="${innerY}" x2="${cardX + cardW}" y2="${innerY}" stroke="${th.divider}" stroke-width="0.9"/>`;
-  rowsSvg += `<text x="${cardX + 20}" y="${innerY + 37}" font-family="${SSIP_IOS_FONT}" font-size="18.5" font-weight="400" fill="${th.accentText}">Add to Contacts</text>`;
-  innerY += 60;
-
-  rowsSvg += `<line x1="${cardX + 20}" y1="${innerY}" x2="${cardX + cardW}" y2="${innerY}" stroke="${th.divider}" stroke-width="0.9"/>`;
-  rowsSvg += `<text x="${cardX + 20}" y="${innerY + 37}" font-family="${SSIP_IOS_FONT}" font-size="18.5" font-weight="400" fill="${th.dangerText}">Block User</text>`;
-  innerY += 60;
-
-  const infoCardH = innerY - cardY;
-
-  // Floating Bottom Liquid Glass Capsule (Posts | Gifts + miniature icons) ONLY on iPhone 18
-  let bottomBarSvg = '';
-  if (is18Pro) {
-    const hasGiftIcons = profile.giftCount > 0 || (profile.giftThumbs && profile.giftThumbs.length > 0);
-    const pillW = hasGiftIcons ? 268 : 236;
-    const pillX = Math.round((width - pillW) / 2);
-    const pillY = 1082;
-    bottomBarSvg = `
-      <rect x="${pillX}" y="${pillY}" width="${pillW}" height="52" rx="26" fill="${th.bottomPillBg}" fill-opacity="0.95" stroke="${cardStroke !== 'none' ? cardStroke : 'rgba(255,255,255,0.14)'}" stroke-width="0.9"/>
-      <rect x="${pillX + 5}" y="${pillY + 5}" width="110" height="42" rx="21" fill="${th.bottomPillActive}"/>
-      <text x="${pillX + 60}" y="${pillY + 32}" text-anchor="middle" font-family="${SSIP_IOS_FONT}" font-size="16" font-weight="600" fill="${th.bottomPillText}">Posts</text>
-      <text x="${hasGiftIcons ? pillX + 152 : pillX + 171}" y="${pillY + 32}" text-anchor="middle" font-family="${SSIP_IOS_FONT}" font-size="16" font-weight="500" fill="${th.bottomPillText}">Gifts</text>
-    `;
-    if (hasGiftIcons) {
-      const miniSources = (profile.giftThumbs && profile.giftThumbs.length > 0)
-        ? profile.giftThumbs
-        : getFallbackAppleGiftBuffers();
-      for (let gi = 0; gi < Math.min(3, miniSources.length); gi++) {
-        try {
-          const miniBuf = await sharp(miniSources[gi]).resize(19, 19, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } }).png().toBuffer();
-          composites.push({ input: miniBuf, left: pillX + 183 + gi * 22, top: pillY + 17 });
-        } catch (_) {}
-      }
-    }
-  }
-
-  // Status bar & header colors adapt cleanly when photo is zoomed at top
-  const stFill = isZoom ? '#ffffff' : th.statusFill;
-  const stFade = isZoom ? 'rgba(255,255,255,0.38)' : th.statusSignalFade;
-  const batBg = isZoom ? 'rgba(255,255,255,0.92)' : th.batteryBg;
-  const batTxt = isZoom ? '#000000' : th.batteryText;
-  const bkBg = isZoom ? 'rgba(0,0,0,0.40)' : th.backBg;
-  const bkStroke = isZoom ? 'rgba(255,255,255,0.22)' : th.backStroke;
-  const bkIcon = isZoom ? '#ffffff' : th.backIcon;
-
-  const overlaySvg = `
-    <defs>
-      <linearGradient id="topScrim" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="#000000" stop-opacity="0.48"/>
-        <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
-      </linearGradient>
-      <linearGradient id="bottomPhotoFade" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="#000000" stop-opacity="0"/>
-        <stop offset="55%" stop-color="#000000" stop-opacity="0.38"/>
-        <stop offset="86%" stop-color="#000000" stop-opacity="0.52"/>
-        <stop offset="100%" stop-color="${th.bg}" stop-opacity="1"/>
-      </linearGradient>
-    </defs>
-
-    ${isZoom ? `<rect x="0" y="0" width="${width}" height="95" fill="url(#topScrim)"/><rect x="0" y="340" width="${width}" height="222" fill="url(#bottomPhotoFade)"/>` : ''}
-
-    <!-- iPhone Top Status Bar -->
-    <text x="46" y="34" font-family="${SSIP_IOS_FONT}" font-size="18.5" font-weight="600" fill="${stFill}">${escapeXml(timeText)}</text>
-    <rect x="392" y="29" width="3.5" height="6" rx="1.5" fill="${stFill}"/>
-    <rect x="398" y="26" width="3.5" height="9" rx="1.5" fill="${stFill}"/>
-    <rect x="404" y="23" width="3.5" height="12" rx="1.5" fill="${stFill}"/>
-    <rect x="410" y="20" width="3.5" height="15" rx="1.5" fill="${stFade}"/>
-    <path d="M426 26 Q435 18 444 26 M429 30 Q435 24 441 30" fill="none" stroke="${stFill}" stroke-width="2.2" stroke-linecap="round"/>
-    <circle cx="435" cy="34" r="1.8" fill="${stFill}"/>
-    <rect x="456" y="19" width="36" height="18" rx="6" fill="${batBg}"/>
-    <rect x="493.5" y="24" width="2.5" height="8" rx="1" fill="${stFade}"/>
-    <text x="474" y="32.5" text-anchor="middle" font-family="${SSIP_IOS_FONT}" font-size="12" font-weight="700" fill="${batTxt}">${batteryPct}</text>
-
-    <!-- Top Back Button -->
-    <circle cx="46" cy="96" r="23" fill="${bkBg}" ${bkStroke !== 'none' ? `stroke="${bkStroke}" stroke-width="0.9"` : ''}/>
-    <path d="M50 87 L41 96 L50 105" fill="none" stroke="${bkIcon}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
-
-    <!-- Display Name & Status -->
-    ${isZoom
-      ? `<text x="24" y="406" text-anchor="start" font-family="${SSIP_IOS_FONT}" font-size="31" font-weight="600" fill="#ffffff">${escapeXml(cleanName)}</text>
-         <text x="24" y="438" text-anchor="start" font-family="${SSIP_IOS_FONT}" font-size="17.5" font-weight="400" fill="rgba(255,255,255,0.88)">${statusLabel}</text>`
-      : `<text x="${width / 2}" y="244" text-anchor="middle" font-family="${SSIP_IOS_FONT}" font-size="31" font-weight="600" fill="${th.textPrimary}">${escapeXml(cleanName)}</text>
-         <text x="${width / 2}" y="274" text-anchor="middle" font-family="${SSIP_IOS_FONT}" font-size="17" font-weight="400" fill="${th.textSecondary}">${statusLabel}</text>`
-    }
-
-    <!-- Action Buttons -->
-    ${actionsSvg}
-
-    <!-- Linked Channel Card (if any) -->
-    ${channelSvg}
-
-    <!-- Profile Details Card -->
-    <rect x="${cardX}" y="${cardY}" width="${cardW}" height="${infoCardH}" rx="${cardRadius}" fill="${cardBg}" ${cardStroke !== 'none' ? `stroke="${cardStroke}" stroke-width="0.8"` : ''}/>
-    ${rowsSvg}
-
-    <!-- Floating Bottom Capsule (18) & Home Indicator -->
-    ${bottomBarSvg}
-    <rect x="180" y="1152" width="180" height="5" rx="2.5" fill="${th.homeBar}"/>
-  `;
-
-  if (isZoom) {
-    const baseBgPng = await sharp({
-      create: { width, height, channels: 4, background: th.bg }
-    }).png().toBuffer();
-
-    const preOverlayComposites = [];
-    const postOverlayComposites = [];
-    for (const c of composites) {
-      if (c.left === 0 && (c.top === 0 || c.top === headerH - 210)) preOverlayComposites.push(c);
-      else postOverlayComposites.push(c);
-    }
-
-    let stepPng = baseBgPng;
-    if (preOverlayComposites.length > 0) {
-      stepPng = await sharp(stepPng).composite(preOverlayComposites).png().toBuffer();
-    }
-    const overlayPng = await sharp(Buffer.from(`<svg width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg">${avatarSectionSvg}${overlaySvg}</svg>`)).png().toBuffer();
-    const finalComposites = [{ input: overlayPng, left: 0, top: 0 }, ...postOverlayComposites];
-    return sharp(stepPng).composite(finalComposites).png().toBuffer();
-  }
-
-  const baseSvg = `<svg width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg">
-    <rect width="${width}" height="${height}" fill="${th.bg}"/>
-    ${avatarSectionSvg}
-    ${overlaySvg}
-  </svg>`;
-  const basePng = await sharp(Buffer.from(baseSvg)).png().toBuffer();
-  if (composites.length > 0) {
-    return sharp(basePng).composite(composites).png().toBuffer();
-  }
-  return basePng;
+  return remoteReadyPromise;
 }
 
 // Express App & Web Dashboard
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: '5mb' }));
 app.use(express.static(path.join(__dirname, '..', 'web')));
 
-app.get('/api/status', (req, res) => {
+app.get('/api/health', (req, res) => {
+  res.json({
+    ok: true,
+    botOnline: IS_VERCEL ? Boolean(BOT_TOKEN) : botOnline,
+    mode: IS_VERCEL ? 'vercel-webhook' : 'server-polling',
+    tokenConfigured: Boolean(BOT_TOKEN),
+    remoteStoreConfigured: isRemoteStoreConfigured(),
+    botUsername,
+    uptimeSeconds: Math.floor((Date.now() - START_TIME) / 1000),
+    wibTime: formatWib()
+  });
+});
+
+app.get('/api/status', async (req, res) => {
+  await ensureRemoteReady();
   const stats = getStats();
   const ownerRow = getUser(OWNER_ID);
   res.json({
-    botOnline,
+    botOnline: IS_VERCEL ? Boolean(BOT_TOKEN) : botOnline,
     tokenConfigured: Boolean(BOT_TOKEN),
+    remoteStoreConfigured: isRemoteStoreConfigured(),
+    mode: IS_VERCEL ? 'webhook' : 'polling',
     botName: 'SPIDERIZ BOT',
     botUsername,
     owner: {
@@ -1614,7 +1000,8 @@ app.get('/api/status', (req, res) => {
   });
 });
 
-app.get('/api/leaderboard', (req, res) => {
+app.get('/api/leaderboard', async (req, res) => {
+  await ensureRemoteReady();
   const users = getTopUsers(50).map((u, idx) => ({
     rank: idx + 1,
     id: u.id,
@@ -1643,20 +1030,94 @@ app.get('/api/leaderboard', (req, res) => {
   });
 });
 
-app.get('*', (req, res) => {
-  res.sendFile(path.join(__dirname, '..', 'web', 'index.html'));
+async function handleTelegramWebhook(req, res) {
+  try {
+    await ensureRemoteReady();
+    if (!bot) {
+      return res.status(503).json({ ok: false, error: 'BOT_TOKEN belum dikonfigurasi' });
+    }
+    const update = req.body;
+    if (!update || typeof update !== 'object') {
+      return res.status(200).json({ ok: true });
+    }
+    await bot.handleUpdate(update);
+    if (isRemoteStoreConfigured()) {
+      await flushDbToRemote().catch(() => {});
+    }
+    return res.status(200).json({ ok: true });
+  } catch (err) {
+    console.error(`[${formatWib()}] Webhook error:`, err && err.message ? err.message : err);
+    return res.status(200).json({ ok: true });
+  }
+}
+
+app.post('/api/telegram', handleTelegramWebhook);
+
+app.get('/api/setup-webhook', async (req, res) => {
+  if (!bot) {
+    return res.status(503).json({ ok: false, error: 'BOT_TOKEN belum dikonfigurasi' });
+  }
+  try {
+    const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+    const host = req.headers['x-forwarded-host'] || req.get('host');
+    const targetUrl = (process.env.WEBHOOK_URL || (host ? `${proto}://${host}/api/telegram` : '')).trim();
+    if (!targetUrl) {
+      return res.status(400).json({ ok: false, error: 'Host tidak terdeteksi untuk URL webhook' });
+    }
+    await bot.telegram.setWebhook(targetUrl, {
+      drop_pending_updates: false,
+      allowed_updates: ['message', 'callback_query', 'my_chat_member', 'chat_member']
+    });
+    const info = await bot.telegram.getWebhookInfo();
+    botOnline = true;
+    return res.json({
+      ok: true,
+      message: 'Webhook 24 jam aktif! Bot siap merespon kapan saja.',
+      webhookUrl: targetUrl,
+      info
+    });
+  } catch (err) {
+    console.error(`[${formatWib()}] setup-webhook error:`, err.message);
+    return res.status(500).json({ ok: false, error: err.message });
+  }
 });
 
-// Telegram Bot Setup
-const bot = BOT_TOKEN ? new Telegraf(BOT_TOKEN) : null;
+app.get('*', (req, res, next) => {
+  if (req.path.startsWith('/api/')) return next();
+  return res.sendFile(path.join(__dirname, '..', 'web', 'index.html'));
+});
+
+// Telegram Bot Setup & TTL Caches (Prevents Telegram API rate limits during group spam)
+const bot = BOT_TOKEN ? new Telegraf(BOT_TOKEN, { handlerTimeout: 90000 }) : null;
+
+const userAdminCache = new Map();
+const botAdminCache = new Map();
+const groupMetaSyncCache = new Map();
+const groupNoticeCooldown = new Map();
+
+function invalidateGroupCaches(chatId) {
+  const key = String(chatId);
+  botAdminCache.delete(key);
+  groupMetaSyncCache.delete(key);
+  for (const k of userAdminCache.keys()) {
+    if (k.startsWith(`${key}:`)) userAdminCache.delete(k);
+  }
+}
 
 async function isGroupAdmin(ctx, userId = null) {
   if (!isGroupChat(ctx)) return false;
   const targetId = userId ? String(userId) : String(ctx.from.id);
   if (targetId === OWNER_ID) return true;
+  const cacheKey = `${ctx.chat.id}:${targetId}`;
+  const cached = userAdminCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.value;
+  }
   try {
     const member = await ctx.telegram.getChatMember(ctx.chat.id, Number(targetId));
-    return member && (member.status === 'administrator' || member.status === 'creator');
+    const isAdmin = Boolean(member && (member.status === 'administrator' || member.status === 'creator'));
+    userAdminCache.set(cacheKey, { value: isAdmin, expiresAt: Date.now() + 60000 });
+    return isAdmin;
   } catch (_) {
     return false;
   }
@@ -1664,33 +1125,69 @@ async function isGroupAdmin(ctx, userId = null) {
 
 async function isBotAdminInGroup(ctx) {
   if (!isGroupChat(ctx)) return true;
+  const chatKey = String(ctx.chat.id);
+  const cached = botAdminCache.get(chatKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.value;
+  }
   try {
     const me = ctx.botInfo || (await ctx.telegram.getMe());
     const member = await ctx.telegram.getChatMember(ctx.chat.id, me.id);
-    return Boolean(member && (member.status === 'administrator' || member.status === 'creator'));
+    const isAdmin = Boolean(member && (member.status === 'administrator' || member.status === 'creator'));
+    botAdminCache.set(chatKey, { value: isAdmin, expiresAt: Date.now() + 120000 });
+    return isAdmin;
   } catch (_) {
     return false;
   }
 }
 
-async function syncGroupMetadata(ctx) {
+function syncGroupMetadataNonBlocking(ctx, force = false) {
   if (!isGroupChat(ctx)) return null;
   const chatId = String(ctx.chat.id);
-  let link = null;
-  let memberCount = null;
-  try {
-    memberCount = await ctx.telegram.getChatMembersCount(ctx.chat.id);
-  } catch (_) {}
-
-  const existing = getGroup(chatId, ctx.chat.title || 'Grup Telegram', null, memberCount);
-  if (ctx.chat.username) {
-    link = `https://t.me/${ctx.chat.username}`;
-  } else if (!existing.link) {
-    try {
-      link = await ctx.telegram.exportChatInviteLink(ctx.chat.id);
-    } catch (_) {}
+  const existing = getGroup(chatId, ctx.chat.title || 'Grup Telegram');
+  const lastSync = groupMetaSyncCache.get(chatId) || 0;
+  if (!force && Date.now() - lastSync < 5 * 60 * 1000) {
+    return existing;
   }
-  return getGroup(chatId, ctx.chat.title || existing.name, link, memberCount);
+  groupMetaSyncCache.set(chatId, Date.now());
+  (async () => {
+    try {
+      let memberCount = null;
+      let link = ctx.chat.username ? `https://t.me/${ctx.chat.username}` : null;
+      try {
+        memberCount = await ctx.telegram.getChatMembersCount(ctx.chat.id);
+      } catch (_) {}
+      if (!link && !existing.link) {
+        try {
+          link = await ctx.telegram.exportChatInviteLink(ctx.chat.id);
+        } catch (_) {}
+      }
+      getGroup(chatId, ctx.chat.title || existing.name, link, memberCount);
+    } catch (_) {}
+  })();
+  return existing;
+}
+
+async function ensureGroupReady(ctx) {
+  if (!isGroupChat(ctx)) return { ok: true, group: null };
+  const chatId = String(ctx.chat.id);
+  let grp = getGroup(chatId, ctx.chat.title || 'Grup Telegram');
+  if (grp.is_approved === 1) {
+    return { ok: true, group: grp };
+  }
+  if (isOwner(ctx)) {
+    setGroupApproved(chatId, true);
+    return { ok: true, group: getGroup(chatId) };
+  }
+  const reqRow = db.prepare('SELECT status FROM group_requests WHERE group_id = ? ORDER BY created_at DESC LIMIT 1').get(chatId);
+  if (!reqRow || reqRow.status === 'approved') {
+    const botAdmin = await isBotAdminInGroup(ctx);
+    if (botAdmin) {
+      setGroupApproved(chatId, true);
+      return { ok: true, group: getGroup(chatId) };
+    }
+  }
+  return { ok: false, group: grp, status: reqRow ? reqRow.status : 'unapproved' };
 }
 
 async function findGroupTargetUser(ctx, argText = '') {
@@ -1831,18 +1328,25 @@ if (bot) {
       if (ctx.from) {
         getUser(ctx.from.id, ctx.from);
         if (ctx.message) {
-          const chatLabel = isGroupChat(ctx) ? `GRUP:${ctx.chat.title || ctx.chat.id}` : 'PRIBADI';
-          console.log(`[${formatWib()}] [${chatLabel}] ${displayNameWithOwner(ctx.from)} (${ctx.from.id}): ${ctx.message.text || ctx.message.caption || ctx.updateType}`);
+          const msgTxt = ctx.message.text || ctx.message.caption || '';
+          if (!isGroupChat(ctx) || msgTxt.startsWith('.')) {
+            const chatLabel = isGroupChat(ctx) ? `GRUP:${ctx.chat.title || ctx.chat.id}` : 'PRIBADI';
+            console.log(`[${formatWib()}] [${chatLabel}] ${displayNameWithOwner(ctx.from)} (${ctx.from.id}): ${msgTxt || ctx.updateType}`);
+          }
         }
       }
       if (isGroupChat(ctx) && ctx.from) {
         trackGroupMember(ctx.chat.id, ctx.from);
-        await syncGroupMetadata(ctx);
+        syncGroupMetadataNonBlocking(ctx);
       }
     } catch (e) {
       console.error(`[${formatWib()}] Middleware error:`, e.message);
     }
-    return next();
+    try {
+      await next();
+    } finally {
+      scheduleRemoteSync();
+    }
   });
 
   bot.start(async (ctx) => {
@@ -1862,6 +1366,7 @@ if (bot) {
 
       const newStatus = update.new_chat_member && update.new_chat_member.status;
       const fromUser = update.from;
+      invalidateGroupCaches(chat.id);
 
       if (!newStatus || newStatus === 'left' || newStatus === 'kicked') return;
 
@@ -2059,46 +1564,58 @@ if (bot) {
   });
 
   bot.on('new_chat_members', async (ctx) => {
-    if (!isGroupChat(ctx)) return;
-    const group = await syncGroupMetadata(ctx);
-    if (group.is_approved !== 1) return;
-    for (const member of ctx.message.new_chat_members) {
-      if (member.is_bot) continue;
-      getUser(member.id, member);
-      trackGroupMember(ctx.chat.id, member);
-      if (group && group.welcome_on) {
-        const nameTag = member.id && String(member.id) === OWNER_ID ? 'Faiz 👑 [OWNER]' : (member.first_name || 'Member Baru');
-        const msg = (group.welcome_text || 'Selamat datang {nama} di grup {grup}!').replace(/\{nama\}/gi, nameTag).replace(/\{grup\}/gi, ctx.chat.title || 'Grup');
-        await ctx.reply(msg);
+    try {
+      if (!isGroupChat(ctx)) return;
+      const ready = await ensureGroupReady(ctx);
+      if (!ready.ok) return;
+      const group = syncGroupMetadataNonBlocking(ctx, true) || ready.group;
+      for (const member of ctx.message.new_chat_members) {
+        if (member.is_bot) continue;
+        getUser(member.id, member);
+        trackGroupMember(ctx.chat.id, member);
+        if (group && group.welcome_on) {
+          const nameTag = member.id && String(member.id) === OWNER_ID ? 'Faiz 👑 [OWNER]' : (member.first_name || 'Member Baru');
+          const msg = (group.welcome_text || 'Selamat datang {nama} di grup {grup}!').replace(/\{nama\}/gi, nameTag).replace(/\{grup\}/gi, ctx.chat.title || 'Grup');
+          await ctx.reply(msg);
+        }
       }
+    } catch (e) {
+      console.error(`[${formatWib()}] new_chat_members error:`, e.message);
     }
   });
 
   bot.on('left_chat_member', async (ctx) => {
-    if (!isGroupChat(ctx)) return;
-    const group = await syncGroupMetadata(ctx);
-    if (group.is_approved !== 1) return;
-    const member = ctx.message.left_chat_member;
-    if (member && !member.is_bot && group && group.welcome_on && group.left_text) {
-      const msg = group.left_text.replace(/\{nama\}/gi, member.first_name || 'Member').replace(/\{grup\}/gi, ctx.chat.title || 'Grup');
-      await ctx.reply(msg);
+    try {
+      if (!isGroupChat(ctx)) return;
+      const ready = await ensureGroupReady(ctx);
+      if (!ready.ok) return;
+      const group = syncGroupMetadataNonBlocking(ctx, true) || ready.group;
+      const member = ctx.message.left_chat_member;
+      if (member && !member.is_bot && group && group.welcome_on && group.left_text) {
+        const msg = group.left_text.replace(/\{nama\}/gi, member.first_name || 'Member').replace(/\{grup\}/gi, ctx.chat.title || 'Grup');
+        await ctx.reply(msg);
+      }
+    } catch (e) {
+      console.error(`[${formatWib()}] left_chat_member error:`, e.message);
     }
   });
 
   bot.on('photo', async (ctx) => {
-    if (isGroupChat(ctx)) {
-      const group = getGroup(ctx.chat.id, ctx.chat.title);
-      if (group.is_approved !== 1) return;
-      if (group.antifoto && !isOwner(ctx) && !(await isGroupAdmin(ctx))) {
-        try {
-          await ctx.deleteMessage();
-          await ctx.reply('⚠️ Antifoto aktif! Foto dihapus otomatis.');
-        } catch (_) {}
-        return;
+    try {
+      if (isGroupChat(ctx)) {
+        const ready = await ensureGroupReady(ctx);
+        if (!ready.ok) return;
+        const group = ready.group;
+        if (group && group.antifoto && !isOwner(ctx) && !(await isGroupAdmin(ctx))) {
+          try {
+            await ctx.deleteMessage();
+            await ctx.reply('⚠️ Antifoto aktif! Foto dihapus otomatis.');
+          } catch (_) {}
+          return;
+        }
+      } else if (isPrivateBotBlocked(ctx)) {
+        return ctx.reply(PRIVATE_BOT_BLOCKED_TEXT);
       }
-    } else if (isPrivateBotBlocked(ctx)) {
-      return ctx.reply(PRIVATE_BOT_BLOCKED_TEXT);
-    }
 
     const caption = (ctx.message.caption || '').trim().toLowerCase();
     if (caption === '.stiker' || caption === '.sticker') {
@@ -2212,83 +1729,100 @@ if (bot) {
       }
     }
 
-    if (!isGroupChat(ctx)) {
-      const anon = getAnonymousSession(ctx.from.id);
-      if (anon && anon.status === 'paired' && anon.partner_id) {
-        const largest = ctx.message.photo[ctx.message.photo.length - 1];
-        return ctx.telegram.sendPhoto(anon.partner_id, largest.file_id, { caption: ctx.message.caption || '' });
+      if (!isGroupChat(ctx)) {
+        const anon = getAnonymousSession(ctx.from.id);
+        if (anon && anon.status === 'paired' && anon.partner_id) {
+          const largest = ctx.message.photo[ctx.message.photo.length - 1];
+          return ctx.telegram.sendPhoto(anon.partner_id, largest.file_id, { caption: ctx.message.caption || '' });
+        }
+        return ctx.reply(WELCOME_TEXT);
       }
-      return ctx.reply(WELCOME_TEXT);
+    } catch (err) {
+      console.error(`[${formatWib()}] photo handler error:`, err.message);
     }
   });
 
   bot.on('sticker', async (ctx) => {
-    if (isGroupChat(ctx)) {
-      const group = getGroup(ctx.chat.id, ctx.chat.title);
-      if (group.is_approved !== 1) return;
-      if (group.antistiker && !isOwner(ctx) && !(await isGroupAdmin(ctx))) {
-        try {
-          await ctx.deleteMessage();
-          await ctx.reply('⚠️ Antistiker aktif! Stiker dihapus otomatis.');
-        } catch (_) {}
-        return;
+    try {
+      if (isGroupChat(ctx)) {
+        const ready = await ensureGroupReady(ctx);
+        if (!ready.ok) return;
+        const group = ready.group;
+        if (group && group.antistiker && !isOwner(ctx) && !(await isGroupAdmin(ctx))) {
+          try {
+            await ctx.deleteMessage();
+            await ctx.reply('⚠️ Antistiker aktif! Stiker dihapus otomatis.');
+          } catch (_) {}
+          return;
+        }
+      } else {
+        if (isPrivateBotBlocked(ctx)) {
+          return ctx.reply(PRIVATE_BOT_BLOCKED_TEXT);
+        }
+        const anon = getAnonymousSession(ctx.from.id);
+        if (anon && anon.status === 'paired' && anon.partner_id) {
+          return ctx.telegram.sendSticker(anon.partner_id, ctx.message.sticker.file_id);
+        }
+        return ctx.reply(WELCOME_TEXT);
       }
-    } else {
-      if (isPrivateBotBlocked(ctx)) {
-        return ctx.reply(PRIVATE_BOT_BLOCKED_TEXT);
-      }
-      const anon = getAnonymousSession(ctx.from.id);
-      if (anon && anon.status === 'paired' && anon.partner_id) {
-        return ctx.telegram.sendSticker(anon.partner_id, ctx.message.sticker.file_id);
-      }
-      return ctx.reply(WELCOME_TEXT);
+    } catch (err) {
+      console.error(`[${formatWib()}] sticker handler error:`, err.message);
     }
   });
 
   bot.on('video', async (ctx) => {
-    if (isGroupChat(ctx)) {
-      const group = getGroup(ctx.chat.id, ctx.chat.title);
-      if (group.is_approved !== 1) return;
-      if (group.antivideo && !isOwner(ctx) && !(await isGroupAdmin(ctx))) {
-        try {
-          await ctx.deleteMessage();
-          await ctx.reply('⚠️ Antivideo aktif! Video dihapus otomatis.');
-        } catch (_) {}
-        return;
+    try {
+      if (isGroupChat(ctx)) {
+        const ready = await ensureGroupReady(ctx);
+        if (!ready.ok) return;
+        const group = ready.group;
+        if (group && group.antivideo && !isOwner(ctx) && !(await isGroupAdmin(ctx))) {
+          try {
+            await ctx.deleteMessage();
+            await ctx.reply('⚠️ Antivideo aktif! Video dihapus otomatis.');
+          } catch (_) {}
+          return;
+        }
+      } else {
+        if (isPrivateBotBlocked(ctx)) {
+          return ctx.reply(PRIVATE_BOT_BLOCKED_TEXT);
+        }
+        const anon = getAnonymousSession(ctx.from.id);
+        if (anon && anon.status === 'paired' && anon.partner_id) {
+          return ctx.telegram.sendVideo(anon.partner_id, ctx.message.video.file_id, { caption: ctx.message.caption || '' });
+        }
+        return ctx.reply(WELCOME_TEXT);
       }
-    } else {
-      if (isPrivateBotBlocked(ctx)) {
-        return ctx.reply(PRIVATE_BOT_BLOCKED_TEXT);
-      }
-      const anon = getAnonymousSession(ctx.from.id);
-      if (anon && anon.status === 'paired' && anon.partner_id) {
-        return ctx.telegram.sendVideo(anon.partner_id, ctx.message.video.file_id, { caption: ctx.message.caption || '' });
-      }
-      return ctx.reply(WELCOME_TEXT);
+    } catch (err) {
+      console.error(`[${formatWib()}] video handler error:`, err.message);
     }
   });
 
   bot.on('text', async (ctx) => {
-    const text = (ctx.message.text || '').trim();
-    if (!text) return;
+    try {
+      const text = (ctx.message.text || '').trim();
+      if (!text) return;
 
-    if (isGroupChat(ctx)) {
-      const grp = getGroup(ctx.chat.id, ctx.chat.title);
-      if (grp.is_approved !== 1) return;
-    }
-
-    if (isPrivateBotBlocked(ctx)) {
-      return ctx.reply(PRIVATE_BOT_BLOCKED_TEXT);
-    }
-
-    // 1. PRIORITY HANDLER: "bot" (Group & Private, checks OWNER_ID first)
-    if (text.toLowerCase().trim() === 'bot') {
-      if (isOwner(ctx)) {
-        return ctx.reply('halo owner spideriz bot yang ganteng, aku hadirrr');
-      } else {
-        return ctx.reply('bat bot bat bot, lu bot');
+      const isDotCmd = text.startsWith('.');
+      let groupReady = { ok: true, group: null };
+      if (isGroupChat(ctx)) {
+        groupReady = await ensureGroupReady(ctx);
+        if (!groupReady.ok && !isDotCmd) return;
       }
-    }
+
+      if (isPrivateBotBlocked(ctx)) {
+        return ctx.reply(PRIVATE_BOT_BLOCKED_TEXT);
+      }
+
+      // 1. PRIORITY HANDLER: "bot" (Group & Private, checks OWNER_ID first)
+      if (text.toLowerCase().trim() === 'bot') {
+        if (isGroupChat(ctx) && !groupReady.ok) return;
+        if (isOwner(ctx)) {
+          return ctx.reply('halo owner spideriz bot yang ganteng, aku hadirrr');
+        } else {
+          return ctx.reply('bat bot bat bot, lu bot');
+        }
+      }
 
     const user = getUser(ctx.from.id, ctx.from);
 
@@ -2363,22 +1897,32 @@ if (bot) {
       if (!rawBody) return;
 
       const spaceIdx = rawBody.search(/\s/);
-      const cmd = (spaceIdx === -1 ? rawBody : rawBody.slice(0, spaceIdx)).toLowerCase();
+      const rawCmd = (spaceIdx === -1 ? rawBody : rawBody.slice(0, spaceIdx)).toLowerCase();
+      const cmd = rawCmd.replace(/@[a-z0-9_]+$/i, '');
       const argsText = spaceIdx === -1 ? '' : rawBody.slice(spaceIdx + 1).trim();
       const args = argsText ? argsText.split(/\s+/) : [];
 
       // Group guard: must be approved by Owner Faiz AND bot must be group admin
       if (isGroupChat(ctx) && !isOwner(ctx)) {
-        const grp = getGroup(ctx.chat.id, ctx.chat.title);
-        if (grp.is_approved !== 1) {
-          return ctx.reply('⏳ Grup ini belum mendapat persetujuan Owner Faiz (@istamina).');
+        if (!groupReady.ok) {
+          const lastWarn = groupNoticeCooldown.get(`unapp:${ctx.chat.id}`) || 0;
+          if (Date.now() - lastWarn > 60000) {
+            groupNoticeCooldown.set(`unapp:${ctx.chat.id}`, Date.now());
+            return ctx.reply('⏳ Grup ini belum mendapat persetujuan Owner Faiz (@istamina). Pastikan bot sudah dijadikan Admin lalu tunggu ACC Owner.');
+          }
+          return;
         }
         if (!(await isBotAdminInGroup(ctx))) {
-          return ctx.reply('⚠️ Bot wajib dijadikan Admin grup dulu agar bisa digunakan di grup ini!');
+          const lastAdminWarn = groupNoticeCooldown.get(`noadmin:${ctx.chat.id}`) || 0;
+          if (Date.now() - lastAdminWarn > 30000) {
+            groupNoticeCooldown.set(`noadmin:${ctx.chat.id}`, Date.now());
+            return ctx.reply('⚠️ Bot wajib dijadikan Admin grup dulu agar bisa digunakan di grup ini!');
+          }
+          return;
         }
       }
 
-      if (cmd !== 'nyerah') {
+      if (cmd !== 'nyerah' && cmd !== 'stopgame' && cmd !== 'skipgame') {
         addCoin(ctx.from.id, 1);
       }
 
@@ -2516,97 +2060,6 @@ if (bot) {
           );
         }
         return ctx.reply(orderCaption, cancelKb);
-      }
-
-      // --- MENU RANDOM: .ssip (Screenshot Profil Telegram iPhone 17 Pro Max & 18 Pro) ---
-      if (cmd === 'ssip') {
-        const replyMsg = ctx.message.reply_to_message;
-        if (!argsText) {
-          return ctx.reply(
-            '📱 SCREENSHOT PROFIL TELEGRAM IPHONE (.ssip)\n\n' +
-            'Silakan isi format lengkap:\n' +
-            '.ssip (username) (warna) (hp) (nz/z)\n\n' +
-            '• username : @username tujuan (atau reply chat orangnya)\n' +
-            '• warna    : dark / hitam, putih, atau pink\n' +
-            '• hp       : 17 (17 Pro Max) atau 18 (18 Pro)\n' +
-            '• nz / z   : nz (no zoom profil) / z (zoom profil)\n\n' +
-            'Contoh:\n' +
-            '.ssip @istamina dark 18 z\n' +
-            '.ssip @istamina hitam 17 nz\n' +
-            '.ssip @istamina putih 18 nz\n' +
-            '.ssip @istamina pink 18 z'
-          );
-        }
-
-        let variant = 'both';
-        let theme = 'dark';
-        let zoom = false;
-        const cleanedTokens = [];
-
-        for (const t of args) {
-          const low = t.toLowerCase();
-          if (low === '17' || low === '17pm' || low === '17pro' || low === '17promax') {
-            variant = '17';
-          } else if (low === '18' || low === '18p' || low === '18pro') {
-            variant = '18';
-          } else if (low === 'dark' || low === 'hitam' || low === 'black' || low === 'gelap') {
-            theme = 'dark';
-          } else if (low === 'putih' || low === 'white' || low === 'light' || low === 'terang') {
-            theme = 'putih';
-          } else if (low === 'pink' || low === 'merahmuda' || low === 'rose') {
-            theme = 'pink';
-          } else if (low === 'z' || low === 'zoom') {
-            zoom = true;
-          } else if (low === 'nz' || low === 'nozoom' || low === 'no-zoom') {
-            zoom = false;
-          } else if (low === 'pro' || low === 'max' || low === 'iphone' || low === 'ip' || low === 'no') {
-            continue;
-          } else {
-            cleanedTokens.push(t);
-          }
-        }
-        const targetRaw = cleanedTokens[0] || '';
-        if (!targetRaw && !(replyMsg && replyMsg.from)) {
-          return ctx.reply('Masukkan username Telegram yang mau di-SS atau reply chat orangnya.\nContoh: .ssip @istamina dark 18 z');
-        }
-
-        const limitCheck = useLimit(ctx.from.id, 1);
-        if (!limitCheck.ok) {
-          return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-        }
-
-        try {
-          const fallbackFrom = !targetRaw ? replyMsg.from : null;
-          const profile = await fetchTelegramProfileData(ctx, targetRaw, fallbackFrom);
-          if (!profile.found) {
-            return ctx.reply(`❌ Akun Telegram ${targetRaw ? `@${targetRaw.replace(/^@+/, '')} ` : ''}tidak ditemukan atau belum mengatur username publik.`);
-          }
-
-          const label = profile.username || profile.name;
-          const modeLabel = zoom ? 'Zoom' : 'No Zoom';
-          const themeLabel = theme === 'dark' ? 'Dark' : (theme === 'putih' ? 'Putih' : 'Pink');
-
-          if (variant === '17') {
-            const png17 = await createIphoneProfileScreenshot(profile, { variant: '17', theme, zoom });
-            return ctx.replyWithPhoto({ source: png17 }, { caption: `📱 iPhone 17 Pro Max (${themeLabel} • ${modeLabel}) • ${label}` });
-          }
-          if (variant === '18') {
-            const png18 = await createIphoneProfileScreenshot(profile, { variant: '18', theme, zoom });
-            return ctx.replyWithPhoto({ source: png18 }, { caption: `📱 iPhone 18 Pro (${themeLabel} • ${modeLabel}) • ${label}` });
-          }
-
-          const [png17, png18] = await Promise.all([
-            createIphoneProfileScreenshot(profile, { variant: '17', theme, zoom }),
-            createIphoneProfileScreenshot(profile, { variant: '18', theme, zoom })
-          ]);
-          return ctx.replyWithMediaGroup([
-            { type: 'photo', media: { source: png17 }, caption: `📱 iPhone 17 Pro Max (${themeLabel} • ${modeLabel}) • ${label}` },
-            { type: 'photo', media: { source: png18 }, caption: `📱 iPhone 18 Pro (${themeLabel} • ${modeLabel}) • ${label}` }
-          ]);
-        } catch (err) {
-          console.error(`[${formatWib()}] .ssip error:`, err.message);
-          return ctx.reply('❌ Gagal membuat screenshot profil Telegram. Pastikan username valid lalu coba lagi.');
-        }
       }
 
       // --- TRANSFER LIMIT & COIN (.tflimit & .tfcoin) ---
@@ -2821,8 +2274,11 @@ if (bot) {
       };
 
       if (downloaderMap[cmd]) {
-        const url = args[0];
-        if (!url) return ctx.reply(`Contoh pemakaian: .${cmd} https://...`);
+        const urlMatch = String(argsText || '').match(/https?:\/\/\S+/i);
+        const url = urlMatch ? urlMatch[0] : args[0];
+        if (!url || !/^https?:\/\//i.test(url)) {
+          return ctx.reply(`Contoh pemakaian: .${cmd} https://...`);
+        }
 
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) {
@@ -2830,26 +2286,73 @@ if (bot) {
         }
 
         await ctx.reply('⏳ Sedang mengunduh tanpa watermark...');
-        const result = await downloadMedia(downloaderMap[cmd], url);
-        if (!result || !result.success) {
-          return ctx.reply('Gagal download');
+        let result;
+        try {
+          result = await downloadMedia(downloaderMap[cmd], url);
+        } catch (err) {
+          console.error(`[${formatWib()}] downloadMedia ${cmd} error:`, err.message);
+          result = { success: false };
         }
+
+        if (!result || !result.success) {
+          addLimit(ctx.from.id, 1);
+          return ctx.reply('Gagal download. Link tidak didukung, privat, atau sedang dibatasi. (Limit kamu sudah dikembalikan)');
+        }
+
         try {
           if (result.type === 'photos' && Array.isArray(result.urls)) {
-            for (const photoUrl of result.urls) {
-              await ctx.replyWithPhoto(photoUrl);
+            for (const photoUrl of result.urls.slice(0, 10)) {
+              try {
+                await ctx.replyWithPhoto(photoUrl);
+              } catch (_) {
+                const buf = await downloadUrlAsBuffer(photoUrl, result.headers, 15 * 1024 * 1024);
+                await ctx.replyWithPhoto({ source: buf, filename: 'photo.jpg' });
+              }
             }
             return;
           }
+
           if (result.type === 'photo') {
-            return await ctx.replyWithPhoto(result.url, { caption: result.title || '' });
+            if (result.requiresBufferUpload) {
+              const buf = await downloadUrlAsBuffer(result.url, result.headers, 15 * 1024 * 1024);
+              return await ctx.replyWithPhoto({ source: buf, filename: 'photo.jpg' }, { caption: result.title || '' });
+            }
+            try {
+              return await ctx.replyWithPhoto(result.url, { caption: result.title || '' });
+            } catch (_) {
+              const buf = await downloadUrlAsBuffer(result.url, result.headers, 15 * 1024 * 1024);
+              return await ctx.replyWithPhoto({ source: buf, filename: 'photo.jpg' }, { caption: result.title || '' });
+            }
           }
+
           if (result.type === 'audio') {
-            return await ctx.replyWithAudio(result.url, { title: result.title || 'SPIDERIZ Audio' });
+            if (result.requiresBufferUpload) {
+              const buf = await downloadUrlAsBuffer(result.url, result.headers, 45 * 1024 * 1024);
+              return await ctx.replyWithAudio({ source: buf, filename: 'audio.m4a' }, { title: result.title || 'SPIDERIZ Audio' });
+            }
+            try {
+              return await ctx.replyWithAudio(result.url, { title: result.title || 'SPIDERIZ Audio' });
+            } catch (_) {
+              const buf = await downloadUrlAsBuffer(result.url, result.headers, 45 * 1024 * 1024);
+              return await ctx.replyWithAudio({ source: buf, filename: 'audio.mp3' }, { title: result.title || 'SPIDERIZ Audio' });
+            }
           }
-          return await ctx.replyWithVideo(result.url, { caption: `${result.title || ''}\n\nSPIDERIZ BOT`.trim() });
-        } catch (_) {
-          return ctx.reply('Gagal download');
+
+          const caption = `${result.title || ''}\n\nSPIDERIZ BOT`.trim();
+          if (result.requiresBufferUpload) {
+            const buf = await downloadUrlAsBuffer(result.url, result.headers, 48 * 1024 * 1024);
+            return await ctx.replyWithVideo({ source: buf, filename: 'video.mp4' }, { caption, supports_streaming: true });
+          }
+          try {
+            return await ctx.replyWithVideo(result.url, { caption, supports_streaming: true });
+          } catch (_) {
+            const buf = await downloadUrlAsBuffer(result.url, result.headers, 48 * 1024 * 1024);
+            return await ctx.replyWithVideo({ source: buf, filename: 'video.mp4' }, { caption, supports_streaming: true });
+          }
+        } catch (sendErr) {
+          console.error(`[${formatWib()}] downloader send error (${cmd}):`, sendErr.message);
+          addLimit(ctx.from.id, 1);
+          return ctx.reply('Gagal download. File terlalu besar atau sumber menolak koneksi. (Limit kamu sudah dikembalikan)');
         }
       }
 
@@ -2886,13 +2389,15 @@ if (bot) {
           });
           return;
         } catch (_) {
-          return ctx.reply('Gagal download');
+          addLimit(ctx.from.id, 1);
+          return ctx.reply('Gagal mengubah video ke audio. (Limit dikembalikan)');
         }
       }
 
       // --- GAME COMMANDS (All playable in private & group EXCEPT .ww which is group-only) ---
-      if (cmd === 'truthordare') {
-        const td = getTruthOrDare(args[0] || '');
+      if (cmd === 'truthordare' || cmd === 'truth' || cmd === 'dare') {
+        const modeArg = cmd === 'truth' ? 'truth' : (cmd === 'dare' ? 'dare' : (args[0] || ''));
+        const td = getTruthOrDare(modeArg);
         return ctx.reply(`🎲 TRUTH OR DARE (${td.mode})\n\n${td.text}`);
       }
 
@@ -2902,14 +2407,19 @@ if (bot) {
           return ctx.reply('Game .ww (Werewolf) hanya bisa dimainkan di dalam grup!');
         }
         if (res.conflict) {
-          return ctx.reply('Game ini lagi jalan di grup ini!');
+          const active = res.session || getActiveGame(ctx.chat.id);
+          return ctx.reply(
+            `Masih ada game ${String(active.game_type || '').toUpperCase()} yang sedang berjalan!\n\n` +
+            `Soal: ${active.question}\nPetunjuk: ${active.hint || '-'}\n\n` +
+            `Jawab dulu soalnya atau ketik .nyerah untuk menghentikan game tersebut.`
+          );
         }
         return ctx.reply(
           `🎮 GAME: ${cmd.toUpperCase()}\n\n${res.session.question}\n\nPetunjuk: ${res.session.hint || '-'}\nHadiah: +50 COIN\nKetik jawaban langsung di chat atau .nyerah untuk menyerah.`
         );
       }
 
-      if (cmd === 'nyerah') {
+      if (cmd === 'nyerah' || cmd === 'stopgame' || cmd === 'skipgame') {
         const session = getActiveGame(ctx.chat.id);
         if (!session) {
           return ctx.reply('Tidak ada game yang sedang berjalan di chat ini.');
@@ -2982,11 +2492,12 @@ if (bot) {
         }
         try {
           const fileLink = await ctx.telegram.getFileLink(reply.sticker.file_id);
-          const res = await axios.get(fileLink.href, { responseType: 'arraybuffer' });
+          const res = await axios.get(fileLink.href, { responseType: 'arraybuffer', timeout: 25000 });
           const png = await convertStickerToFullImage(Buffer.from(res.data), Boolean(reply.sticker.is_video));
           return ctx.replyWithPhoto({ source: png }, { caption: 'SPIDERIZ BOT ON TELEGRAM @spideriz_bot' });
         } catch (_) {
-          return ctx.reply('Gagal mengubah stiker ke gambar.');
+          addLimit(ctx.from.id, 1);
+          return ctx.reply('Gagal mengubah stiker ke gambar. (Limit dikembalikan)');
         }
       }
 
@@ -2994,32 +2505,54 @@ if (bot) {
         if (!argsText) return ctx.reply('Contoh: .brat aku ganteng');
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-        const webp = await createBratSticker(argsText, freshUser);
-        return ctx.replyWithSticker({ source: webp });
+        try {
+          const webp = await createBratSticker(argsText, freshUser);
+          return ctx.replyWithSticker({ source: webp });
+        } catch (err) {
+          addLimit(ctx.from.id, 1);
+          console.error(`[${formatWib()}] .brat error:`, err.message);
+          return ctx.reply('Gagal membuat stiker brat. (Limit dikembalikan)');
+        }
       }
 
       if (cmd === 'bratvid') {
         if (!argsText) return ctx.reply('Contoh: .bratvid spideriz bot keren');
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-        const res = await createBratVidSticker(argsText, freshUser);
-        return ctx.replyWithSticker({ source: res.buffer, filename: res.filename });
+        try {
+          const res = await createBratVidSticker(argsText, freshUser);
+          return ctx.replyWithSticker({ source: res.buffer, filename: res.filename });
+        } catch (err) {
+          addLimit(ctx.from.id, 1);
+          console.error(`[${formatWib()}] .bratvid error:`, err.message);
+          return ctx.reply('Gagal membuat stiker bratvid. (Limit dikembalikan)');
+        }
       }
 
       if (cmd === 'ttp') {
         if (!argsText) return ctx.reply('Contoh: .ttp halo dunia');
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-        const res = await createTtpSticker(argsText, freshUser, false);
-        return ctx.replyWithSticker({ source: res.buffer, filename: res.filename });
+        try {
+          const res = await createTtpSticker(argsText, freshUser, false);
+          return ctx.replyWithSticker({ source: res.buffer, filename: res.filename });
+        } catch (err) {
+          addLimit(ctx.from.id, 1);
+          return ctx.reply('Gagal membuat stiker ttp. (Limit dikembalikan)');
+        }
       }
 
       if (cmd === 'attp') {
         if (!argsText) return ctx.reply('Contoh: .attp spideriz bot');
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-        const res = await createTtpSticker(argsText, freshUser, true);
-        return ctx.replyWithSticker({ source: res.buffer, filename: res.filename });
+        try {
+          const res = await createTtpSticker(argsText, freshUser, true);
+          return ctx.replyWithSticker({ source: res.buffer, filename: res.filename });
+        } catch (err) {
+          addLimit(ctx.from.id, 1);
+          return ctx.reply('Gagal membuat stiker attp. (Limit dikembalikan)');
+        }
       }
 
       if (cmd === 'qc') {
@@ -3031,12 +2564,16 @@ if (bot) {
         }
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-
-        const sender = replyMsg && replyMsg.from
-          ? displayNameWithOwner(getUser(replyMsg.from.id, replyMsg.from))
-          : displayNameWithOwner(freshUser);
-        const webp = await createQcSticker(parsed.text, sender, parsed.colorKey, freshUser);
-        return ctx.replyWithSticker({ source: webp });
+        try {
+          const sender = replyMsg && replyMsg.from
+            ? displayNameWithOwner(getUser(replyMsg.from.id, replyMsg.from))
+            : displayNameWithOwner(freshUser);
+          const webp = await createQcSticker(parsed.text, sender, parsed.colorKey, freshUser);
+          return ctx.replyWithSticker({ source: webp });
+        } catch (err) {
+          addLimit(ctx.from.id, 1);
+          return ctx.reply('Gagal membuat stiker qc. (Limit dikembalikan)');
+        }
       }
 
       if (cmd === 'stikerteksip') {
@@ -3048,12 +2585,16 @@ if (bot) {
         }
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-
-        const sender = replyMsg && replyMsg.from
-          ? displayNameWithOwner(getUser(replyMsg.from.id, replyMsg.from))
-          : displayNameWithOwner(freshUser);
-        const webp = await createIphoneTextSticker(targetText, sender, freshUser);
-        return ctx.replyWithSticker({ source: webp });
+        try {
+          const sender = replyMsg && replyMsg.from
+            ? displayNameWithOwner(getUser(replyMsg.from.id, replyMsg.from))
+            : displayNameWithOwner(freshUser);
+          const webp = await createIphoneTextSticker(targetText, sender, freshUser);
+          return ctx.replyWithSticker({ source: webp });
+        } catch (err) {
+          addLimit(ctx.from.id, 1);
+          return ctx.reply('Gagal membuat stikerteksip. (Limit dikembalikan)');
+        }
       }
 
       if (cmd === 'stikerteksip2') {
@@ -3065,12 +2606,16 @@ if (bot) {
         }
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-
-        const sender = replyMsg && replyMsg.from
-          ? displayNameWithOwner(getUser(replyMsg.from.id, replyMsg.from))
-          : displayNameWithOwner(freshUser);
-        const webp = await createIphoneChatQuoteSticker(targetText, sender, freshUser);
-        return ctx.replyWithSticker({ source: webp });
+        try {
+          const sender = replyMsg && replyMsg.from
+            ? displayNameWithOwner(getUser(replyMsg.from.id, replyMsg.from))
+            : displayNameWithOwner(freshUser);
+          const webp = await createIphoneChatQuoteSticker(targetText, sender, freshUser);
+          return ctx.replyWithSticker({ source: webp });
+        } catch (err) {
+          addLimit(ctx.from.id, 1);
+          return ctx.reply('Gagal membuat stikerteksip2. (Limit dikembalikan)');
+        }
       }
 
       if (cmd === 'emojimix') {
@@ -3078,8 +2623,13 @@ if (bot) {
         if (parts.length < 2) return ctx.reply('Contoh: .emojimix 😭+😂');
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-        const webp = await createEmojiMixSticker(parts[0], parts[1], freshUser);
-        return ctx.replyWithSticker({ source: webp });
+        try {
+          const webp = await createEmojiMixSticker(parts[0], parts[1], freshUser);
+          return ctx.replyWithSticker({ source: webp });
+        } catch (err) {
+          addLimit(ctx.from.id, 1);
+          return ctx.reply('Gagal membuat stiker emojimix. (Limit dikembalikan)');
+        }
       }
 
       // --- AI COMMANDS (GEMINI SERVER-SIDE) ---
@@ -3653,69 +3203,143 @@ if (bot) {
       }
     }
 
-    // 6. Non-command text fallback: Exact Welcome Message ONLY in private chat (no group spam!)
-    if (isGroupChat(ctx)) {
-      return;
+      // 6. Non-command text fallback: Exact Welcome Message ONLY in private chat (no group spam!)
+      if (isGroupChat(ctx)) {
+        return;
+      }
+      return ctx.reply(WELCOME_TEXT);
+    } catch (err) {
+      console.error(`[${formatWib()}] bot.on(text) error:`, err && err.stack ? err.stack : err);
     }
-    return ctx.reply(WELCOME_TEXT);
   });
 
-  // HBD WIB Scheduler
-  setInterval(async () => {
-    try {
-      const wib = getWibParts();
-      if (wib.hour !== '00' || wib.minute !== '00') return;
+  if (!IS_VERCEL) {
+    // HBD WIB Scheduler (persistent Node server only)
+    setInterval(async () => {
+      try {
+        const wib = getWibParts();
+        if (wib.hour !== '00' || wib.minute !== '00') return;
 
-      const allHbd = db.prepare('SELECT * FROM hbd WHERE last_wished_year < ?').all(wib.year);
-      for (const row of allHbd) {
-        if (row.birth_date && row.birth_date.startsWith(wib.ddmm)) {
-          const tagLabel = row.username ? `@${row.username}` : (row.name || 'Sahabat');
-          const msg = `WAH ADA YANG HBD NI, HAPPY BIRTHDAY YA <a href="tg://user?id=${row.user_id}">${escapeHtml(tagLabel)}</a>, AYO SEMUANYA UCAPIN HBD`;
-          try {
-            await bot.telegram.sendMessage(row.group_id, msg, { parse_mode: 'HTML' });
-            db.prepare('UPDATE hbd SET last_wished_year = ? WHERE id = ?').run(wib.year, row.id);
-          } catch (err) {
-            console.error(`[${formatWib()}] HBD send error for group ${row.group_id}:`, err.message);
+        const allHbd = db.prepare('SELECT * FROM hbd WHERE last_wished_year < ?').all(wib.year);
+        for (const row of allHbd) {
+          if (row.birth_date && row.birth_date.startsWith(wib.ddmm)) {
+            const tagLabel = row.username ? `@${row.username}` : (row.name || 'Sahabat');
+            const msg = `WAH ADA YANG HBD NI, HAPPY BIRTHDAY YA <a href="tg://user?id=${row.user_id}">${escapeHtml(tagLabel)}</a>, AYO SEMUANYA UCAPIN HBD`;
+            try {
+              await bot.telegram.sendMessage(row.group_id, msg, { parse_mode: 'HTML' });
+              db.prepare('UPDATE hbd SET last_wished_year = ? WHERE id = ?').run(wib.year, row.id);
+              scheduleRemoteSync();
+            } catch (err) {
+              console.error(`[${formatWib()}] HBD send error for group ${row.group_id}:`, err.message);
+            }
           }
         }
+      } catch (e) {
+        console.error(`[${formatWib()}] HBD scheduler error:`, e.message);
       }
-    } catch (e) {
-      console.error(`[${formatWib()}] HBD scheduler error:`, e.message);
-    }
-  }, 30000);
+    }, 30000);
+  }
 }
 
-app.listen(PORT, '0.0.0.0', async () => {
-  console.log(`[${formatWib()}] SPIDERIZ BOT Web Dashboard aktif di http://0.0.0.0:${PORT}`);
+let pollingStarting = false;
+let pollingRetryMs = 3000;
 
-  if (!BOT_TOKEN) {
-    console.log(`[${formatWib()}] BOT_TOKEN belum diisi di .env. Dashboard tetap aktif, Telegram polling menunggu BOT_TOKEN.`);
-    return;
-  }
-
+async function startPollingWithRetry() {
+  if (!bot || IS_VERCEL || pollingStarting) return;
+  pollingStarting = true;
   try {
     const me = await bot.telegram.getMe();
     if (me && me.username) {
       botUsername = `@${me.username}`;
     }
-    bot.launch({ dropPendingUpdates: true }, () => {
+
+    const explicitWebhook = (process.env.WEBHOOK_URL || '').trim();
+    if (explicitWebhook) {
+      await bot.telegram.setWebhook(explicitWebhook, {
+        drop_pending_updates: false,
+        allowed_updates: ['message', 'callback_query', 'my_chat_member', 'chat_member']
+      });
       botOnline = true;
-      console.log(`[${formatWib()}] SPIDERIZ BOT Telegram (${botUsername}) ONLINE 24 JAM!`);
+      pollingStarting = false;
+      console.log(`[${formatWib()}] SPIDERIZ BOT (${botUsername}) mode WEBHOOK aktif: ${explicitWebhook}`);
+      return;
+    }
+
+    try {
+      await bot.telegram.deleteWebhook({ drop_pending_updates: false });
+    } catch (_) {}
+
+    pollingRetryMs = 3000;
+    botOnline = true;
+    console.log(`[${formatWib()}] SPIDERIZ BOT Telegram (${botUsername}) ONLINE 24 JAM!`);
+
+    bot.launch({
+      dropPendingUpdates: false,
+      allowedUpdates: ['message', 'callback_query', 'my_chat_member', 'chat_member']
+    }).then(() => {
+      botOnline = false;
     }).catch((err) => {
       botOnline = false;
-      console.error(`[${formatWib()}] Gagal start Telegram bot:`, err.message);
+      console.error(`[${formatWib()}] Telegram polling terhenti (${err.message}), auto-restart dalam ${Math.round(pollingRetryMs / 1000)}d...`);
+      setTimeout(() => startPollingWithRetry(), pollingRetryMs);
+      pollingRetryMs = Math.min(30000, pollingRetryMs * 2);
+    }).finally(() => {
+      pollingStarting = false;
     });
   } catch (err) {
     botOnline = false;
-    console.error(`[${formatWib()}] Gagal start Telegram bot:`, err.message);
+    pollingStarting = false;
+    console.error(`[${formatWib()}] Gagal konek Telegram (${err.message}), mencoba lagi dalam ${Math.round(pollingRetryMs / 1000)}d...`);
+    setTimeout(() => startPollingWithRetry(), pollingRetryMs);
+    pollingRetryMs = Math.min(30000, pollingRetryMs * 2);
   }
-});
+}
 
-const shutdown = () => {
-  if (bot && botOnline) {
-    try { bot.stop('SIGTERM'); } catch (_) {}
-  }
-  process.exit(0);
+if (!IS_VERCEL && require.main === module) {
+  ensureRemoteReady().finally(() => {
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(`[${formatWib()}] SPIDERIZ BOT Web Dashboard aktif di http://0.0.0.0:${PORT}`);
+
+      if (!BOT_TOKEN) {
+        console.log(`[${formatWib()}] BOT_TOKEN belum diisi di .env. Dashboard tetap aktif, Telegram menunggu BOT_TOKEN.`);
+        return;
+      }
+
+      startPollingWithRetry();
+
+      // Watchdog ensures polling self-heals if connection drops silently
+      setInterval(() => {
+        if (BOT_TOKEN && !process.env.WEBHOOK_URL && !botOnline && !pollingStarting) {
+          console.log(`[${formatWib()}] Watchdog mendeteksi bot offline, memulai ulang polling...`);
+          startPollingWithRetry();
+        }
+      }, 45000);
+
+      // Periodic remote snapshot backup when Upstash is configured
+      if (isRemoteStoreConfigured()) {
+        setInterval(() => {
+          flushDbToRemote().catch(() => {});
+        }, 5 * 60 * 1000);
+      }
+    });
+  });
+
+  const shutdown = async () => {
+    if (isRemoteStoreConfigured()) {
+      await flushDbToRemote().catch(() => {});
+    }
+    if (bot && botOnline) {
+      try { bot.stop('SIGTERM'); } catch (_) {}
+    }
+    process.exit(0);
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+}
+
+module.exports = {
+  app,
+  bot,
+  ensureRemoteReady,
+  handleTelegramWebhook
 };
-process.once('SIGINT', shutdown);
-process.once('SIGTERM', shutdown);

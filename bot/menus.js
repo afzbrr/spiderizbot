@@ -168,7 +168,6 @@ Ketik .leave / .stop untuk berhenti, .next untuk ganti pasangan.`;
 const MENU_RANDOM = `MENU RANDOM
 .buylimit
 .buycoin
-.ssip
 
 Harga Limit / Coin (QRIS Otomatis):
 200 = 200
@@ -176,12 +175,7 @@ Harga Limit / Coin (QRIS Otomatis):
 1000 = 1.000 (Max 1000)
 
 Cara pakai:
-• Ketik .buylimit 200 atau .buycoin 500 -> kirim bukti bayar QRIS untuk dicek otomatis!
-• Ketik .ssip (username) (warna) (hp) (nz/z)
-  Warna: dark / hitam, putih, pink
-  HP: 17 (17 Pro Max) / 18 (18 Pro)
-  Mode: nz (no zoom) / z (zoom)
-  Contoh: .ssip @istamina dark 18 z`;
+• Ketik .buylimit 200 atau .buycoin 500 -> kirim bukti bayar QRIS untuk dicek otomatis!`;
 
 const MENU_AI = `MENU AI
 .ngobrolai

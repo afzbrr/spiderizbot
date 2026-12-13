@@ -245,8 +245,16 @@ function generateDynamicGame(gameType) {
   return { ...item, data: {} };
 }
 
+const GAME_SESSION_TTL_MS = 3 * 60 * 1000;
+
 function getActiveGame(chatId) {
-  return db.prepare('SELECT * FROM game_sessions WHERE chat_id = ?').get(String(chatId));
+  const row = db.prepare('SELECT * FROM game_sessions WHERE chat_id = ?').get(String(chatId));
+  if (!row) return null;
+  if (Date.now() - Number(row.created_at || 0) > GAME_SESSION_TTL_MS) {
+    clearGameSession(chatId);
+    return null;
+  }
+  return row;
 }
 
 function startGameSession(chatId, gameType, startedBy, isGroup = true) {
@@ -261,7 +269,7 @@ function startGameSession(chatId, gameType, startedBy, isGroup = true) {
   if (!item) return { conflict: false, unsupported: true };
 
   db.prepare(`
-    INSERT INTO game_sessions (chat_id, game_type, question, answer, hint, reward, started_by, data, created_at)
+    INSERT OR REPLACE INTO game_sessions (chat_id, game_type, question, answer, hint, reward, started_by, data, created_at)
     VALUES (?, ?, ?, ?, ?, 50, ?, ?, ?)
   `).run(
     String(chatId),
@@ -284,9 +292,32 @@ function clearGameSession(chatId) {
 function normalizeText(text) {
   return String(text || '')
     .toLowerCase()
-    .trim()
-    .replace(/\s+/g, ' ');
+    .replace(/[?!.,:;"'()\[\]{}]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
+
+const GAME_ANSWER_ALIASES = {
+  'thomas alva edison': ['edison', 'thomas edison'],
+  'al fatihah': ['alfatihah', 'al-fatihah', 'fatihah'],
+  'lumba-lumba': ['lumba lumba', 'lumbalumba'],
+  'korea selatan': ['korea', 'south korea', 'korsel'],
+  'arab saudi': ['arab', 'saudi', 'saudi arabia'],
+  'prancis': ['perancis', 'france'],
+  'brasil': ['brazil'],
+  'jepang': ['japan'],
+  'inggris': ['england', 'uk', 'britania raya'],
+  'jerman': ['germany'],
+  'italia': ['italy'],
+  'mesir': ['egypt'],
+  'belanda': ['netherlands', 'holland'],
+  'soekarno': ['sukarno', 'ir soekarno', 'bung karno'],
+  'burung unta': ['onta', 'unta'],
+  'idul fitri': ['idulfitri', 'lebaran'],
+  'ramadhan': ['ramadan'],
+  'ddu-du ddu-du': ['ddu du ddu du', 'ddudu ddudu', 'ddu-du'],
+  'pintu yang ada tulisan tarik': ['tarik', 'pintu bertuliskan tarik', 'pintu tulisannya tarik']
+};
 
 function evaluateGameInput(session, userText) {
   const input = normalizeText(userText);
@@ -300,6 +331,7 @@ function evaluateGameInput(session, userText) {
     }
     let data = { bomb: Number(session.answer), picked: [] };
     try { data = JSON.parse(session.data || '{}'); } catch (_) {}
+    if (!Array.isArray(data.picked)) data.picked = [];
     if (num === Number(data.bomb)) {
       return { status: 'lose', message: `💥 DUARRR! Angka ${num} adalah BOM!` };
     }
@@ -310,7 +342,7 @@ function evaluateGameInput(session, userText) {
     if (data.picked.length >= 3) {
       return { status: 'win', answerText: `Angka aman (${data.picked.join(', ')}) — Bom ada di ${data.bomb}` };
     }
-    db.prepare('UPDATE game_sessions SET data = ? WHERE chat_id = ?').run(JSON.stringify(data), session.chat_id);
+    db.prepare('UPDATE game_sessions SET data = ?, created_at = ? WHERE chat_id = ?').run(JSON.stringify(data), Date.now(), session.chat_id);
     return {
       status: 'continue',
       message: `✅ Angka ${num} AMAN! (${data.picked.length}/3 kotak aman dibuka). Pilih ${3 - data.picked.length} angka lagi!`
@@ -329,19 +361,17 @@ function evaluateGameInput(session, userText) {
     return { status: 'wrong' };
   }
 
-  // Standard or multi-answer (pipe separated)
-  const validAnswers = session.answer.split('|').map(a => normalizeText(a));
-  if (validAnswers.includes(input)) {
+  // Standard or multi-answer (pipe separated) + alias matching
+  const rawAnswers = session.answer.split('|').map(a => normalizeText(a)).filter(Boolean);
+  const expanded = new Set(rawAnswers);
+  for (const ans of rawAnswers) {
+    const extra = GAME_ANSWER_ALIASES[ans];
+    if (extra) {
+      for (const alias of extra) expanded.add(normalizeText(alias));
+    }
+  }
+  if (expanded.has(input)) {
     return { status: 'win', answerText: input.toUpperCase() };
-  }
-  if (validAnswers.includes('al fatihah') && (input === 'alfatihah' || input === 'al-fatihah')) {
-    return { status: 'win', answerText: 'AL FATIHAH' };
-  }
-  if (validAnswers.includes('lumba-lumba') && (input === 'lumba lumba' || input === 'lumbalumba')) {
-    return { status: 'win', answerText: 'LUMBA-LUMBA' };
-  }
-  if (validAnswers.includes('thomas alva edison') && input === 'edison') {
-    return { status: 'win', answerText: 'THOMAS ALVA EDISON' };
   }
 
   return { status: 'wrong' };

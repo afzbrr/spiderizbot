@@ -1,13 +1,17 @@
 const path = require('path');
+const axios = require('axios');
 const Database = require('better-sqlite3');
 
 const OWNER_ID = String(process.env.OWNER_ID || '6189849073');
-const DB_PATH = path.join(__dirname, '..', 'spideriz.db');
+const IS_VERCEL = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+const DB_PATH = process.env.DB_PATH || (IS_VERCEL ? '/tmp/spideriz.db' : path.join(__dirname, '..', 'spideriz.db'));
 const DAILY_LIMIT = 100;
 const LIMIT_RESET_MS = 24 * 60 * 60 * 1000;
 
 const db = new Database(DB_PATH);
-db.pragma('journal_mode = WAL');
+if (!IS_VERCEL) {
+  db.pragma('journal_mode = WAL');
+}
 db.pragma('foreign_keys = ON');
 
 function initDb() {
@@ -305,18 +309,13 @@ function getUserByUsername(username) {
 
 function addCoin(userId, amount = 1) {
   const user = getUser(userId);
-  let newCoin = (Number(user.coin) || 0) + Number(amount);
-  let newLevel = Number(user.level) || 1;
-  let leveledUp = false;
+  const newCoin = Math.max(0, (Number(user.coin) || 0) + Number(amount));
+  const oldLevel = Number(user.level) || 1;
+  const computedLevel = Math.max(oldLevel, Math.floor(newCoin / 100) + 1);
+  const leveledUp = computedLevel > oldLevel;
 
-  while (newCoin >= newLevel * 100) {
-    newLevel += 1;
-    newCoin = 0;
-    leveledUp = true;
-  }
-
-  db.prepare('UPDATE users SET coin = ?, level = ? WHERE id = ?').run(newCoin, newLevel, String(userId));
-  return { coin: newCoin, level: newLevel, leveledUp };
+  db.prepare('UPDATE users SET coin = ?, level = ? WHERE id = ?').run(newCoin, computedLevel, String(userId));
+  return { coin: newCoin, level: computedLevel, leveledUp };
 }
 
 function useLimit(userId, amount = 1) {
@@ -544,10 +543,234 @@ function updateGroupRequestStatus(groupId, status) {
   db.prepare('UPDATE group_requests SET status = ? WHERE group_id = ?').run(status, String(groupId));
 }
 
+const REMOTE_SNAPSHOT_KEY = 'spideriz_bot_state_v1';
+let remoteHydrated = false;
+let syncTimer = null;
+
+function isRemoteStoreConfigured() {
+  return Boolean(
+    process.env.UPSTASH_REDIS_REST_URL &&
+    process.env.UPSTASH_REDIS_REST_TOKEN
+  );
+}
+
+function exportDbSnapshot() {
+  return {
+    savedAt: Date.now(),
+    users: db.prepare('SELECT * FROM users').all(),
+    groups: db.prepare('SELECT * FROM groups').all(),
+    group_requests: db.prepare('SELECT * FROM group_requests').all(),
+    group_members: db.prepare('SELECT * FROM group_members').all(),
+    hbd: db.prepare('SELECT * FROM hbd').all(),
+    couples: db.prepare('SELECT * FROM couples').all(),
+    orders: db.prepare('SELECT * FROM orders').all(),
+    settings: db.prepare('SELECT * FROM settings').all(),
+    absen_sessions: db.prepare('SELECT * FROM absen_sessions').all(),
+    absen: db.prepare('SELECT * FROM absen').all()
+  };
+}
+
+function importDbSnapshot(snap) {
+  if (!snap || typeof snap !== 'object') return false;
+  const tx = db.transaction(() => {
+    if (Array.isArray(snap.users)) {
+      const stmt = db.prepare(`
+        INSERT INTO users (id, name, push_name, coin, level, limit_count, limit_reset_at, afk_reason, is_banned, total_postingan, total_gift, is_owner, wm_pack, wm_author, created_at)
+        VALUES (@id, @name, @push_name, @coin, @level, @limit_count, @limit_reset_at, @afk_reason, @is_banned, @total_postingan, @total_gift, @is_owner, @wm_pack, @wm_author, @created_at)
+        ON CONFLICT(id) DO UPDATE SET
+          name = excluded.name,
+          push_name = COALESCE(NULLIF(excluded.push_name, ''), users.push_name),
+          coin = MAX(users.coin, excluded.coin),
+          level = MAX(users.level, excluded.level),
+          limit_count = excluded.limit_count,
+          limit_reset_at = excluded.limit_reset_at,
+          is_owner = MAX(users.is_owner, excluded.is_owner),
+          total_gift = MAX(users.total_gift, excluded.total_gift)
+      `);
+      for (const u of snap.users) {
+        stmt.run({
+          id: String(u.id),
+          name: u.name || 'Pengguna',
+          push_name: u.push_name || '',
+          coin: Number(u.coin ?? 50),
+          level: Number(u.level ?? 1),
+          limit_count: Number(u.limit_count ?? DAILY_LIMIT),
+          limit_reset_at: Number(u.limit_reset_at ?? 0),
+          afk_reason: u.afk_reason ?? null,
+          is_banned: Number(u.is_banned ?? 0),
+          total_postingan: Number(u.total_postingan ?? 0),
+          total_gift: Number(u.total_gift ?? 0),
+          is_owner: Number(u.is_owner ?? 0),
+          wm_pack: u.wm_pack || 'SPIDERIZ BOT ON TELEGRAM @spideriz_bot',
+          wm_author: u.wm_author || 'faiz @istamina',
+          created_at: Number(u.created_at ?? Date.now())
+        });
+      }
+    }
+
+    if (Array.isArray(snap.groups)) {
+      const stmt = db.prepare(`
+        INSERT INTO groups (id, name, link, member_count, welcome_text, left_text, welcome_on, close_on, open_on, close_text, open_text, antilink, antibadword, antifoto, antistiker, antivideo, antitagsw, badwords, is_approved, created_at)
+        VALUES (@id, @name, @link, @member_count, @welcome_text, @left_text, @welcome_on, @close_on, @open_on, @close_text, @open_text, @antilink, @antibadword, @antifoto, @antistiker, @antivideo, @antitagsw, @badwords, @is_approved, @created_at)
+        ON CONFLICT(id) DO UPDATE SET
+          name = excluded.name,
+          link = COALESCE(NULLIF(excluded.link, ''), groups.link),
+          member_count = MAX(groups.member_count, excluded.member_count),
+          is_approved = MAX(groups.is_approved, excluded.is_approved)
+      `);
+      for (const g of snap.groups) {
+        stmt.run({
+          id: String(g.id),
+          name: g.name || 'Grup Telegram',
+          link: g.link || '',
+          member_count: Number(g.member_count ?? 0),
+          welcome_text: g.welcome_text ?? null,
+          left_text: g.left_text ?? null,
+          welcome_on: Number(g.welcome_on ?? 0),
+          close_on: Number(g.close_on ?? 0),
+          open_on: Number(g.open_on ?? 0),
+          close_text: g.close_text ?? null,
+          open_text: g.open_text ?? null,
+          antilink: Number(g.antilink ?? 0),
+          antibadword: Number(g.antibadword ?? 0),
+          antifoto: Number(g.antifoto ?? 0),
+          antistiker: Number(g.antistiker ?? 0),
+          antivideo: Number(g.antivideo ?? 0),
+          antitagsw: Number(g.antitagsw ?? 0),
+          badwords: g.badwords || '[]',
+          is_approved: Number(g.is_approved ?? 0),
+          created_at: Number(g.created_at ?? Date.now())
+        });
+      }
+    }
+
+    if (Array.isArray(snap.group_members)) {
+      const stmt = db.prepare(`
+        INSERT OR IGNORE INTO group_members (group_id, user_id, name, username, last_seen, message_count)
+        VALUES (@group_id, @user_id, @name, @username, @last_seen, @message_count)
+      `);
+      for (const m of snap.group_members) {
+        stmt.run({
+          group_id: String(m.group_id),
+          user_id: String(m.user_id),
+          name: m.name || 'User',
+          username: m.username || '',
+          last_seen: Number(m.last_seen ?? Date.now()),
+          message_count: Number(m.message_count ?? 1)
+        });
+      }
+    }
+
+    if (Array.isArray(snap.settings)) {
+      const stmt = db.prepare(`
+        INSERT OR IGNORE INTO settings (key, value, updated_at)
+        VALUES (@key, @value, @updated_at)
+      `);
+      for (const s of snap.settings) {
+        stmt.run({ key: String(s.key), value: String(s.value ?? ''), updated_at: Number(s.updated_at ?? Date.now()) });
+      }
+    }
+
+    if (Array.isArray(snap.hbd)) {
+      const stmt = db.prepare(`
+        INSERT OR IGNORE INTO hbd (group_id, user_id, username, name, birth_date, last_wished_year, created_at)
+        VALUES (@group_id, @user_id, @username, @name, @birth_date, @last_wished_year, @created_at)
+      `);
+      for (const h of snap.hbd) {
+        stmt.run({
+          group_id: String(h.group_id),
+          user_id: String(h.user_id),
+          username: h.username || '',
+          name: h.name || 'User',
+          birth_date: String(h.birth_date || ''),
+          last_wished_year: Number(h.last_wished_year ?? 0),
+          created_at: Number(h.created_at ?? Date.now())
+        });
+      }
+    }
+
+    if (Array.isArray(snap.couples)) {
+      const stmt = db.prepare(`
+        INSERT OR IGNORE INTO couples (group_id, user1_id, user1_name, user2_id, user2_name, date_wib, created_at)
+        VALUES (@group_id, @user1_id, @user1_name, @user2_id, @user2_name, @date_wib, @created_at)
+      `);
+      for (const c of snap.couples) {
+        stmt.run({
+          group_id: String(c.group_id),
+          user1_id: String(c.user1_id),
+          user1_name: c.user1_name || 'User',
+          user2_id: String(c.user2_id),
+          user2_name: c.user2_name || 'User',
+          date_wib: String(c.date_wib || ''),
+          created_at: Number(c.created_at ?? Date.now())
+        });
+      }
+    }
+  });
+  tx();
+  return true;
+}
+
+async function hydrateDbFromRemote(force = false) {
+  if (remoteHydrated && !force) return false;
+  if (!isRemoteStoreConfigured()) {
+    remoteHydrated = true;
+    return false;
+  }
+  try {
+    const baseUrl = process.env.UPSTASH_REDIS_REST_URL.replace(/\/+$/, '');
+    const token = process.env.UPSTASH_REDIS_REST_TOKEN;
+    const res = await axios.get(`${baseUrl}/get/${REMOTE_SNAPSHOT_KEY}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      timeout: 5000
+    });
+    const raw = res.data && res.data.result;
+    if (raw) {
+      const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      importDbSnapshot(parsed);
+    }
+    remoteHydrated = true;
+    return true;
+  } catch (err) {
+    console.error(`[${formatWib()}] Remote DB hydrate error:`, err.message);
+    return false;
+  }
+}
+
+async function flushDbToRemote() {
+  if (!isRemoteStoreConfigured()) return false;
+  try {
+    const baseUrl = process.env.UPSTASH_REDIS_REST_URL.replace(/\/+$/, '');
+    const token = process.env.UPSTASH_REDIS_REST_TOKEN;
+    const snap = JSON.stringify(exportDbSnapshot());
+    await axios.post(`${baseUrl}/set/${REMOTE_SNAPSHOT_KEY}`, snap, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'text/plain'
+      },
+      timeout: 5000
+    });
+    return true;
+  } catch (err) {
+    console.error(`[${formatWib()}] Remote DB flush error:`, err.message);
+    return false;
+  }
+}
+
+function scheduleRemoteSync() {
+  if (!isRemoteStoreConfigured() || IS_VERCEL) return;
+  if (syncTimer) return;
+  syncTimer = setTimeout(() => {
+    syncTimer = null;
+    flushDbToRemote().catch(() => {});
+  }, 8000);
+}
+
 module.exports = {
   db,
   OWNER_ID,
   DAILY_LIMIT,
+  IS_VERCEL,
   getWibParts,
   formatWib,
   getUser,
@@ -581,5 +804,9 @@ module.exports = {
   getTopGroups,
   getStats,
   getSetting,
-  setSetting
+  setSetting,
+  isRemoteStoreConfigured,
+  hydrateDbFromRemote,
+  flushDbToRemote,
+  scheduleRemoteSync
 };
