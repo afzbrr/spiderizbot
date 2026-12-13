@@ -135,10 +135,21 @@ function escapeXml(str) {
 function displayNameWithOwner(user) {
   if (!user) return 'Pengguna';
   const uid = String(user.id || user.user_id || '');
+  const baseName = user.name || [user.first_name, user.last_name].filter(Boolean).join(' ') || user.username || user.push_name || 'faiz';
   if (uid === OWNER_ID || user.is_owner === 1) {
-    return 'Faiz 👑 [OWNER]';
+    return `${baseName} 👑 [OWNER]`;
   }
-  return user.name || [user.first_name, user.last_name].filter(Boolean).join(' ') || user.username || 'Pengguna';
+  return baseName;
+}
+
+function plainTelegramName(user) {
+  if (!user) return 'Pengguna';
+  const tgFull = [user.first_name, user.last_name].filter(Boolean).join(' ').trim();
+  if (tgFull) return tgFull;
+  if (user.name && String(user.name).trim()) {
+    return String(user.name).replace(/\s*👑\s*\[OWNER\]\s*/gi, '').trim();
+  }
+  return user.username || user.push_name || 'Pengguna';
 }
 
 function getGeminiClient() {
@@ -557,8 +568,15 @@ function parseQcArgs(rawArgs, repliedText = '') {
   return { text: clean, colorKey };
 }
 
+const avatarPngCache = new Map();
+
 async function fetchTelegramAvatarPng(ctx, userId, sizePx = 160) {
   if (!userId) return null;
+  const cacheKey = `${userId}:${sizePx}`;
+  const cached = avatarPngCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.buffer;
+  }
   try {
     let fileId = null;
     try {
@@ -578,18 +596,23 @@ async function fetchTelegramAvatarPng(ctx, userId, sizePx = 160) {
       } catch (_) {}
     }
 
-    if (!fileId) return null;
+    if (!fileId) {
+      avatarPngCache.set(cacheKey, { buffer: null, expiresAt: Date.now() + 30000 });
+      return null;
+    }
     const link = await ctx.telegram.getFileLink(fileId);
     const res = await axios.get(link.href, { responseType: 'arraybuffer', timeout: 12000 });
     const circleMask = Buffer.from(
       `<svg width="${sizePx}" height="${sizePx}" xmlns="http://www.w3.org/2000/svg"><circle cx="${sizePx / 2}" cy="${sizePx / 2}" r="${sizePx / 2}" fill="#ffffff"/></svg>`
     );
-    return await sharp(Buffer.from(res.data))
+    const pngBuf = await sharp(Buffer.from(res.data))
       .resize(sizePx, sizePx, { fit: 'cover', kernel: 'lanczos3' })
       .ensureAlpha()
       .composite([{ input: circleMask, blend: 'dest-in' }])
       .png()
       .toBuffer();
+    avatarPngCache.set(cacheKey, { buffer: pngBuf, expiresAt: Date.now() + 5 * 60 * 1000 });
+    return pngBuf;
   } catch (_) {
     return null;
   }
@@ -1077,7 +1100,7 @@ app.get('/api/status', async (req, res) => {
     botUsername,
     owner: {
       id: OWNER_ID,
-      name: ownerRow.name || 'Faiz',
+      name: ownerRow.name || 'faiz',
       username: '@istamina',
       coin: ownerRow.coin,
       level: ownerRow.level
@@ -1094,8 +1117,8 @@ app.get('/api/leaderboard', async (req, res) => {
   const users = getTopUsers(50).map((u, idx) => ({
     rank: idx + 1,
     id: u.id,
-    name: String(u.id) === OWNER_ID ? 'Faiz' : (u.name || 'Pengguna'),
-    username: String(u.id) === OWNER_ID ? 'istamina' : (u.push_name || ''),
+    name: u.name || (String(u.id) === OWNER_ID ? 'faiz' : 'Pengguna'),
+    username: String(u.id) === OWNER_ID ? (u.push_name || 'istamina') : (u.push_name || ''),
     coin: Number(u.coin || 0),
     level: Number(u.level || 1),
     limitCount: Number(u.limit_count ?? 100),
@@ -1121,7 +1144,11 @@ app.get('/api/leaderboard', async (req, res) => {
 
 async function handleTelegramWebhook(req, res) {
   try {
-    await ensureRemoteReady();
+    if (IS_VERCEL && isRemoteStoreConfigured()) {
+      await hydrateDbFromRemote(true).catch(() => {});
+    } else {
+      await ensureRemoteReady();
+    }
     if (!bot) {
       return res.status(503).json({ ok: false, error: 'BOT_TOKEN belum dikonfigurasi' });
     }
@@ -1183,6 +1210,60 @@ const userAdminCache = new Map();
 const botAdminCache = new Map();
 const groupMetaSyncCache = new Map();
 const groupNoticeCooldown = new Map();
+const memberTrackCache = new Map();
+const gameWrongCooldown = new Map();
+
+// Concurrency semaphore for heavy commands (downloads/ffmpeg/AI) so group spam never stalls fast commands/games
+const MAX_HEAVY_CONCURRENT = 5;
+let activeHeavyCount = 0;
+const heavyWaitQueue = [];
+
+async function withHeavyLock(fn) {
+  if (activeHeavyCount >= MAX_HEAVY_CONCURRENT) {
+    await new Promise((resolve) => heavyWaitQueue.push(resolve));
+  }
+  activeHeavyCount++;
+  try {
+    return await fn();
+  } finally {
+    activeHeavyCount--;
+    if (heavyWaitQueue.length > 0 && activeHeavyCount < MAX_HEAVY_CONCURRENT) {
+      const nextResolve = heavyWaitQueue.shift();
+      if (nextResolve) nextResolve();
+    }
+  }
+}
+
+async function safeTelegramCall(fn, strippedFn = null) {
+  try {
+    return await fn();
+  } catch (err) {
+    const code = err && err.response && err.response.error_code;
+    const msg = String((err && (err.description || err.message)) || '');
+
+    if ((code === 400 || /message to be replied not found|REPLY_MESSAGE_ID_INVALID|replied message not found/i.test(msg)) && strippedFn) {
+      return await safeTelegramCall(strippedFn, null);
+    }
+
+    if (code === 429 || /Too Many Requests|retry after/i.test(msg)) {
+      const retrySec = Number((err && err.response && err.response.parameters && err.response.parameters.retry_after) || 2);
+      const waitMs = Math.min(Math.max(1, retrySec) * 1000 + 250, 6000);
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+      try {
+        return await fn();
+      } catch (retryErr) {
+        const retryCode = retryErr && retryErr.response && retryErr.response.error_code;
+        const retryMsg = String((retryErr && (retryErr.description || retryErr.message)) || '');
+        if ((retryCode === 400 || /message to be replied not found|REPLY_MESSAGE_ID_INVALID/i.test(retryMsg)) && strippedFn) {
+          return await strippedFn();
+        }
+        throw retryErr;
+      }
+    }
+
+    throw err;
+  }
+}
 
 function invalidateGroupCaches(chatId) {
   const key = String(chatId);
@@ -1208,6 +1289,7 @@ async function isGroupAdmin(ctx, userId = null) {
     userAdminCache.set(cacheKey, { value: isAdmin, expiresAt: Date.now() + 60000 });
     return isAdmin;
   } catch (_) {
+    userAdminCache.set(cacheKey, { value: false, expiresAt: Date.now() + 10000 });
     return false;
   }
 }
@@ -1223,9 +1305,10 @@ async function isBotAdminInGroup(ctx) {
     const me = ctx.botInfo || (await ctx.telegram.getMe());
     const member = await ctx.telegram.getChatMember(ctx.chat.id, me.id);
     const isAdmin = Boolean(member && (member.status === 'administrator' || member.status === 'creator'));
-    botAdminCache.set(chatKey, { value: isAdmin, expiresAt: Date.now() + 120000 });
+    botAdminCache.set(chatKey, { value: isAdmin, expiresAt: Date.now() + (isAdmin ? 120000 : 15000) });
     return isAdmin;
   } catch (_) {
+    botAdminCache.set(chatKey, { value: false, expiresAt: Date.now() + 15000 });
     return false;
   }
 }
@@ -1382,50 +1465,56 @@ if (bot) {
 
   bot.use(async (ctx, next) => {
     try {
-      if (isGroupChat(ctx) && ctx.message && ctx.message.message_id) {
-        const origMsgId = ctx.message.message_id;
-        const injectReplyParam = (extra = {}) => {
-          const base = extra && typeof extra === 'object' ? { ...extra } : {};
-          if (!base.reply_parameters && !base.reply_to_message_id) {
-            base.reply_parameters = { message_id: origMsgId, allow_sending_without_reply: true };
-          }
-          return base;
-        };
+      const shouldInjectReply = Boolean(isGroupChat(ctx) && ctx.message && ctx.message.message_id);
+      const origMsgId = shouldInjectReply ? ctx.message.message_id : null;
+      const injectReplyParam = (extra = {}) => {
+        const base = extra && typeof extra === 'object' ? { ...extra } : {};
+        if (shouldInjectReply && !base.reply_parameters && !base.reply_to_message_id) {
+          base.reply_parameters = { message_id: origMsgId, allow_sending_without_reply: true };
+        }
+        return base;
+      };
+      const stripReplyParam = (extra = {}) => {
+        if (!extra || typeof extra !== 'object') return extra;
+        const copy = { ...extra };
+        delete copy.reply_parameters;
+        delete copy.reply_to_message_id;
+        return copy;
+      };
+      const wrapReplyMethod = (origFn) => (payload, extra) =>
+        safeTelegramCall(
+          () => origFn(payload, injectReplyParam(extra)),
+          () => origFn(payload, stripReplyParam(extra))
+        );
 
-        const origReply = ctx.reply.bind(ctx);
-        ctx.reply = (msg, extra) => origReply(msg, injectReplyParam(extra));
-
-        const origPhoto = ctx.replyWithPhoto.bind(ctx);
-        ctx.replyWithPhoto = (photo, extra) => origPhoto(photo, injectReplyParam(extra));
-
-        const origVideo = ctx.replyWithVideo.bind(ctx);
-        ctx.replyWithVideo = (video, extra) => origVideo(video, injectReplyParam(extra));
-
-        const origAudio = ctx.replyWithAudio.bind(ctx);
-        ctx.replyWithAudio = (audio, extra) => origAudio(audio, injectReplyParam(extra));
-
-        const origSticker = ctx.replyWithSticker.bind(ctx);
-        ctx.replyWithSticker = (sticker, extra) => origSticker(sticker, injectReplyParam(extra));
-
-        const origDoc = ctx.replyWithDocument.bind(ctx);
-        ctx.replyWithDocument = (doc, extra) => origDoc(doc, injectReplyParam(extra));
-
-        const origMediaGroup = ctx.replyWithMediaGroup.bind(ctx);
-        ctx.replyWithMediaGroup = (media, extra) => origMediaGroup(media, injectReplyParam(extra));
-      }
+      ctx.reply = wrapReplyMethod(ctx.reply.bind(ctx));
+      ctx.replyWithPhoto = wrapReplyMethod(ctx.replyWithPhoto.bind(ctx));
+      ctx.replyWithVideo = wrapReplyMethod(ctx.replyWithVideo.bind(ctx));
+      ctx.replyWithAudio = wrapReplyMethod(ctx.replyWithAudio.bind(ctx));
+      ctx.replyWithSticker = wrapReplyMethod(ctx.replyWithSticker.bind(ctx));
+      ctx.replyWithDocument = wrapReplyMethod(ctx.replyWithDocument.bind(ctx));
+      ctx.replyWithMediaGroup = wrapReplyMethod(ctx.replyWithMediaGroup.bind(ctx));
 
       if (ctx.from) {
-        getUser(ctx.from.id, ctx.from);
+        ctx.state.dbUser = getUser(ctx.from.id, ctx.from);
         if (ctx.message) {
           const msgTxt = ctx.message.text || ctx.message.caption || '';
           if (!isGroupChat(ctx) || msgTxt.startsWith('.')) {
             const chatLabel = isGroupChat(ctx) ? `GRUP:${ctx.chat.title || ctx.chat.id}` : 'PRIBADI';
-            console.log(`[${formatWib()}] [${chatLabel}] ${displayNameWithOwner(ctx.from)} (${ctx.from.id}): ${msgTxt || ctx.updateType}`);
+            console.log(`[${formatWib()}] [${chatLabel}] ${plainTelegramName(ctx.from)} (${ctx.from.id}): ${msgTxt || ctx.updateType}`);
           }
         }
       }
-      if (isGroupChat(ctx) && ctx.from) {
-        trackGroupMember(ctx.chat.id, ctx.from);
+      if (isGroupChat(ctx) && ctx.from && !ctx.from.is_bot) {
+        const trackKey = `${ctx.chat.id}:${ctx.from.id}`;
+        const cachedTrack = memberTrackCache.get(trackKey);
+        const curName = plainTelegramName(ctx.from);
+        const curUname = ctx.from.username || '';
+        const nowTs = Date.now();
+        if (!cachedTrack || cachedTrack.expiresAt <= nowTs || cachedTrack.name !== curName || cachedTrack.username !== curUname) {
+          memberTrackCache.set(trackKey, { name: curName, username: curUname, expiresAt: nowTs + 60000 });
+          trackGroupMember(ctx.chat.id, ctx.from);
+        }
         syncGroupMetadataNonBlocking(ctx);
       }
     } catch (e) {
@@ -1913,12 +2002,13 @@ if (bot) {
         }
       }
 
-    const user = getUser(ctx.from.id, ctx.from);
+    const user = ctx.state.dbUser || getUser(ctx.from.id, ctx.from);
 
     // 2. Group Protection Checks
     if (isGroupChat(ctx)) {
-      const group = getGroup(ctx.chat.id);
-      const adminOrOwner = isOwner(ctx) || (await isGroupAdmin(ctx));
+      const group = groupReady.group || getGroup(ctx.chat.id);
+      const hasTextProtections = Boolean(group && (group.antitagsw || group.antilink || group.antibadword));
+      const adminOrOwner = hasTextProtections ? (isOwner(ctx) || (await isGroupAdmin(ctx))) : true;
 
       if (!adminOrOwner) {
         if (group.antitagsw && (ctx.message.story || /status\s*wa|tag\s*sw/i.test(text))) {
@@ -1955,7 +2045,7 @@ if (bot) {
         (ctx.message.entities || []).some(e => e.type === 'text_mention' && e.user && String(e.user.id) === OWNER_ID) ||
         (ctx.message.reply_to_message && ctx.message.reply_to_message.from && String(ctx.message.reply_to_message.from.id) === OWNER_ID);
 
-      if (mentionedOwner && !text.startsWith('.')) {
+      if (mentionedOwner && !text.startsWith('.') && !getActiveGame(ctx.chat.id)) {
         return ctx.reply('👑 Kamu baru saja tag Faiz (@istamina) — OWNER SPIDERIZ BOT!');
       }
 
@@ -2011,11 +2101,11 @@ if (bot) {
         }
       }
 
-      if (cmd !== 'nyerah' && cmd !== 'stopgame' && cmd !== 'skipgame') {
+      let freshUser = user;
+      if (cmd !== 'nyerah' && cmd !== 'stopgame' && cmd !== 'skipgame' && cmd !== 'hint' && cmd !== 'clue') {
         addCoin(ctx.from.id, 1);
+        freshUser = getUser(ctx.from.id, ctx.from);
       }
-
-      const freshUser = getUser(ctx.from.id, ctx.from);
 
       // --- MENUS ---
       if (cmd === 'menu') {
@@ -2359,7 +2449,7 @@ if (bot) {
         await ctx.reply('⏳ Sedang mengunduh tanpa watermark...');
         let result;
         try {
-          result = await downloadMedia(downloaderMap[cmd], url);
+          result = await withHeavyLock(() => downloadMedia(downloaderMap[cmd], url));
         } catch (err) {
           console.error(`[${formatWib()}] downloadMedia ${cmd} error:`, err.message);
           result = { success: false };
@@ -2371,8 +2461,30 @@ if (bot) {
         }
 
         try {
-          const sendSingleByMeta = async (mediaUrl, hintType, titleText, extraHeaders, forceBuffer) => {
+          const remuxHlsToMp4Buffer = async (hlsUrl) => {
+            const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sp_hls_'));
+            const outPath = path.join(tmpDir, 'video.mp4');
+            try {
+              await new Promise((resolve, reject) => {
+                execFile(
+                  'ffmpeg',
+                  ['-y', '-user_agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36', '-i', hlsUrl, '-c', 'copy', '-bsf:a', 'aac_adtstoasc', outPath],
+                  { timeout: 35000 },
+                  (err) => (err ? reject(err) : resolve())
+                );
+              });
+              return fs.readFileSync(outPath);
+            } finally {
+              try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
+            }
+          };
+
+          const sendSingleByMeta = async (mediaUrl, hintType, titleText, extraHeaders, forceBuffer, isHls = false) => {
             const caption = hintType === 'video' ? `${titleText || ''}\n\nSPIDERIZ BOT`.trim() : (titleText || '');
+            if (isHls) {
+              const hlsMp4 = await remuxHlsToMp4Buffer(mediaUrl);
+              return await ctx.replyWithVideo({ source: hlsMp4, filename: 'video.mp4' }, { caption, supports_streaming: true });
+            }
             if (!forceBuffer) {
               try {
                 if (hintType === 'photo') return await ctx.replyWithPhoto(mediaUrl, { caption });
@@ -2381,28 +2493,38 @@ if (bot) {
               } catch (_) {}
             }
             const { buffer, contentType } = await downloadUrlWithMeta(mediaUrl, extraHeaders, 48 * 1024 * 1024);
-            const actualType = contentType.startsWith('image/')
-              ? 'photo'
-              : (contentType.startsWith('audio/') ? 'audio' : (contentType.startsWith('video/') ? 'video' : hintType));
+            const actualType = hintType === 'audio'
+              ? 'audio'
+              : (contentType.startsWith('image/')
+                  ? 'photo'
+                  : (contentType.startsWith('audio/') ? 'audio' : (contentType.startsWith('video/') ? 'video' : hintType)));
             if (actualType === 'photo') {
               return await ctx.replyWithPhoto({ source: buffer, filename: 'photo.jpg' }, { caption: titleText || '' });
             }
             if (actualType === 'audio') {
-              return await ctx.replyWithAudio({ source: buffer, filename: 'audio.m4a' }, { title: titleText || 'SPIDERIZ Audio' });
+              const safeTitle = String(titleText || 'SPIDERIZ Audio').replace(/[\\/:*?"<>|]/g, '').trim() || 'audio';
+              return await ctx.replyWithAudio({ source: buffer, filename: `${safeTitle}.m4a` }, { title: titleText || 'SPIDERIZ Audio' });
             }
             return await ctx.replyWithVideo({ source: buffer, filename: 'video.mp4' }, { caption: `${titleText || ''}\n\nSPIDERIZ BOT`.trim(), supports_streaming: true });
           };
 
           if (result.type === 'mixed' && Array.isArray(result.items)) {
             for (const item of result.items.slice(0, 10)) {
-              await sendSingleByMeta(item.url, item.type, item.type === 'video' ? result.title : '', result.headers, Boolean(result.requiresBufferUpload));
+              await sendSingleByMeta(
+                item.url,
+                item.type,
+                item.type === 'video' ? result.title : '',
+                result.headers,
+                Boolean(result.requiresBufferUpload),
+                Boolean(item.isHls)
+              );
             }
             return;
           }
 
           if (result.type === 'photos' && Array.isArray(result.urls)) {
             for (const photoUrl of result.urls.slice(0, 10)) {
-              await sendSingleByMeta(photoUrl, 'photo', '', result.headers, Boolean(result.requiresBufferUpload));
+              await sendSingleByMeta(photoUrl, 'photo', '', result.headers, Boolean(result.requiresBufferUpload), false);
             }
             return;
           }
@@ -2412,7 +2534,8 @@ if (bot) {
             result.type,
             result.title,
             result.headers,
-            Boolean(result.requiresBufferUpload)
+            Boolean(result.requiresBufferUpload),
+            Boolean(result.isHls)
           );
         } catch (sendErr) {
           console.error(`[${formatWib()}] downloader send error (${cmd}):`, sendErr.message);
@@ -2433,24 +2556,26 @@ if (bot) {
         }
 
         try {
-          const link = await ctx.telegram.getFileLink(media.file_id);
-          const res = await axios.get(link.href, { responseType: 'arraybuffer', timeout: 30000 });
-          const tmpIn = path.join(os.tmpdir(), `sp_in_${Date.now()}.mp4`);
-          const tmpOut = path.join(os.tmpdir(), `sp_out_${Date.now()}.mp3`);
-          fs.writeFileSync(tmpIn, Buffer.from(res.data));
+          await withHeavyLock(async () => {
+            const link = await ctx.telegram.getFileLink(media.file_id);
+            const res = await axios.get(link.href, { responseType: 'arraybuffer', timeout: 30000 });
+            const tmpIn = path.join(os.tmpdir(), `sp_in_${Date.now()}.mp4`);
+            const tmpOut = path.join(os.tmpdir(), `sp_out_${Date.now()}.mp3`);
+            fs.writeFileSync(tmpIn, Buffer.from(res.data));
 
-          await new Promise((resolve, reject) => {
-            execFile('ffmpeg', ['-y', '-i', tmpIn, '-vn', '-ab', '192k', tmpOut], (err) => {
-              if (err) reject(err);
-              else resolve();
+            await new Promise((resolve, reject) => {
+              execFile('ffmpeg', ['-y', '-i', tmpIn, '-vn', '-ab', '192k', tmpOut], (err) => {
+                if (err) reject(err);
+                else resolve();
+              });
+            }).then(async () => {
+              await ctx.replyWithAudio({ source: tmpOut }, { title: 'SPIDERIZ Audio' });
+            }).catch(async () => {
+              await ctx.replyWithAudio({ source: Buffer.from(res.data), filename: 'audio.mp3' }, { title: 'SPIDERIZ Audio' });
+            }).finally(() => {
+              try { fs.unlinkSync(tmpIn); } catch (_) {}
+              try { fs.unlinkSync(tmpOut); } catch (_) {}
             });
-          }).then(async () => {
-            await ctx.replyWithAudio({ source: tmpOut }, { title: 'SPIDERIZ Audio' });
-          }).catch(async () => {
-            await ctx.replyWithAudio({ source: Buffer.from(res.data), filename: 'audio.mp3' }, { title: 'SPIDERIZ Audio' });
-          }).finally(() => {
-            try { fs.unlinkSync(tmpIn); } catch (_) {}
-            try { fs.unlinkSync(tmpOut); } catch (_) {}
           });
           return;
         } catch (_) {
@@ -2472,15 +2597,32 @@ if (bot) {
           return ctx.reply('Game .ww (Werewolf) hanya bisa dimainkan di dalam grup!');
         }
         if (res.conflict) {
-          const active = res.session || getActiveGame(ctx.chat.id);
+          const active = res.existing || res.session || getActiveGame(ctx.chat.id);
+          if (!active) {
+            return ctx.reply('Masih ada game yang sedang berjalan. Ketik .nyerah untuk menghentikan game tersebut.');
+          }
           return ctx.reply(
             `Masih ada game ${String(active.game_type || '').toUpperCase()} yang sedang berjalan!\n\n` +
             `Soal: ${active.question}\nPetunjuk: ${active.hint || '-'}\n\n` +
             `Jawab dulu soalnya atau ketik .nyerah untuk menghentikan game tersebut.`
           );
         }
+        if (!res.session) {
+          return ctx.reply('Maaf, soal game gagal dibuat. Silakan coba lagi.');
+        }
+        gameWrongCooldown.delete(String(ctx.chat.id));
         return ctx.reply(
-          `🎮 GAME: ${cmd.toUpperCase()}\n\n${res.session.question}\n\nPetunjuk: ${res.session.hint || '-'}\nHadiah: +50 COIN\nKetik jawaban langsung di chat atau .nyerah untuk menyerah.`
+          `🎮 GAME: ${cmd.toUpperCase()}\n\n${res.session.question}\n\nPetunjuk: ${res.session.hint || '-'}\nHadiah: +50 COIN\nKetik jawaban langsung di chat, .hint untuk petunjuk, atau .nyerah untuk menyerah.`
+        );
+      }
+
+      if (cmd === 'hint' || cmd === 'clue') {
+        const session = getActiveGame(ctx.chat.id);
+        if (!session) {
+          return ctx.reply('Tidak ada game yang sedang berjalan di chat ini.');
+        }
+        return ctx.reply(
+          `💡 PETUNJUK GAME (${String(session.game_type || '').toUpperCase()})\n\nSoal: ${session.question}\nPetunjuk: ${session.hint || '-'}\n\nJawab langsung di chat atau ketik .nyerah jika menyerah.`
         );
       }
 
@@ -2490,6 +2632,7 @@ if (bot) {
           return ctx.reply('Tidak ada game yang sedang berjalan di chat ini.');
         }
         clearGameSession(ctx.chat.id);
+        gameWrongCooldown.delete(String(ctx.chat.id));
         const rewardRes = addCoin(ctx.from.id, 1);
         const levelMsg = rewardRes.leveledUp ? `\n🎉 Level naik ke Lv ${rewardRes.level}!` : '';
         let displayAns = session.answer;
@@ -2498,7 +2641,7 @@ if (bot) {
         } else if (displayAns.includes('|')) {
           displayAns = displayAns.split('|').join(' / ');
         }
-        return ctx.reply(`🏳️ ${displayNameWithOwner(freshUser)} menyerah!\nJawaban yang benar: ${displayAns.toUpperCase()}\n+1 COIN${levelMsg}`);
+        return ctx.reply(`🏳️ ${displayNameWithOwner(freshUser || user)} menyerah!\nJawaban yang benar: ${displayAns.toUpperCase()}\n+1 COIN${levelMsg}`);
       }
 
       // --- STICKER COMMANDS (1 sticker = 1 limit) ---
@@ -2585,7 +2728,7 @@ if (bot) {
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         try {
-          const res = await createBratVidSticker(argsText, freshUser);
+          const res = await withHeavyLock(() => createBratVidSticker(argsText, freshUser));
           return ctx.replyWithSticker({ source: res.buffer, filename: res.filename });
         } catch (err) {
           addLimit(ctx.from.id, 1);
@@ -2612,7 +2755,7 @@ if (bot) {
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         try {
-          const res = await createTtpSticker(argsText, freshUser, true);
+          const res = await withHeavyLock(() => createTtpSticker(argsText, freshUser, true));
           return ctx.replyWithSticker({ source: res.buffer, filename: res.filename });
         } catch (err) {
           addLimit(ctx.from.id, 1);
@@ -2630,11 +2773,9 @@ if (bot) {
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         try {
-          const targetUserId = replyMsg && replyMsg.from ? replyMsg.from.id : ctx.from.id;
-          const sender = replyMsg && replyMsg.from
-            ? displayNameWithOwner(getUser(replyMsg.from.id, replyMsg.from))
-            : displayNameWithOwner(freshUser);
-          const avatarPng = await fetchTelegramAvatarPng(ctx, targetUserId, 160);
+          const targetUser = replyMsg && replyMsg.from ? replyMsg.from : ctx.from;
+          const sender = plainTelegramName(targetUser);
+          const avatarPng = await fetchTelegramAvatarPng(ctx, targetUser.id, 160);
           const webp = await createQcSticker(parsed.text, sender, parsed.colorKey, freshUser, avatarPng);
           return ctx.replyWithSticker({ source: webp });
         } catch (err) {
@@ -2653,9 +2794,8 @@ if (bot) {
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         try {
-          const sender = replyMsg && replyMsg.from
-            ? displayNameWithOwner(getUser(replyMsg.from.id, replyMsg.from))
-            : displayNameWithOwner(freshUser);
+          const targetUser = replyMsg && replyMsg.from ? replyMsg.from : ctx.from;
+          const sender = plainTelegramName(targetUser);
           const webp = await createIphoneTextSticker(targetText, sender, freshUser);
           return ctx.replyWithSticker({ source: webp });
         } catch (err) {
@@ -2674,9 +2814,8 @@ if (bot) {
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         try {
-          const sender = replyMsg && replyMsg.from
-            ? displayNameWithOwner(getUser(replyMsg.from.id, replyMsg.from))
-            : displayNameWithOwner(freshUser);
+          const targetUser = replyMsg && replyMsg.from ? replyMsg.from : ctx.from;
+          const sender = plainTelegramName(targetUser);
           const webp = await createIphoneChatQuoteSticker(targetText, sender, freshUser);
           return ctx.replyWithSticker({ source: webp });
         } catch (err) {
@@ -2707,13 +2846,13 @@ if (bot) {
           return ctx.reply('GEMINI_API_KEY belum diisi oleh owner di .env server.');
         }
         try {
-          const response = await ai.models.generateContent({
+          const response = await withHeavyLock(() => ai.models.generateContent({
             model: 'gemini-4-hydrogen',
             contents: argsText,
             config: {
               systemInstruction: 'Kamu adalah SPIDERIZ BOT, bot Telegram grup iseng buatan Faiz (@istamina). Jawab dengan bahasa Indonesia yang asik, santai, ramah, dan informatif.'
             }
-          });
+          }));
           return ctx.reply(response.text || 'AI tidak mengembalikan jawaban.');
         } catch (err) {
           console.error(`[${formatWib()}] Gemini .ngobrolai error:`, err.message);
@@ -2728,13 +2867,13 @@ if (bot) {
           return ctx.reply('GEMINI_API_KEY belum diisi oleh owner di .env server.');
         }
         try {
-          const response = await ai.models.generateContent({
+          const response = await withHeavyLock(() => ai.models.generateContent({
             model: 'gemini-4-hydrogen',
             contents: `Buatkan lirik lagu lengkap (Judul, Chord saran, Verse 1, Chorus, Verse 2, Bridge, Outro) dengan tema: ${argsText}`,
             config: {
               systemInstruction: 'Kamu adalah penulis lagu profesional. Buat lirik berbahasa Indonesia yang puitis, mudah dinyanyikan, dan berstruktur rapi.'
             }
-          });
+          }));
           return ctx.reply(response.text || 'Gagal membuat lirik lagu.');
         } catch (err) {
           console.error(`[${formatWib()}] Gemini .buatlagu error:`, err.message);
@@ -3238,20 +3377,45 @@ if (bot) {
       const evalRes = evaluateGameInput(activeGame, text);
       if (evalRes.status === 'win') {
         clearGameSession(ctx.chat.id);
+        gameWrongCooldown.delete(String(ctx.chat.id));
         const rewardRes = addCoin(ctx.from.id, 50);
         const levelMsg = rewardRes.leveledUp ? `\n🎉 Selamat! Level kamu naik menjadi Lv ${rewardRes.level}!` : '';
         return ctx.reply(
-          `✅ JAWABAN BENAR!\nPemenang: ${displayNameWithOwner(freshUser)}\nJawaban: ${evalRes.answerText}\nHadiah: +50 COIN (Total Coin: ${rewardRes.coin})${levelMsg}`
+          `✅ JAWABAN BENAR!\nPemenang: ${displayNameWithOwner(user)}\nJawaban: ${evalRes.answerText}\nHadiah: +50 COIN (Total Coin: ${rewardRes.coin})${levelMsg}`
         );
       }
       if (evalRes.status === 'lose') {
         clearGameSession(ctx.chat.id);
+        gameWrongCooldown.delete(String(ctx.chat.id));
         const rewardRes = addCoin(ctx.from.id, 1);
         const levelMsg = rewardRes.leveledUp ? `\n🎉 Level naik ke Lv ${rewardRes.level}!` : '';
         return ctx.reply(`${evalRes.message}\nKamu kalah (+1 COIN)${levelMsg}`);
       }
-      if (evalRes.status === 'continue') {
+      if (evalRes.status === 'continue' || evalRes.status === 'hint') {
         return ctx.reply(evalRes.message);
+      }
+      if (evalRes.status === 'wrong' && evalRes.message) {
+        if (!isGroupChat(ctx)) {
+          return ctx.reply(evalRes.message);
+        }
+        const replyMsg = ctx.message.reply_to_message;
+        const isReplyToBot = Boolean(replyMsg && replyMsg.from && replyMsg.from.is_bot);
+        const looksLikeGuess = isReplyToBot || (text.length <= 55 && !text.startsWith('@') && !/^https?:\/\//i.test(text));
+        if (looksLikeGuess) {
+          const gKey = String(ctx.chat.id);
+          const nowTs = Date.now();
+          const win = gameWrongCooldown.get(gKey) || { windowStart: nowTs, count: 0 };
+          if (nowTs - win.windowStart > 3000) {
+            win.windowStart = nowTs;
+            win.count = 0;
+          }
+          const maxPerWindow = isReplyToBot ? 10 : 6;
+          if (win.count < maxPerWindow) {
+            win.count++;
+            gameWrongCooldown.set(gKey, win);
+            return ctx.reply(evalRes.message);
+          }
+        }
       }
       // Do NOT send welcome message while a game is running
       return;
@@ -3310,11 +3474,25 @@ if (bot) {
 
 let pollingStarting = false;
 let pollingRetryMs = 3000;
+let lastPollAt = Date.now();
+let pollHookInstalled = false;
 
 async function startPollingWithRetry() {
   if (!bot || IS_VERCEL || pollingStarting) return;
   pollingStarting = true;
   try {
+    if (!pollHookInstalled && bot.telegram && typeof bot.telegram.callApi === 'function') {
+      pollHookInstalled = true;
+      const origCallApi = bot.telegram.callApi.bind(bot.telegram);
+      bot.telegram.callApi = async (method, data, extra) => {
+        const res = await origCallApi(method, data, extra);
+        if (method === 'getUpdates') {
+          lastPollAt = Date.now();
+        }
+        return res;
+      };
+    }
+
     const me = await bot.telegram.getMe();
     if (me && me.username) {
       botUsername = `@${me.username}`;
@@ -3327,6 +3505,7 @@ async function startPollingWithRetry() {
         allowed_updates: ['message', 'callback_query', 'my_chat_member', 'chat_member']
       });
       botOnline = true;
+      lastPollAt = Date.now();
       pollingStarting = false;
       console.log(`[${formatWib()}] SPIDERIZ BOT (${botUsername}) mode WEBHOOK aktif: ${explicitWebhook}`);
       return;
@@ -3338,7 +3517,35 @@ async function startPollingWithRetry() {
 
     pollingRetryMs = 3000;
     botOnline = true;
+    lastPollAt = Date.now();
     console.log(`[${formatWib()}] SPIDERIZ BOT Telegram (${botUsername}) ONLINE 24 JAM!`);
+
+    // Non-blocking concurrent update dispatcher for polling (slow downloads/ffmpeg never stall fast commands in groups or private chats)
+    let activeWorkers = 0;
+    const waitQueue = [];
+    const runConcurrentUpdate = (u) => {
+      activeWorkers++;
+      bot.handleUpdate(u)
+        .catch((err) => {
+          console.error(`[${formatWib()}] Concurrent update error:`, err && err.message ? err.message : err);
+        })
+        .finally(() => {
+          activeWorkers--;
+          if (waitQueue.length > 0 && activeWorkers < 24) {
+            const resume = waitQueue.shift();
+            if (resume) resume();
+          }
+        });
+    };
+    bot.handleUpdates = async (updates) => {
+      lastPollAt = Date.now();
+      for (const u of updates) {
+        if (activeWorkers >= 24) {
+          await new Promise((resolve) => waitQueue.push(resolve));
+        }
+        runConcurrentUpdate(u);
+      }
+    };
 
     bot.launch({
       dropPendingUpdates: false,
@@ -3374,10 +3581,13 @@ if (!IS_VERCEL && require.main === module) {
 
       startPollingWithRetry();
 
-      // Watchdog ensures polling self-heals if connection drops silently
+      // Watchdog ensures polling self-heals if connection drops or stalls silently
       setInterval(() => {
-        if (BOT_TOKEN && !process.env.WEBHOOK_URL && !botOnline && !pollingStarting) {
-          console.log(`[${formatWib()}] Watchdog mendeteksi bot offline, memulai ulang polling...`);
+        const pollStale = Date.now() - lastPollAt > 120000;
+        if (BOT_TOKEN && !process.env.WEBHOOK_URL && !pollingStarting && (!botOnline || pollStale)) {
+          console.log(`[${formatWib()}] Watchdog mendeteksi bot ${pollStale ? 'macet/stale' : 'offline'}, memulai ulang polling...`);
+          try { if (botOnline) bot.stop('WATCHDOG'); } catch (_) {}
+          botOnline = false;
           startPollingWithRetry();
         }
       }, 45000);

@@ -207,11 +207,11 @@ function initDb() {
   const now = Date.now();
   db.prepare(`
     INSERT OR IGNORE INTO users (id, name, push_name, coin, level, limit_count, limit_reset_at, is_owner, created_at)
-    VALUES (?, 'Faiz', 'istamina', 50, 1, 100, ?, 1, ?)
+    VALUES (?, 'faiz', 'istamina', 50, 1, 100, ?, 1, ?)
   `).run(OWNER_ID, now, now);
 
   db.prepare(`
-    UPDATE users SET is_owner = 1, name = 'Faiz' WHERE id = ?
+    UPDATE users SET is_owner = 1 WHERE id = ?
   `).run(OWNER_ID);
 }
 
@@ -259,12 +259,9 @@ function getUser(id, profile = {}) {
   const now = Date.now();
 
   let user = db.prepare('SELECT * FROM users WHERE id = ?').get(uid);
-  const incomingName = isOwnerUser
-    ? 'Faiz'
-    : (profile.name || [profile.first_name, profile.last_name].filter(Boolean).join(' ') || 'Pengguna');
-  const incomingPushName = isOwnerUser
-    ? (profile.username || 'istamina')
-    : (profile.username || profile.push_name || '');
+  const profileFullName = (profile.name || [profile.first_name, profile.last_name].filter(Boolean).join(' ') || '').trim();
+  const incomingName = profileFullName || (isOwnerUser ? 'faiz' : 'Pengguna');
+  const incomingPushName = profile.username || profile.push_name || (isOwnerUser ? 'istamina' : '');
 
   if (!user) {
     db.prepare(`
@@ -273,7 +270,7 @@ function getUser(id, profile = {}) {
     `).run(uid, incomingName, incomingPushName, DAILY_LIMIT, now, isOwnerUser ? 1 : 0, now);
     user = db.prepare('SELECT * FROM users WHERE id = ?').get(uid);
   } else {
-    const nextName = isOwnerUser ? 'Faiz' : (incomingName !== 'Pengguna' ? incomingName : user.name);
+    const nextName = profileFullName || user.name || (isOwnerUser ? 'faiz' : 'Pengguna');
     const nextPush = incomingPushName || user.push_name || '';
     const nextOwner = isOwnerUser ? 1 : user.is_owner;
     if (nextName !== user.name || nextPush !== user.push_name || nextOwner !== user.is_owner) {
@@ -409,9 +406,7 @@ function trackGroupMember(groupId, user) {
   const gid = String(groupId);
   const uid = String(user.id);
   const isOwnerUser = uid === OWNER_ID;
-  const name = isOwnerUser
-    ? 'Faiz'
-    : ([user.first_name, user.last_name].filter(Boolean).join(' ') || user.username || 'User');
+  const name = [user.first_name, user.last_name].filter(Boolean).join(' ') || user.username || (isOwnerUser ? 'faiz' : 'User');
   const username = user.username || (isOwnerUser ? 'istamina' : '');
   const now = Date.now();
 
@@ -566,7 +561,9 @@ function exportDbSnapshot() {
     orders: db.prepare('SELECT * FROM orders').all(),
     settings: db.prepare('SELECT * FROM settings').all(),
     absen_sessions: db.prepare('SELECT * FROM absen_sessions').all(),
-    absen: db.prepare('SELECT * FROM absen').all()
+    absen: db.prepare('SELECT * FROM absen').all(),
+    game_sessions: db.prepare('SELECT * FROM game_sessions').all(),
+    anonymous_sessions: db.prepare('SELECT * FROM anonymous_sessions').all()
   };
 }
 
@@ -703,6 +700,43 @@ function importDbSnapshot(snap) {
           user2_name: c.user2_name || 'User',
           date_wib: String(c.date_wib || ''),
           created_at: Number(c.created_at ?? Date.now())
+        });
+      }
+    }
+
+    if (Array.isArray(snap.game_sessions)) {
+      db.prepare('DELETE FROM game_sessions').run();
+      const stmt = db.prepare(`
+        INSERT OR REPLACE INTO game_sessions (chat_id, game_type, question, answer, hint, reward, started_by, data, created_at)
+        VALUES (@chat_id, @game_type, @question, @answer, @hint, @reward, @started_by, @data, @created_at)
+      `);
+      for (const g of snap.game_sessions) {
+        stmt.run({
+          chat_id: String(g.chat_id),
+          game_type: g.game_type || '',
+          question: g.question || '',
+          answer: g.answer || '',
+          hint: g.hint || '',
+          reward: Number(g.reward ?? 50),
+          started_by: String(g.started_by || ''),
+          data: g.data || '{}',
+          created_at: Number(g.created_at ?? Date.now())
+        });
+      }
+    }
+
+    if (Array.isArray(snap.anonymous_sessions)) {
+      db.prepare('DELETE FROM anonymous_sessions').run();
+      const stmt = db.prepare(`
+        INSERT OR REPLACE INTO anonymous_sessions (user_id, partner_id, status, created_at)
+        VALUES (@user_id, @partner_id, @status, @created_at)
+      `);
+      for (const a of snap.anonymous_sessions) {
+        stmt.run({
+          user_id: String(a.user_id),
+          partner_id: a.partner_id ? String(a.partner_id) : null,
+          status: a.status || 'waiting',
+          created_at: Number(a.created_at ?? Date.now())
         });
       }
     }

@@ -245,7 +245,7 @@ function generateDynamicGame(gameType) {
   return { ...item, data: {} };
 }
 
-const GAME_SESSION_TTL_MS = 3 * 60 * 1000;
+const GAME_SESSION_TTL_MS = 15 * 60 * 1000;
 
 function getActiveGame(chatId) {
   const row = db.prepare('SELECT * FROM game_sessions WHERE chat_id = ?').get(String(chatId));
@@ -299,7 +299,7 @@ function normalizeText(text) {
 
 const GAME_ANSWER_ALIASES = {
   'thomas alva edison': ['edison', 'thomas edison'],
-  'al fatihah': ['alfatihah', 'al-fatihah', 'fatihah'],
+  'al fatihah': ['alfatihah', 'al-fatihah', 'fatihah', 'surat al fatihah'],
   'lumba-lumba': ['lumba lumba', 'lumbalumba'],
   'korea selatan': ['korea', 'south korea', 'korsel'],
   'arab saudi': ['arab', 'saudi', 'saudi arabia'],
@@ -315,18 +315,36 @@ const GAME_ANSWER_ALIASES = {
   'burung unta': ['onta', 'unta'],
   'idul fitri': ['idulfitri', 'lebaran'],
   'ramadhan': ['ramadan'],
+  '5': ['lima'],
+  '17': ['tujuh belas', '17 rakaat', 'tujuhbelas'],
+  'gawat': ['barat', 'sebelah barat', 'di barat'],
+  'di peta': ['peta', 'bali', 'pulau bali'],
+  'mata sapi': ['telur mata sapi', 'ceplok', 'telur ceplok'],
+  'kebakaran': ['rumah kebakaran', 'rumah terbakar'],
+  'kaki tangan': ['anak buah'],
   'ddu-du ddu-du': ['ddu du ddu du', 'ddudu ddudu', 'ddu-du'],
-  'pintu yang ada tulisan tarik': ['tarik', 'pintu bertuliskan tarik', 'pintu tulisannya tarik']
+  'pintu yang ada tulisan tarik': ['tarik', 'pintu bertuliskan tarik', 'pintu tulisannya tarik', 'pintu tarik']
 };
 
 function evaluateGameInput(session, userText) {
-  const input = normalizeText(userText);
-  if (!input) return { status: 'ignore' };
+  const rawInput = normalizeText(userText);
+  if (!rawInput) return { status: 'ignore' };
+
+  const input = rawInput.replace(/^(?:jawabannya|jawab|itu|adalah|isi)\s+/i, '').trim() || rawInput;
+
+  // Keep active session alive on interaction
+  try {
+    db.prepare('UPDATE game_sessions SET created_at = ? WHERE chat_id = ?').run(Date.now(), session.chat_id);
+  } catch (_) {}
 
   // Special interactive logic for tebakbom
   if (session.game_type === 'tebakbom') {
-    const num = Number(input);
+    const cleanBombInput = input.replace(/^(?:angka|nomor|no|kotak|pilih)\s+/i, '').trim();
+    const num = Number(cleanBombInput);
     if (!Number.isInteger(num) || num < 1 || num > 9) {
+      if (/^\d+$/.test(cleanBombInput) || /^(?:angka|nomor|no|kotak|pilih)\b/i.test(input)) {
+        return { status: 'hint', message: '⚠️ Pilih angka 1 sampai 9 ya! Ketik .nyerah kalau mau berhenti.' };
+      }
       return { status: 'ignore' };
     }
     let data = { bomb: Number(session.answer), picked: [] };
@@ -336,7 +354,7 @@ function evaluateGameInput(session, userText) {
       return { status: 'lose', message: `💥 DUARRR! Angka ${num} adalah BOM!` };
     }
     if (data.picked.includes(num)) {
-      return { status: 'continue', message: `Angka ${num} sudah dibuka dan aman. Pilih angka lain!` };
+      return { status: 'continue', message: `Angka ${num} sudah dibuka dan aman (${data.picked.length}/3). Pilih angka lain!` };
     }
     data.picked.push(num);
     if (data.picked.length >= 3) {
@@ -358,7 +376,13 @@ function evaluateGameInput(session, userText) {
     if (cleanWord.length >= 3 && cleanWord.startsWith(prefix) && cleanWord !== data.baseWord) {
       return { status: 'win', answerText: cleanWord.toUpperCase() };
     }
-    return { status: 'wrong' };
+    if (cleanWord === data.baseWord) {
+      return { status: 'wrong', message: `❌ Jangan pakai kata soal "${data.baseWord}"! Sebutkan kata lain berawalan huruf "${prefix.toUpperCase()}".` };
+    }
+    return {
+      status: 'wrong',
+      message: `❌ Belum tepat! Ketik kata berawalan huruf "${prefix.toUpperCase()}" (minimal 3 huruf), atau ketik .nyerah.`
+    };
   }
 
   // Standard or multi-answer (pipe separated) + alias matching
@@ -370,11 +394,14 @@ function evaluateGameInput(session, userText) {
       for (const alias of extra) expanded.add(normalizeText(alias));
     }
   }
-  if (expanded.has(input)) {
+  if (expanded.has(input) || expanded.has(rawInput)) {
     return { status: 'win', answerText: input.toUpperCase() };
   }
 
-  return { status: 'wrong' };
+  return {
+    status: 'wrong',
+    message: `❌ Jawaban belum tepat! Coba lagi ya.\n💡 Petunjuk: ${session.hint || '-'}\n(Ketik .nyerah jika menyerah)`
+  };
 }
 
 function getTruthOrDare(choice) {

@@ -5,10 +5,10 @@ const LIMIT_EXHAUSTED_TEXT = 'maaf limit kamu sudah habis, tunggu 24 jam untuk r
 
 function formatMeText(user, isOwnerFlag) {
   const uid = String(user.id || '');
-  const name = isOwnerFlag ? 'Faiz' : (user.name || 'Pengguna');
-  const uname = isOwnerFlag
-    ? '@istamina'
-    : (user.push_name ? `@${user.push_name}` : '-');
+  const name = user.name || (isOwnerFlag ? 'faiz' : 'Pengguna');
+  const uname = user.push_name
+    ? `@${user.push_name}`
+    : (isOwnerFlag ? '@istamina' : '-');
   const limitDisplay = isOwnerFlag ? 'Unlimited' : `${Number(user.limit_count ?? 100)} limit`;
   const coinDisplay = isOwnerFlag ? 'Unlimited' : `${Number(user.coin ?? 0)} coin`;
   const roleVal = isOwnerFlag ? 'OWNER' : 'MEMBER';
@@ -17,7 +17,7 @@ function formatMeText(user, isOwnerFlag) {
 
 👤 nama: ${name}
 🕸 username: ${uname}
-⚡️ID: ${uid}
+⚡ ID: ${uid}
 🔥 limit: ${limitDisplay}
 🪙 coin: ${coinDisplay}
 👑 ${roleVal}`;
@@ -25,10 +25,10 @@ function formatMeText(user, isOwnerFlag) {
 
 function getMainMenu(user, isOwnerFlag) {
   const uid = String(user.id || '');
-  const name = isOwnerFlag ? 'Faiz' : (user.name || 'Pengguna');
-  const uname = isOwnerFlag
-    ? '@istamina'
-    : (user.push_name ? `@${user.push_name}` : '-');
+  const name = user.name || (isOwnerFlag ? 'faiz' : 'Pengguna');
+  const uname = user.push_name
+    ? `@${user.push_name}`
+    : (isOwnerFlag ? '@istamina' : '-');
   const limitDisplay = isOwnerFlag ? 'Unlimited' : `${Number(user.limit_count ?? 100)} limit`;
   const coinDisplay = isOwnerFlag ? 'Unlimited' : `${Number(user.coin ?? 0)} coin`;
   const roleVal = isOwnerFlag ? 'OWNER' : 'MEMBER';
@@ -37,7 +37,7 @@ function getMainMenu(user, isOwnerFlag) {
 
 👤 nama: ${name}
 🕸 username: ${uname}
-⚡️ID: ${uid}
+⚡ ID: ${uid}
 🔥 limit: ${limitDisplay}
 🪙 coin: ${coinDisplay}
 👑 ${roleVal}
