@@ -3,27 +3,28 @@ bot dibuat oleh faiz @istamina`;
 
 const LIMIT_EXHAUSTED_TEXT = 'maaf limit kamu sudah habis, tunggu 24 jam untuk riset limit atau beli limit ke owner faiz @istamina';
 
-function formatMeText(user, isOwnerFlag, telegramCounts = {}) {
+function formatMeText(user, isOwnerFlag) {
+  const uid = String(user.id || '');
   const name = isOwnerFlag ? 'Faiz' : (user.name || 'Pengguna');
   const uname = isOwnerFlag
     ? '@istamina'
     : (user.push_name ? `@${user.push_name}` : '-');
   const limitDisplay = isOwnerFlag ? 'Unlimited' : `${Number(user.limit_count ?? 100)} limit`;
   const coinDisplay = isOwnerFlag ? 'Unlimited' : `${Number(user.coin ?? 0)} coin`;
-  const giftVal = Number(telegramCounts.gift ?? user.total_gift ?? 0);
   const roleVal = isOwnerFlag ? 'OWNER' : 'MEMBER';
 
   return `🕸️ PROFIL BOT
 
 👤 nama: ${name}
 🕸 username: ${uname}
+⚡️ID: ${uid}
 🔥 limit: ${limitDisplay}
 🪙 coin: ${coinDisplay}
-🎁 gift: ${giftVal}
 👑 ${roleVal}`;
 }
 
 function getMainMenu(user, isOwnerFlag) {
+  const uid = String(user.id || '');
   const name = isOwnerFlag ? 'Faiz' : (user.name || 'Pengguna');
   const uname = isOwnerFlag
     ? '@istamina'
@@ -36,6 +37,7 @@ function getMainMenu(user, isOwnerFlag) {
 
 👤 nama: ${name}
 🕸 username: ${uname}
+⚡️ID: ${uid}
 🔥 limit: ${limitDisplay}
 🪙 coin: ${coinDisplay}
 👑 ${roleVal}

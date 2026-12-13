@@ -156,10 +156,19 @@ async function downloadTikTok(url) {
     const data = res.data && res.data.data;
     if (data) {
       if (Array.isArray(data.images) && data.images.length > 0) {
+        const imgs = data.images.slice(0, 10);
+        if (imgs.length === 1) {
+          return {
+            success: true,
+            type: 'photo',
+            url: imgs[0],
+            title: data.title || 'TikTok Photo'
+          };
+        }
         return {
           success: true,
           type: 'photos',
-          urls: data.images.slice(0, 10),
+          urls: imgs,
           title: data.title || 'TikTok Slide'
         };
       }
@@ -204,21 +213,32 @@ async function downloadTwitterX(url) {
     const res = await http.get(`https://api.fxtwitter.com/${user}/status/${idOnly}`);
     const tweet = res.data && res.data.tweet;
     if (tweet && tweet.media && Array.isArray(tweet.media.all) && tweet.media.all.length > 0) {
-      const videos = tweet.media.all.filter(item => item.type === 'video' || item.type === 'gif');
-      if (videos.length > 0 && videos[0].url) {
-        return {
-          success: true,
-          type: 'video',
-          url: videos[0].url,
-          title: (tweet.text || 'X Video').slice(0, 120)
-        };
+      const items = tweet.media.all
+        .map(item => {
+          if ((item.type === 'video' || item.type === 'gif') && item.url) {
+            return { type: 'video', url: item.url };
+          }
+          if (item.type === 'photo' && item.url) {
+            return { type: 'photo', url: item.url };
+          }
+          return null;
+        })
+        .filter(Boolean);
+      const hasVideo = items.some(i => i.type === 'video');
+      const hasPhoto = items.some(i => i.type === 'photo');
+      const title = (tweet.text || 'X Media').slice(0, 120);
+      if (hasVideo && hasPhoto) {
+        return { success: true, type: 'mixed', items: items.slice(0, 10), title };
       }
-      const photos = tweet.media.all.filter(item => item.type === 'photo' && item.url).map(item => item.url);
-      if (photos.length > 1) {
-        return { success: true, type: 'photos', urls: photos.slice(0, 10), title: (tweet.text || 'X Photos').slice(0, 120) };
+      if (hasVideo) {
+        if (items.length === 1) return { success: true, type: 'video', url: items[0].url, title };
+        return { success: true, type: 'mixed', items: items.slice(0, 10), title };
       }
-      if (photos.length === 1) {
-        return { success: true, type: 'photo', url: photos[0], title: (tweet.text || 'X Photo').slice(0, 120) };
+      if (items.length > 1) {
+        return { success: true, type: 'photos', urls: items.map(i => i.url).slice(0, 10), title };
+      }
+      if (items.length === 1) {
+        return { success: true, type: 'photo', url: items[0].url, title };
       }
     }
   } catch (_) {}
@@ -228,38 +248,84 @@ async function downloadTwitterX(url) {
     const media = res.data && res.data.media_extended;
     if (Array.isArray(media) && media.length > 0) {
       const vid = media.find(x => (x.type === 'video' || x.type === 'gif') && x.url);
-      if (vid) {
-        return { success: true, type: 'video', url: vid.url, title: (res.data.text || 'X Video').slice(0, 120) };
-      }
       const imgs = media.filter(x => x.type === 'image' && x.url).map(x => x.url);
-      if (imgs.length > 1) return { success: true, type: 'photos', urls: imgs.slice(0, 10), title: 'X Photos' };
-      if (imgs.length === 1) return { success: true, type: 'photo', url: imgs[0], title: 'X Photo' };
+      const title = (res.data.text || 'X Media').slice(0, 120);
+      if (vid && imgs.length > 0) {
+        const items = media
+          .map(x => ((x.type === 'video' || x.type === 'gif') && x.url ? { type: 'video', url: x.url } : (x.type === 'image' && x.url ? { type: 'photo', url: x.url } : null)))
+          .filter(Boolean);
+        return { success: true, type: 'mixed', items: items.slice(0, 10), title };
+      }
+      if (vid) {
+        return { success: true, type: 'video', url: vid.url, title };
+      }
+      if (imgs.length > 1) return { success: true, type: 'photos', urls: imgs.slice(0, 10), title };
+      if (imgs.length === 1) return { success: true, type: 'photo', url: imgs[0], title };
     }
   } catch (_) {}
   return null;
 }
 
 async function downloadPinterest(url) {
-  try {
-    const res = await http.get(url, { headers: { 'User-Agent': CRAWLER_UA } });
-    const html = String(res.data || '');
-    const vidMatch = html.match(/https:\/\/v\d*\.pinimg\.com\/videos\/[^\s"'\\<>]+\.mp4/);
-    if (vidMatch && vidMatch[0]) {
-      return { success: true, type: 'video', url: vidMatch[0], title: 'Pinterest Video' };
-    }
-    const origImg = html.match(/https:\/\/i\.pinimg\.com\/originals\/[^\s"'\\<>]+\.(?:jpg|jpeg|png|webp)/i);
-    if (origImg && origImg[0]) {
-      return { success: true, type: 'photo', url: origImg[0], title: 'Pinterest Image' };
-    }
-    const ogImg = extractMetaTag(html, 'og:image');
-    if (ogImg) {
-      return { success: true, type: 'photo', url: ogImg.replace(/\/(?:236x|474x|564x|736x)\//, '/originals/'), title: 'Pinterest Image' };
-    }
-  } catch (_) {}
+  for (const ua of [CRAWLER_UA, BROWSER_UA]) {
+    try {
+      const res = await http.get(url, { headers: { 'User-Agent': ua } });
+      const html = String(res.data || '');
+      const finalUrl = res.request?.res?.responseUrl || url;
+      const pinId = (finalUrl.match(/\/pin\/(\d+)/) || [])[1] || '';
+
+      // 1. Check authoritative OG video tag on THIS pin page
+      const ogVid = extractMetaTag(html, 'og:video:secure_url') || extractMetaTag(html, 'og:video');
+      if (ogVid && /^https?:\/\//i.test(ogVid)) {
+        return { success: true, type: 'video', url: ogVid, title: extractMetaTag(html, 'og:title') || 'Pinterest Video' };
+      }
+
+      // 2. Check structured __PWS_DATA__ specifically for this pin ID (avoids matching related pins!)
+      const pwsMatch = html.match(/<script[^>]+id="__PWS_DATA__"[^>]*>([\s\S]*?)<\/script>/i);
+      if (pwsMatch && pwsMatch[1]) {
+        try {
+          const parsed = JSON.parse(pwsMatch[1]);
+          const pinsObj = parsed?.props?.initialReduxState?.pins || {};
+          const pin = (pinId && pinsObj[pinId]) || Object.values(pinsObj)[0];
+          if (pin) {
+            const vList = pin.videos?.video_list || pin.story_pin_data?.pages?.[0]?.blocks?.[0]?.video?.video_list;
+            if (vList && typeof vList === 'object') {
+              const mp4s = Object.values(vList)
+                .filter(v => v && v.url && /\.mp4/i.test(v.url))
+                .sort((a, b) => (b.width || 0) - (a.width || 0));
+              if (mp4s.length > 0) {
+                return { success: true, type: 'video', url: mp4s[0].url, title: pin.title || 'Pinterest Video' };
+              }
+            }
+            const origUrl = pin.images?.orig?.url || pin.images?.['736x']?.url;
+            if (origUrl) {
+              return { success: true, type: 'photo', url: origUrl, title: pin.title || 'Pinterest Image' };
+            }
+          }
+        } catch (_) {}
+      }
+
+      // 3. Fallback: OG image upgraded to originals
+      const ogImg = extractMetaTag(html, 'og:image');
+      if (ogImg) {
+        return {
+          success: true,
+          type: 'photo',
+          url: ogImg.replace(/\/(?:236x|474x|564x|736x)\//, '/originals/'),
+          title: extractMetaTag(html, 'og:title') || 'Pinterest Image'
+        };
+      }
+      const origImg = html.match(/https:\/\/i\.pinimg\.com\/originals\/[^\s"'\\<>]+\.(?:jpg|jpeg|png|webp)/i);
+      if (origImg && origImg[0]) {
+        return { success: true, type: 'photo', url: origImg[0], title: 'Pinterest Image' };
+      }
+    } catch (_) {}
+  }
   return null;
 }
 
 async function downloadFacebook(url) {
+  const isExplicitPhoto = /facebook\.com\/(?:photo(?:\.php)?|[^/]+\/photos\/)/i.test(url);
   for (const ua of [BROWSER_UA, CRAWLER_UA]) {
     try {
       const res = await http.get(url, {
@@ -270,9 +336,27 @@ async function downloadFacebook(url) {
         }
       });
       const html = String(res.data || '');
+      const finalUrl = res.request?.res?.responseUrl || url;
+      const photoLink = isExplicitPhoto || /facebook\.com\/(?:photo(?:\.php)?|[^/]+\/photos\/)/i.test(finalUrl);
+
+      if (photoLink) {
+        const viewerImg = html.match(/"viewer_image":\{"height":\d+,"width":\d+,"uri":"([^"]+)"/) || html.match(/"image":\{"uri":"(https:[^"]+scontent[^"]+)"/);
+        const photoUrl = unescapeJsonUrl((viewerImg && viewerImg[1]) || extractMetaTag(html, 'og:image'));
+        if (photoUrl && !photoUrl.includes('rsrc.php')) {
+          return {
+            success: true,
+            type: 'photo',
+            url: photoUrl,
+            title: extractMetaTag(html, 'og:title') || 'Facebook Photo',
+            requiresBufferUpload: true
+          };
+        }
+      }
+
+      const ogVid = extractMetaTag(html, 'og:video:secure_url') || extractMetaTag(html, 'og:video');
       const hd = html.match(/"browser_native_hd_url":"([^"]+)"/) || html.match(/"playable_url_quality_hd":"([^"]+)"/);
       const sd = html.match(/"browser_native_sd_url":"([^"]+)"/) || html.match(/"playable_url":"([^"]+)"/);
-      const vidUrl = unescapeJsonUrl((hd && hd[1]) || (sd && sd[1]) || extractMetaTag(html, 'og:video:secure_url') || extractMetaTag(html, 'og:video'));
+      const vidUrl = unescapeJsonUrl(ogVid || (hd && hd[1]) || (sd && sd[1]));
       if (vidUrl && /^https?:\/\//i.test(vidUrl)) {
         return {
           success: true,
@@ -284,7 +368,7 @@ async function downloadFacebook(url) {
       }
       const ogImg = extractMetaTag(html, 'og:image');
       if (ogImg && !ogImg.includes('rsrc.php')) {
-        return { success: true, type: 'photo', url: ogImg, title: extractMetaTag(html, 'og:title') || 'Facebook Photo' };
+        return { success: true, type: 'photo', url: ogImg, title: extractMetaTag(html, 'og:title') || 'Facebook Photo', requiresBufferUpload: true };
       }
     } catch (_) {}
   }
@@ -306,13 +390,44 @@ async function downloadInstagram(url) {
   const scMatch = resolvedUrl.match(/instagram\.com\/(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/i);
   const shortcode = scMatch ? scMatch[1] : null;
 
-  // Strategy 1: Embed page HTML
+  // Strategy 1: Embed page HTML (supports single photo, video/reel, and carousel slides)
   if (shortcode) {
     try {
       const res = await http.get(`https://www.instagram.com/p/${shortcode}/embed/captioned/`, {
         headers: { 'User-Agent': BROWSER_UA, 'Accept-Language': 'en-US,en;q=0.9' }
       });
       const html = String(res.data || '');
+
+      // Check embedded gql_data / contextJSON for carousel children first
+      const sidecarItems = [];
+      const sidecarBlock = html.match(/"edge_sidecar_to_children":\{"edges":\[([\s\S]*?)\]\}/);
+      if (sidecarBlock && sidecarBlock[1]) {
+        const nodes = sidecarBlock[1].split('"node":').slice(1);
+        for (const n of nodes) {
+          const isVid = /"is_video":true/.test(n);
+          const vUrl = n.match(/"video_url":"([^"]+)"/);
+          const dUrl = n.match(/"display_url":"([^"]+)"/);
+          if (isVid && vUrl && vUrl[1]) {
+            sidecarItems.push({ type: 'video', url: unescapeJsonUrl(decodeHtmlAttr(vUrl[1])) });
+          } else if (dUrl && dUrl[1]) {
+            sidecarItems.push({ type: 'photo', url: unescapeJsonUrl(decodeHtmlAttr(dUrl[1])) });
+          }
+        }
+      }
+      if (sidecarItems.length > 0) {
+        const allPhotos = sidecarItems.every(i => i.type === 'photo');
+        if (allPhotos && sidecarItems.length > 1) {
+          return { success: true, type: 'photos', urls: sidecarItems.map(i => i.url).slice(0, 10), title: 'Instagram Photos', requiresBufferUpload: true };
+        }
+        if (allPhotos && sidecarItems.length === 1) {
+          return { success: true, type: 'photo', url: sidecarItems[0].url, title: 'Instagram Photo', requiresBufferUpload: true };
+        }
+        if (sidecarItems.length === 1 && sidecarItems[0].type === 'video') {
+          return { success: true, type: 'video', url: sidecarItems[0].url, title: 'Instagram Video', requiresBufferUpload: true };
+        }
+        return { success: true, type: 'mixed', items: sidecarItems.slice(0, 10), title: 'Instagram Media', requiresBufferUpload: true };
+      }
+
       const vidMatch = html.match(/"video_url":"([^"]+)"/) || html.match(/<video[^>]+src="([^"]+)"/i);
       if (vidMatch && vidMatch[1]) {
         return {
@@ -360,15 +475,17 @@ async function downloadThreads(url) {
     try {
       const res = await http.get(url, { headers: { 'User-Agent': ua } });
       const html = String(res.data || '');
-      const vidMatch = html.match(/"video_versions":\[\{"type":\d+,"url":"([^"]+)"/) || html.match(/"url":"(https:[^"]+\.mp4[^"]*)"/);
       const ogVid = extractMetaTag(html, 'og:video:secure_url') || extractMetaTag(html, 'og:video');
-      const vidUrl = unescapeJsonUrl((vidMatch && vidMatch[1]) || ogVid);
-      if (vidUrl) {
-        return { success: true, type: 'video', url: vidUrl, title: 'Threads Video', requiresBufferUpload: true };
+      if (ogVid && /^https?:\/\//i.test(ogVid)) {
+        return { success: true, type: 'video', url: ogVid, title: extractMetaTag(html, 'og:title') || 'Threads Video', requiresBufferUpload: true };
       }
       const ogImg = extractMetaTag(html, 'og:image');
       if (ogImg && !ogImg.includes('rsrc.php')) {
-        return { success: true, type: 'photo', url: ogImg, title: 'Threads Photo', requiresBufferUpload: true };
+        return { success: true, type: 'photo', url: ogImg, title: extractMetaTag(html, 'og:title') || 'Threads Photo', requiresBufferUpload: true };
+      }
+      const vidMatch = html.match(/"video_versions":\[\{"type":\d+,"url":"([^"]+)"/);
+      if (vidMatch && vidMatch[1]) {
+        return { success: true, type: 'video', url: unescapeJsonUrl(vidMatch[1]), title: 'Threads Video', requiresBufferUpload: true };
       }
     } catch (_) {}
   }
@@ -479,9 +596,11 @@ async function downloadViaCustomApi(platform, url) {
       }, { headers });
       const d = res.data;
       if (d && (d.status === 'tunnel' || d.status === 'redirect') && d.url) {
+        const fname = String(d.filename || d.url || '').toLowerCase();
+        const isImg = /\.(?:jpg|jpeg|png|webp)(?:\?|$)/i.test(fname);
         return {
           success: true,
-          type: (platform === 'spotify' || platform === 'am') ? 'audio' : 'video',
+          type: (platform === 'spotify' || platform === 'am') ? 'audio' : (isImg ? 'photo' : 'video'),
           url: d.url,
           title: d.filename || `${platform.toUpperCase()} Download`
         };
@@ -491,7 +610,7 @@ async function downloadViaCustomApi(platform, url) {
   return null;
 }
 
-async function downloadUrlAsBuffer(mediaUrl, extraHeaders = {}, maxBytes = 47 * 1024 * 1024) {
+async function downloadUrlWithMeta(mediaUrl, extraHeaders = {}, maxBytes = 47 * 1024 * 1024) {
   const res = await axios.get(mediaUrl, {
     responseType: 'arraybuffer',
     timeout: 45000,
@@ -502,7 +621,17 @@ async function downloadUrlAsBuffer(mediaUrl, extraHeaders = {}, maxBytes = 47 * 
       ...extraHeaders
     }
   });
-  return Buffer.from(res.data);
+  const contentType = String(res.headers?.['content-type'] || '').toLowerCase();
+  const buffer = Buffer.from(res.data);
+  if (contentType.includes('text/html')) {
+    throw new Error('Source returned HTML instead of media');
+  }
+  return { buffer, contentType };
+}
+
+async function downloadUrlAsBuffer(mediaUrl, extraHeaders = {}, maxBytes = 47 * 1024 * 1024) {
+  const { buffer } = await downloadUrlWithMeta(mediaUrl, extraHeaders, maxBytes);
+  return buffer;
 }
 
 async function downloadMedia(platform, rawUrl) {
@@ -563,5 +692,6 @@ async function downloadMedia(platform, rawUrl) {
 
 module.exports = {
   downloadMedia,
-  downloadUrlAsBuffer
+  downloadUrlAsBuffer,
+  downloadUrlWithMeta
 };

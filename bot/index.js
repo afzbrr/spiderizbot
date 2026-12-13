@@ -80,7 +80,7 @@ const {
   getTruthOrDare
 } = require('./games');
 
-const { downloadMedia, downloadUrlAsBuffer } = require('./downloader');
+const { downloadMedia, downloadUrlAsBuffer, downloadUrlWithMeta } = require('./downloader');
 
 const DEFAULT_WM = 'SPIDERIZ BOT ON TELEGRAM @spideriz_bot';
 const GROUP_REJECT_TEXT = 'halo kak maaf permintaan masukin bot ke grup di tolak, silahkan kirim permintaan masukin bot lagi';
@@ -557,45 +557,134 @@ function parseQcArgs(rawArgs, repliedText = '') {
   return { text: clean, colorKey };
 }
 
-async function createQcSticker(text, senderName, colorKey, user) {
+async function fetchTelegramAvatarPng(ctx, userId, sizePx = 160) {
+  if (!userId) return null;
+  try {
+    let fileId = null;
+    try {
+      const photos = await ctx.telegram.getUserProfilePhotos(Number(userId), 0, 1);
+      if (photos && photos.total_count > 0 && photos.photos[0] && photos.photos[0].length > 0) {
+        const list = photos.photos[0];
+        fileId = list[list.length - 1].file_id;
+      }
+    } catch (_) {}
+
+    if (!fileId) {
+      try {
+        const chatInfo = await ctx.telegram.getChat(Number(userId));
+        if (chatInfo && chatInfo.photo) {
+          fileId = chatInfo.photo.big_file_id || chatInfo.photo.small_file_id || null;
+        }
+      } catch (_) {}
+    }
+
+    if (!fileId) return null;
+    const link = await ctx.telegram.getFileLink(fileId);
+    const res = await axios.get(link.href, { responseType: 'arraybuffer', timeout: 12000 });
+    const circleMask = Buffer.from(
+      `<svg width="${sizePx}" height="${sizePx}" xmlns="http://www.w3.org/2000/svg"><circle cx="${sizePx / 2}" cy="${sizePx / 2}" r="${sizePx / 2}" fill="#ffffff"/></svg>`
+    );
+    return await sharp(Buffer.from(res.data))
+      .resize(sizePx, sizePx, { fit: 'cover', kernel: 'lanczos3' })
+      .ensureAlpha()
+      .composite([{ input: circleMask, blend: 'dest-in' }])
+      .png()
+      .toBuffer();
+  } catch (_) {
+    return null;
+  }
+}
+
+async function createQcSticker(text, senderName, colorKey, user, avatarPngBuffer = null) {
   const palette = QC_COLORS[colorKey] || {
     bg: '#1f2c34',
     name: '#34d399',
     text: '#f8fafc',
-    time: 'rgba(248,250,252,0.6)'
+    time: 'rgba(248,250,252,0.65)'
   };
 
-  const lines = wrapTextLines(text, 24, 7);
+  const scale = 2;
+  const cleanText = String(text || '').trim();
+  const lines = cleanText.length <= 20
+    ? wrapTextLines(cleanText, 16, 6)
+    : wrapTextLines(cleanText, 20, 7);
   const cleanSender = String(senderName || 'User').slice(0, 22);
   const wib = getWibParts();
   const timeText = `${wib.hour}.${wib.minute}`;
   const initial = cleanSender.trim().charAt(0).toUpperCase() || 'U';
 
-  const maxLineLen = Math.max(...lines.map(l => l.length), 4);
-  const contentWidth = Math.max(cleanSender.length * 10.5 + 48, maxLineLen * 11.2 + 56, 175);
-  const boxWidth = Math.min(390, Math.round(contentWidth));
-  const boxHeight = Math.max(82, 58 + lines.length * 25 + 16);
+  const fontSize = lines.length <= 2 ? 32 : (lines.length <= 4 ? 28 : 24);
+  const lineStep = lines.length <= 2 ? 40 : (lines.length <= 4 ? 35 : 30);
+  const nameSize = 23;
 
-  const totalWidth = 54 + boxWidth;
-  const startX = Math.max(14, Math.floor((512 - totalWidth) / 2));
-  const boxX = startX + 54;
-  const boxY = Math.max(36, Math.floor((512 - boxHeight) / 2));
+  const avatarDia = 84;
+  const avatarGap = 14;
+  const startX = 8;
+  const boxX = startX + avatarDia + avatarGap; // 106
+
+  const maxLineLen = Math.max(...lines.map(l => l.length), 1);
+  const approxTextW = maxLineLen * (fontSize * 0.58) + 52;
+  const approxNameW = cleanSender.length * (nameSize * 0.62) + 60;
+  const boxWidth = Math.min(398, Math.max(280, Math.round(Math.max(approxTextW, approxNameW))));
+  const boxHeight = Math.min(480, Math.max(134, 72 + lines.length * lineStep + 28));
+
+  const padY = 14;
+  const finalW = 512;
+  const finalH = Math.min(512, boxHeight + padY * 2);
+  const W = finalW * scale;
+  const H = finalH * scale;
+
+  const boxY = Math.max(8, Math.floor((finalH - boxHeight) / 2));
+  const avatarX = startX;
+  const avatarY = boxY;
 
   const textTags = lines
-    .map((line, i) => `<text x="${boxX + 16}" y="${boxY + 56 + i * 25}" font-family="Helvetica Neue, Arial, sans-serif" font-size="20" fill="${palette.text}">${escapeXml(line)}</text>`)
+    .map((line, i) => `<text x="${(boxX + 22) * scale}" y="${(boxY + 78 + i * lineStep) * scale}" font-family="Noto Sans, Liberation Sans, Helvetica Neue, Arial, sans-serif" font-size="${fontSize * scale}" fill="${palette.text}">${escapeXml(line)}</text>`)
     .join('');
 
-  const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">
-    <circle cx="${startX + 22}" cy="${boxY + 22}" r="22" fill="#0ea5e9"/>
-    <text x="${startX + 22}" y="${boxY + 29}" text-anchor="middle" font-family="Helvetica Neue, Arial, sans-serif" font-weight="700" font-size="20" fill="#ffffff">${escapeXml(initial)}</text>
-    <polygon points="${boxX - 9},${boxY + 12} ${boxX + 4},${boxY + 12} ${boxX + 4},${boxY + 26}" fill="${palette.bg}"/>
-    <rect x="${boxX}" y="${boxY}" width="${boxWidth}" height="${boxHeight}" rx="14" fill="${palette.bg}"/>
-    <text x="${boxX + 16}" y="${boxY + 28}" font-family="Helvetica Neue, Arial, sans-serif" font-weight="700" font-size="16" fill="${palette.name}">${escapeXml(cleanSender)}</text>
+  const fallbackAvatarSvg = avatarPngBuffer
+    ? ''
+    : `<circle cx="${(avatarX + avatarDia / 2) * scale}" cy="${(avatarY + avatarDia / 2) * scale}" r="${(avatarDia / 2) * scale}" fill="#0ea5e9"/>
+       <text x="${(avatarX + avatarDia / 2) * scale}" y="${(avatarY + avatarDia / 2 + 12) * scale}" text-anchor="middle" font-family="Noto Sans, Liberation Sans, Arial, sans-serif" font-weight="700" font-size="${36 * scale}" fill="#ffffff">${escapeXml(initial)}</text>`;
+
+  const svg = `<svg width="${W}" height="${H}" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <filter id="qcShadow" x="-12%" y="-12%" width="124%" height="124%">
+        <feDropShadow dx="0" dy="${4 * scale}" stdDeviation="${5 * scale}" flood-color="#000000" flood-opacity="0.32"/>
+      </filter>
+    </defs>
+    ${fallbackAvatarSvg}
+    <g filter="url(#qcShadow)">
+      <polygon points="${(boxX - 13) * scale},${(boxY + 14) * scale} ${(boxX + 6) * scale},${(boxY + 14) * scale} ${(boxX + 6) * scale},${(boxY + 36) * scale}" fill="${palette.bg}"/>
+      <rect x="${boxX * scale}" y="${boxY * scale}" width="${boxWidth * scale}" height="${boxHeight * scale}" rx="${22 * scale}" fill="${palette.bg}"/>
+    </g>
+    <text x="${(boxX + 22) * scale}" y="${(boxY + 40) * scale}" font-family="Noto Sans, Liberation Sans, Helvetica Neue, Arial, sans-serif" font-weight="700" font-size="${nameSize * scale}" fill="${palette.name}">${escapeXml(cleanSender)}</text>
     ${textTags}
-    <text x="${boxX + boxWidth - 14}" y="${boxY + boxHeight - 10}" text-anchor="end" font-family="Helvetica Neue, Arial, sans-serif" font-size="12" fill="${palette.time}">${escapeXml(timeText)}</text>
+    <text x="${(boxX + boxWidth - 18) * scale}" y="${(boxY + boxHeight - 13) * scale}" text-anchor="end" font-family="Noto Sans, Liberation Sans, Helvetica Neue, Arial, sans-serif" font-size="${16 * scale}" fill="${palette.time}">${escapeXml(timeText)}</text>
   </svg>`;
 
-  const rawWebp = await sharp(Buffer.from(svg)).webp({ quality: 92 }).toBuffer();
+  let pipeline = sharp(Buffer.from(svg)).png();
+  if (avatarPngBuffer) {
+    const sizedAvatar = await sharp(avatarPngBuffer)
+      .resize(avatarDia * scale, avatarDia * scale, { fit: 'cover', kernel: 'lanczos3' })
+      .png()
+      .toBuffer();
+    const baseBuf = await pipeline.toBuffer();
+    pipeline = sharp(baseBuf).composite([{
+      input: sizedAvatar,
+      left: Math.round(avatarX * scale),
+      top: Math.round(avatarY * scale)
+    }]);
+  }
+
+  const downscaled = sharp(await pipeline.png().toBuffer())
+    .resize(finalW, finalH, { fit: 'fill', kernel: 'lanczos3' })
+    .sharpen({ sigma: 0.4, m1: 0.3, m2: 1.1 });
+
+  let rawWebp = await downscaled.clone().webp({ lossless: true }).toBuffer();
+  if (rawWebp.length > 495 * 1024) {
+    rawWebp = await downscaled.webp({ nearLossless: true, quality: 94 }).toBuffer();
+  }
   return applyStickerWatermark(rawWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
 }
 
@@ -1975,7 +2064,6 @@ if (bot) {
 
       // --- .me ---
       if (cmd === 'me') {
-        let giftCount = 0;
         let bestPhotoId = null;
 
         try {
@@ -1985,24 +2073,7 @@ if (bot) {
           }
         } catch (_) {}
 
-        try {
-          const ownedGifts = await ctx.telegram.callApi('getUserGifts', {
-            user_id: Number(ctx.from.id),
-            limit: 100
-          });
-          if (ownedGifts && typeof ownedGifts.total_count === 'number') {
-            giftCount = ownedGifts.total_count;
-          } else if (ownedGifts && Array.isArray(ownedGifts.gifts)) {
-            giftCount = ownedGifts.gifts.length;
-          }
-        } catch (err) {
-          console.error(`[${formatWib()}] getUserGifts error for ${ctx.from.id}:`, err.message);
-        }
-
-        db.prepare('UPDATE users SET total_postingan = 0, total_gift = ? WHERE id = ?')
-          .run(giftCount, String(ctx.from.id));
-
-        const caption = formatMeText(freshUser, isOwner(ctx), { gift: giftCount });
+        const caption = formatMeText(freshUser, isOwner(ctx));
 
         if (bestPhotoId) {
           try {
@@ -2300,55 +2371,49 @@ if (bot) {
         }
 
         try {
-          if (result.type === 'photos' && Array.isArray(result.urls)) {
-            for (const photoUrl of result.urls.slice(0, 10)) {
+          const sendSingleByMeta = async (mediaUrl, hintType, titleText, extraHeaders, forceBuffer) => {
+            const caption = hintType === 'video' ? `${titleText || ''}\n\nSPIDERIZ BOT`.trim() : (titleText || '');
+            if (!forceBuffer) {
               try {
-                await ctx.replyWithPhoto(photoUrl);
-              } catch (_) {
-                const buf = await downloadUrlAsBuffer(photoUrl, result.headers, 15 * 1024 * 1024);
-                await ctx.replyWithPhoto({ source: buf, filename: 'photo.jpg' });
-              }
+                if (hintType === 'photo') return await ctx.replyWithPhoto(mediaUrl, { caption });
+                if (hintType === 'audio') return await ctx.replyWithAudio(mediaUrl, { title: titleText || 'SPIDERIZ Audio' });
+                return await ctx.replyWithVideo(mediaUrl, { caption, supports_streaming: true });
+              } catch (_) {}
+            }
+            const { buffer, contentType } = await downloadUrlWithMeta(mediaUrl, extraHeaders, 48 * 1024 * 1024);
+            const actualType = contentType.startsWith('image/')
+              ? 'photo'
+              : (contentType.startsWith('audio/') ? 'audio' : (contentType.startsWith('video/') ? 'video' : hintType));
+            if (actualType === 'photo') {
+              return await ctx.replyWithPhoto({ source: buffer, filename: 'photo.jpg' }, { caption: titleText || '' });
+            }
+            if (actualType === 'audio') {
+              return await ctx.replyWithAudio({ source: buffer, filename: 'audio.m4a' }, { title: titleText || 'SPIDERIZ Audio' });
+            }
+            return await ctx.replyWithVideo({ source: buffer, filename: 'video.mp4' }, { caption: `${titleText || ''}\n\nSPIDERIZ BOT`.trim(), supports_streaming: true });
+          };
+
+          if (result.type === 'mixed' && Array.isArray(result.items)) {
+            for (const item of result.items.slice(0, 10)) {
+              await sendSingleByMeta(item.url, item.type, item.type === 'video' ? result.title : '', result.headers, Boolean(result.requiresBufferUpload));
             }
             return;
           }
 
-          if (result.type === 'photo') {
-            if (result.requiresBufferUpload) {
-              const buf = await downloadUrlAsBuffer(result.url, result.headers, 15 * 1024 * 1024);
-              return await ctx.replyWithPhoto({ source: buf, filename: 'photo.jpg' }, { caption: result.title || '' });
+          if (result.type === 'photos' && Array.isArray(result.urls)) {
+            for (const photoUrl of result.urls.slice(0, 10)) {
+              await sendSingleByMeta(photoUrl, 'photo', '', result.headers, Boolean(result.requiresBufferUpload));
             }
-            try {
-              return await ctx.replyWithPhoto(result.url, { caption: result.title || '' });
-            } catch (_) {
-              const buf = await downloadUrlAsBuffer(result.url, result.headers, 15 * 1024 * 1024);
-              return await ctx.replyWithPhoto({ source: buf, filename: 'photo.jpg' }, { caption: result.title || '' });
-            }
+            return;
           }
 
-          if (result.type === 'audio') {
-            if (result.requiresBufferUpload) {
-              const buf = await downloadUrlAsBuffer(result.url, result.headers, 45 * 1024 * 1024);
-              return await ctx.replyWithAudio({ source: buf, filename: 'audio.m4a' }, { title: result.title || 'SPIDERIZ Audio' });
-            }
-            try {
-              return await ctx.replyWithAudio(result.url, { title: result.title || 'SPIDERIZ Audio' });
-            } catch (_) {
-              const buf = await downloadUrlAsBuffer(result.url, result.headers, 45 * 1024 * 1024);
-              return await ctx.replyWithAudio({ source: buf, filename: 'audio.mp3' }, { title: result.title || 'SPIDERIZ Audio' });
-            }
-          }
-
-          const caption = `${result.title || ''}\n\nSPIDERIZ BOT`.trim();
-          if (result.requiresBufferUpload) {
-            const buf = await downloadUrlAsBuffer(result.url, result.headers, 48 * 1024 * 1024);
-            return await ctx.replyWithVideo({ source: buf, filename: 'video.mp4' }, { caption, supports_streaming: true });
-          }
-          try {
-            return await ctx.replyWithVideo(result.url, { caption, supports_streaming: true });
-          } catch (_) {
-            const buf = await downloadUrlAsBuffer(result.url, result.headers, 48 * 1024 * 1024);
-            return await ctx.replyWithVideo({ source: buf, filename: 'video.mp4' }, { caption, supports_streaming: true });
-          }
+          return await sendSingleByMeta(
+            result.url,
+            result.type,
+            result.title,
+            result.headers,
+            Boolean(result.requiresBufferUpload)
+          );
         } catch (sendErr) {
           console.error(`[${formatWib()}] downloader send error (${cmd}):`, sendErr.message);
           addLimit(ctx.from.id, 1);
@@ -2565,10 +2630,12 @@ if (bot) {
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         try {
+          const targetUserId = replyMsg && replyMsg.from ? replyMsg.from.id : ctx.from.id;
           const sender = replyMsg && replyMsg.from
             ? displayNameWithOwner(getUser(replyMsg.from.id, replyMsg.from))
             : displayNameWithOwner(freshUser);
-          const webp = await createQcSticker(parsed.text, sender, parsed.colorKey, freshUser);
+          const avatarPng = await fetchTelegramAvatarPng(ctx, targetUserId, 160);
+          const webp = await createQcSticker(parsed.text, sender, parsed.colorKey, freshUser, avatarPng);
           return ctx.replyWithSticker({ source: webp });
         } catch (err) {
           addLimit(ctx.from.id, 1);
