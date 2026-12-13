@@ -144,7 +144,7 @@ const MENU_FUN = `MENU FUN
 const MENU_STIKER = `MENU STIKER
 .brat
 .bratvid
-.qc (teks) (warna)
+.qc (warna) (teks)
 .stikerteksip (teks / reply chat)
 .stikerteksip2 (teks / reply chat)
 .emojimix

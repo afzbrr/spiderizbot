@@ -496,34 +496,64 @@ async function createTtpSticker(text, user, animated = false) {
   return { buffer: wmWebp, filename: 'ttp.webp' };
 }
 
-// Compact WhatsApp-style .qc bubble with color selector
+// Compact WhatsApp-style .qc bubble with bilingual (EN/ID) color selector
 const QC_COLORS = {
   biru: { bg: '#1d4ed8', name: '#bfdbfe', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
   blue: { bg: '#1d4ed8', name: '#bfdbfe', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
   birumuda: { bg: '#0284c7', name: '#e0f2fe', text: '#ffffff', time: 'rgba(255,255,255,0.75)' },
+  lightblue: { bg: '#0284c7', name: '#e0f2fe', text: '#ffffff', time: 'rgba(255,255,255,0.75)' },
+  sky: { bg: '#0284c7', name: '#e0f2fe', text: '#ffffff', time: 'rgba(255,255,255,0.75)' },
+  langit: { bg: '#0284c7', name: '#e0f2fe', text: '#ffffff', time: 'rgba(255,255,255,0.75)' },
+  birutua: { bg: '#1e3a8a', name: '#bfdbfe', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
+  darkblue: { bg: '#1e3a8a', name: '#bfdbfe', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
+  navy: { bg: '#1e3a8a', name: '#bfdbfe', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
   merah: { bg: '#dc2626', name: '#fecaca', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
   red: { bg: '#dc2626', name: '#fecaca', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
+  merahtua: { bg: '#991b1b', name: '#fecaca', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
+  darkred: { bg: '#991b1b', name: '#fecaca', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
+  maroon: { bg: '#991b1b', name: '#fecaca', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
   hijau: { bg: '#15803d', name: '#bbf7d0', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
+  ijo: { bg: '#15803d', name: '#bbf7d0', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
   green: { bg: '#15803d', name: '#bbf7d0', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
+  hijaumuda: { bg: '#16a34a', name: '#dcfce7', text: '#ffffff', time: 'rgba(255,255,255,0.75)' },
+  ijomuda: { bg: '#16a34a', name: '#dcfce7', text: '#ffffff', time: 'rgba(255,255,255,0.75)' },
+  lightgreen: { bg: '#16a34a', name: '#dcfce7', text: '#ffffff', time: 'rgba(255,255,255,0.75)' },
+  mint: { bg: '#10b981', name: '#d1fae5', text: '#ffffff', time: 'rgba(255,255,255,0.75)' },
+  hijautua: { bg: '#14532d', name: '#bbf7d0', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
+  darkgreen: { bg: '#14532d', name: '#bbf7d0', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
   kuning: { bg: '#facc15', name: '#713f12', text: '#111827', time: 'rgba(17,24,39,0.65)' },
   yellow: { bg: '#facc15', name: '#713f12', text: '#111827', time: 'rgba(17,24,39,0.65)' },
+  emas: { bg: '#eab308', name: '#422006', text: '#111827', time: 'rgba(17,24,39,0.65)' },
+  gold: { bg: '#eab308', name: '#422006', text: '#111827', time: 'rgba(17,24,39,0.65)' },
   pink: { bg: '#db2777', name: '#fbcfe8', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
   merahmuda: { bg: '#db2777', name: '#fbcfe8', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
+  rose: { bg: '#e11d48', name: '#ffe4e6', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
   ungu: { bg: '#7c3aed', name: '#ddd6fe', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
   purple: { bg: '#7c3aed', name: '#ddd6fe', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
+  violet: { bg: '#7c3aed', name: '#ddd6fe', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
+  lavender: { bg: '#8b5cf6', name: '#ede9fe', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
   oren: { bg: '#ea580c', name: '#fed7aa', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
+  oranye: { bg: '#ea580c', name: '#fed7aa', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
+  jingga: { bg: '#ea580c', name: '#fed7aa', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
   orange: { bg: '#ea580c', name: '#fed7aa', text: '#ffffff', time: 'rgba(255,255,255,0.72)' },
+  dark: { bg: '#18181b', name: '#38bdf8', text: '#f4f4f5', time: 'rgba(244,244,245,0.65)' },
+  gelap: { bg: '#18181b', name: '#38bdf8', text: '#f4f4f5', time: 'rgba(244,244,245,0.65)' },
   hitam: { bg: '#18181b', name: '#38bdf8', text: '#f4f4f5', time: 'rgba(244,244,245,0.65)' },
   black: { bg: '#18181b', name: '#38bdf8', text: '#f4f4f5', time: 'rgba(244,244,245,0.65)' },
   putih: { bg: '#ffffff', name: '#0284c7', text: '#111827', time: 'rgba(17,24,39,0.55)' },
   white: { bg: '#ffffff', name: '#0284c7', text: '#111827', time: 'rgba(17,24,39,0.55)' },
   abu: { bg: '#374151', name: '#93c5fd', text: '#f9fafb', time: 'rgba(249,250,251,0.65)' },
+  abuabu: { bg: '#374151', name: '#93c5fd', text: '#f9fafb', time: 'rgba(249,250,251,0.65)' },
   gray: { bg: '#374151', name: '#93c5fd', text: '#f9fafb', time: 'rgba(249,250,251,0.65)' },
   grey: { bg: '#374151', name: '#93c5fd', text: '#f9fafb', time: 'rgba(249,250,251,0.65)' },
   coklat: { bg: '#78350f', name: '#fde68a', text: '#ffffff', time: 'rgba(255,255,255,0.7)' },
+  cokelat: { bg: '#78350f', name: '#fde68a', text: '#ffffff', time: 'rgba(255,255,255,0.7)' },
   brown: { bg: '#78350f', name: '#fde68a', text: '#ffffff', time: 'rgba(255,255,255,0.7)' },
   tosca: { bg: '#0d9488', name: '#ccfbf1', text: '#ffffff', time: 'rgba(255,255,255,0.75)' },
-  cyan: { bg: '#0d9488', name: '#ccfbf1', text: '#ffffff', time: 'rgba(255,255,255,0.75)' }
+  toska: { bg: '#0d9488', name: '#ccfbf1', text: '#ffffff', time: 'rgba(255,255,255,0.75)' },
+  teal: { bg: '#0d9488', name: '#ccfbf1', text: '#ffffff', time: 'rgba(255,255,255,0.75)' },
+  aqua: { bg: '#0891b2', name: '#cffafe', text: '#ffffff', time: 'rgba(255,255,255,0.75)' },
+  cyan: { bg: '#0891b2', name: '#cffafe', text: '#ffffff', time: 'rgba(255,255,255,0.75)' }
 };
 
 function parseQcArgs(rawArgs, repliedText = '') {
@@ -536,23 +566,44 @@ function parseQcArgs(rawArgs, repliedText = '') {
 
   let colorKey = null;
 
-  // Check trailing parenthesized color like: "(halo) (biru)" or "halo (biru)"
-  const parenMatch = clean.match(/\(([a-zA-Z]+)\)\s*$/);
-  if (parenMatch) {
-    const candidate = parenMatch[1].toLowerCase();
+  // 1. Check leading parenthesized color: "(dark) halo" or "(biru)"
+  const leadParenMatch = clean.match(/^\(([a-zA-Z\s-]+)\)(?:\s+([\s\S]+))?$/);
+  if (leadParenMatch) {
+    const candidate = leadParenMatch[1].replace(/[\s-]+/g, '').toLowerCase();
     if (QC_COLORS[candidate]) {
       colorKey = candidate;
-      clean = clean.slice(0, parenMatch.index).trim();
+      clean = (leadParenMatch[2] || '').trim();
     }
   }
 
-  // Check trailing plain word color like: "halo biru"
+  // 2. Check leading 2-word or 1-word color: ".qc biru muda halo" or ".qc dark halo" or ".qc putih"
   if (!colorKey && clean) {
     const tokens = clean.split(/\s+/);
-    const lastToken = tokens[tokens.length - 1].replace(/[()]/g, '').toLowerCase();
-    if (QC_COLORS[lastToken]) {
-      colorKey = lastToken;
-      clean = tokens.slice(0, -1).join(' ').trim();
+    if (tokens.length >= 2) {
+      const twoWord = (tokens[0] + tokens[1]).replace(/[^a-zA-Z]/g, '').toLowerCase();
+      if (QC_COLORS[twoWord]) {
+        colorKey = twoWord;
+        clean = tokens.slice(2).join(' ').trim();
+      }
+    }
+    if (!colorKey) {
+      const firstToken = tokens[0].replace(/[()]/g, '').toLowerCase();
+      if (QC_COLORS[firstToken]) {
+        colorKey = firstToken;
+        clean = tokens.slice(1).join(' ').trim();
+      }
+    }
+  }
+
+  // 3. Backward-compatible fallback: trailing parenthesized color like "halo (biru)"
+  if (!colorKey && clean) {
+    const trailParen = clean.match(/\(([a-zA-Z\s-]+)\)\s*$/);
+    if (trailParen) {
+      const candidate = trailParen[1].replace(/[\s-]+/g, '').toLowerCase();
+      if (QC_COLORS[candidate]) {
+        colorKey = candidate;
+        clean = clean.slice(0, trailParen.index).trim();
+      }
     }
   }
 
@@ -1362,34 +1413,58 @@ async function ensureGroupReady(ctx) {
   return { ok: false, group: grp, status: reqRow ? reqRow.status : 'unapproved' };
 }
 
-async function findGroupTargetUser(ctx, argText = '') {
+async function findGroupTargetUser(ctx, argText = '', options = {}) {
   if (ctx.message && ctx.message.reply_to_message && ctx.message.reply_to_message.from) {
     const u = ctx.message.reply_to_message.from;
     return getUser(u.id, u);
   }
+
+  const resolveByUsername = async (rawUname) => {
+    const uname = String(rawUname || '').replace(/^@+/, '').trim().toLowerCase();
+    if (!uname) return null;
+    const row = db.prepare('SELECT * FROM users WHERE LOWER(push_name) = ?').get(uname);
+    if (row) return row;
+    const gm = db.prepare('SELECT * FROM group_members WHERE LOWER(username) = ? ORDER BY last_seen DESC LIMIT 1').get(uname);
+    if (gm) return getUser(gm.user_id, { name: gm.name, username: gm.username });
+    try {
+      const chatInfo = await ctx.telegram.getChat(`@${uname}`);
+      if (chatInfo && chatInfo.id && (!chatInfo.type || chatInfo.type === 'private')) {
+        return getUser(chatInfo.id, {
+          first_name: chatInfo.first_name || '',
+          last_name: chatInfo.last_name || '',
+          username: chatInfo.username || uname
+        });
+      }
+    } catch (_) {}
+    if (options.allowUsernameFallback) {
+      return { id: `@${uname}`, name: `@${uname}`, push_name: uname, is_username_only: true };
+    }
+    return null;
+  };
+
   const entities = ctx.message && ctx.message.entities ? ctx.message.entities : [];
   for (const ent of entities) {
     if (ent.type === 'text_mention' && ent.user) {
       return getUser(ent.user.id, ent.user);
     }
-    if (ent.type === 'mention') {
-      const uname = ctx.message.text.slice(ent.offset + 1, ent.offset + ent.length).toLowerCase();
-      const row = db.prepare('SELECT * FROM users WHERE LOWER(push_name) = ?').get(uname);
-      if (row) return row;
-      const gm = db.prepare('SELECT * FROM group_members WHERE LOWER(username) = ? ORDER BY last_seen DESC LIMIT 1').get(uname);
-      if (gm) return getUser(gm.user_id, { name: gm.name, username: gm.username });
+    if (ent.type === 'mention' && ctx.message && ctx.message.text) {
+      const uname = ctx.message.text.slice(ent.offset + 1, ent.offset + ent.length);
+      const found = await resolveByUsername(uname);
+      if (found) return found;
     }
   }
   const tokens = String(argText || '').trim().split(/\s+/);
   for (const tok of tokens) {
     const clean = tok.replace(/^@/, '').trim().toLowerCase();
     if (!clean) continue;
-    const byId = db.prepare('SELECT * FROM users WHERE id = ?').get(clean);
-    if (byId) return byId;
-    const byUsername = db.prepare('SELECT * FROM users WHERE LOWER(push_name) = ?').get(clean);
-    if (byUsername) return byUsername;
-    const gm = db.prepare('SELECT * FROM group_members WHERE LOWER(username) = ? ORDER BY last_seen DESC LIMIT 1').get(clean);
-    if (gm) return getUser(gm.user_id, { name: gm.name, username: gm.username });
+    if (/^\d+$/.test(clean)) {
+      const byId = db.prepare('SELECT * FROM users WHERE id = ?').get(clean);
+      if (byId) return byId;
+    }
+    const found = await resolveByUsername(clean);
+    if (found) return found;
+    const byName = db.prepare('SELECT * FROM users WHERE LOWER(name) = ? LIMIT 1').get(clean);
+    if (byName) return byName;
   }
   return null;
 }
@@ -1805,17 +1880,24 @@ if (bot) {
         return ctx.reply(LIMIT_EXHAUSTED_TEXT);
       }
       const user = getUser(ctx.from.id, ctx.from);
-      addCoin(ctx.from.id, 1);
-      const photos = ctx.message.photo;
-      const largest = photos[photos.length - 1];
-      const fileLink = await ctx.telegram.getFileLink(largest.file_id);
-      const imgRes = await axios.get(fileLink.href, { responseType: 'arraybuffer' });
-      const webp = await sharp(Buffer.from(imgRes.data))
-        .resize(512, 512, { fit: 'inside' })
-        .webp({ quality: 90 })
-        .toBuffer();
-      const wmWebp = await applyStickerWatermark(webp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
-      return ctx.replyWithSticker({ source: wmWebp });
+      try {
+        const photos = ctx.message.photo;
+        const largest = photos[photos.length - 1];
+        const wmWebp = await withHeavyLock(async () => {
+          const fileLink = await ctx.telegram.getFileLink(largest.file_id);
+          const imgRes = await axios.get(fileLink.href, { responseType: 'arraybuffer', timeout: 15000 });
+          const webp = await sharp(Buffer.from(imgRes.data))
+            .resize(512, 512, { fit: 'inside' })
+            .webp({ quality: 90 })
+            .toBuffer();
+          return applyStickerWatermark(webp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
+        });
+        addCoin(ctx.from.id, 1);
+        return ctx.replyWithSticker({ source: wmWebp });
+      } catch (_) {
+        addLimit(ctx.from.id, 1);
+        return ctx.reply('Gagal membuat stiker dari foto ini. (Limit dikembalikan)');
+      }
     }
 
     // Automatic QRIS Payment Verification (no need to DM Owner Faiz)
@@ -2673,16 +2755,19 @@ if (bot) {
         }
         try {
           const fileId = photo ? photo.file_id : sticker.file_id;
-          const fileLink = await ctx.telegram.getFileLink(fileId);
-          const res = await axios.get(fileLink.href, { responseType: 'arraybuffer' });
-          const webp = await sharp(Buffer.from(res.data))
-            .resize(512, 512, { fit: 'inside' })
-            .webp({ quality: 90 })
-            .toBuffer();
-          const wmWebp = await applyStickerWatermark(webp, freshUser.wm_pack || DEFAULT_WM, freshUser.wm_author || 'faiz @istamina');
+          const wmWebp = await withHeavyLock(async () => {
+            const fileLink = await ctx.telegram.getFileLink(fileId);
+            const res = await axios.get(fileLink.href, { responseType: 'arraybuffer', timeout: 15000 });
+            const webp = await sharp(Buffer.from(res.data))
+              .resize(512, 512, { fit: 'inside' })
+              .webp({ quality: 90 })
+              .toBuffer();
+            return applyStickerWatermark(webp, freshUser.wm_pack || DEFAULT_WM, freshUser.wm_author || 'faiz @istamina');
+          });
           return ctx.replyWithSticker({ source: wmWebp });
         } catch (_) {
-          return ctx.reply('Gagal membuat stiker.');
+          addLimit(ctx.from.id, 1);
+          return ctx.reply('Gagal membuat stiker. (Limit dikembalikan)');
         }
       }
 
@@ -2768,7 +2853,9 @@ if (bot) {
         const repliedText = replyMsg ? (replyMsg.text || replyMsg.caption || '') : '';
         const parsed = parseQcArgs(argsText, repliedText);
         if (!parsed.text) {
-          return ctx.reply('Contoh: .qc halo semua biru\nAtau reply chat dengan: .qc biru');
+          return ctx.reply(
+            'Contoh: .qc dark halo semua\nWarna (EN/ID): dark/hitam, white/putih, blue/biru, red/merah, green/hijau, yellow/kuning, pink, purple/ungu, orange/oren, gray/abu, brown/coklat, cyan/tosca\nAtau reply chat dengan: .qc biru'
+          );
         }
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
@@ -3231,15 +3318,38 @@ if (bot) {
 
       if (cmd === 'couplegc') {
         if (!isGroupChat(ctx)) return ctx.reply('Perintah ini hanya bisa dipakai di dalam grup.');
-        const target = await findGroupTargetUser(ctx, argsText);
-        if (!target) return ctx.reply('Reply pesan pasanganmu atau tag @username untuk daftar couple grup!');
-        if (String(target.id) === String(ctx.from.id)) return ctx.reply('Tidak bisa couple sama diri sendiri!');
+        const target = await findGroupTargetUser(ctx, argsText, { allowUsernameFallback: true });
+        if (!target) {
+          return ctx.reply('Tag pasanganmu atau reply pesannya!\nContoh: .couplegc @pasangan');
+        }
+        const myUname = String(ctx.from.username || '').toLowerCase();
+        const targetUname = String(target.push_name || '').replace(/^@+/, '').toLowerCase();
+        if (String(target.id) === String(ctx.from.id) || (myUname && targetUname && myUname === targetUname)) {
+          return ctx.reply('Waduh jomblo amat, masa couple sama diri sendiri? Tag orang lain dong!');
+        }
         const wibDate = getWibParts().ddmmyyyy;
+        const senderLabel = displayNameWithOwner(freshUser);
+        const targetLabel = target.is_username_only ? `@${targetUname}` : displayNameWithOwner(target);
         db.prepare(`
           INSERT OR REPLACE INTO couples (group_id, user1_id, user1_name, user2_id, user2_name, date_wib, created_at)
           VALUES (?, ?, ?, ?, ?, ?, ?)
-        `).run(String(ctx.chat.id), String(ctx.from.id), displayNameWithOwner(freshUser), String(target.id), displayNameWithOwner(target), wibDate, Date.now());
-        return ctx.reply(`💑 Resmi! ${displayNameWithOwner(freshUser)} ❤️ ${displayNameWithOwner(target)} tercatat sebagai couple grup hari ini (${wibDate} WIB)!`);
+        `).run(String(ctx.chat.id), String(ctx.from.id), senderLabel, String(target.id), targetLabel, wibDate, Date.now());
+
+        const senderTag = `<a href="tg://user?id=${ctx.from.id}">${escapeHtml(senderLabel)}</a>`;
+        const targetTag = target.is_username_only
+          ? escapeHtml(targetLabel)
+          : `<a href="tg://user?id=${target.id}">${escapeHtml(targetLabel)}</a>`;
+        const vibes = [
+          'Ciyeee resmi jadi couple grup! Jangan lupa traktir gorengan member lain ya!',
+          'Sah! Semoga langgeng sampai HP keburu lowbat bareng!',
+          'Resmi jadian di grup! Yang jomblo dilarang iri, cukup nonton aja.',
+          'Fix couple paling gemoy di grup hari ini! Awas baper beneran.'
+        ];
+        const vibe = vibes[Math.floor(Math.random() * vibes.length)];
+        return ctx.reply(
+          `💑 RESMI COUPLE GRUP!\n\n${senderTag} ❤️ ${targetTag}\n📅 Tanggal: ${wibDate} WIB\n💬 ${vibe}`,
+          { parse_mode: 'HTML' }
+        );
       }
 
       if (cmd === 'listcouplegc') {
@@ -3250,38 +3360,99 @@ if (bot) {
         return ctx.reply(`💑 LIST COUPLE GRUP\n\n${lines.join('\n')}`);
       }
 
+      const pickFunRandom = (key, list) => {
+        if (!Array.isArray(list) || list.length === 0) return '';
+        if (list.length === 1) return list[0];
+        if (!global.__funLastPick) global.__funLastPick = new Map();
+        const cacheKey = `${ctx.chat.id}:${key}`;
+        const prevIdx = global.__funLastPick.get(cacheKey);
+        let idx = Math.floor(Math.random() * list.length);
+        if (idx === prevIdx) {
+          idx = (idx + 1 + Math.floor(Math.random() * (list.length - 1))) % list.length;
+        }
+        if (global.__funLastPick.size > 4000) global.__funLastPick.clear();
+        global.__funLastPick.set(cacheKey, idx);
+        return list[idx];
+      };
+
       if (cmd === 'cekkhodam') {
         const nama = argsText || displayNameWithOwner(freshUser);
         const khodams = [
           'Macan Putih Salto', 'Tuyul S3 Manajemen', 'Naga Indosiar', 'Kucing Oren Pemalas',
           'Pocong Naik Skuter', 'Kulkas 2 Pintu', 'Rawa Rontek Santuy', 'Garuda Keseleo',
-          'Kura-kura Ninja', 'Babi Ngepet Crypto', 'Bakso Urat Terbang', 'Sapu Lidi Sakti'
+          'Kura-kura Ninja', 'Babi Ngepet Crypto', 'Bakso Urat Terbang', 'Sapu Lidi Sakti',
+          'Kuntilanak Goyang Pargoy', 'Genderuwo Overthinking', 'Kambing Salto Kayang'
         ];
-        const chosen = khodams[Math.floor(Math.random() * khodams.length)];
+        const chosen = pickFunRandom('khodam', khodams);
         return ctx.reply(`🔮 CEK KHODAM\nNama: ${nama}\nKhodam: ${chosen}`);
       }
 
       if (cmd === 'santet') {
-        const target = argsText || 'Si Dia';
+        const replyMsg = ctx.message.reply_to_message;
+        const target = argsText ||
+          (replyMsg && replyMsg.from ? displayNameWithOwner(getUser(replyMsg.from.id, replyMsg.from)) : 'Si Dia');
         const effects = [
-          'sinyal WiFi hilang pas lagi war game',
-          'saldo e-wallet kepotong beli gorengan gaib',
-          'baterai HP drop dari 80% langsung 2%',
-          'tidur ngoroknya bunyi knalpot brong',
-          'ketipu link typo pas lagi buru-buru'
+          'sinyal WiFi hilang pas lagi war game dan tinggal 1 hit terakhir',
+          'saldo e-wallet kepotong Rp500 terus buat beli gorengan gaib',
+          'baterai HP drop dari 85% langsung 1% pas lagi chatan sama gebetan',
+          'tidur ngoroknya bunyi knalpot brong jam 2 pagi',
+          'ketipu link typo pas lagi buru-buru checkout promo',
+          'lagi ngetik panjang lebar eh kepencet back dan ilang semua',
+          'udah dandan rapi taunya acara di-cancel lewat grup chat',
+          'beli es teh manis pas nyampe rumah isinya tinggal es batu doang',
+          'HP ke-silent pas orang tua nelpon 15 kali berturut-turut',
+          'salah kirim stiker kocak ke grup keluarga besar',
+          'makan mie kuah eh bumbunya lupa dibuka pas udah dituang air',
+          'kaki kelingking kepentok ujung lemari dua kali dalam sehari',
+          'kuota sekarat pas video lagi mau nyampe bagian paling seru',
+          'ketiduran pas alarm bunyi 7 kali tapi malah kerasa kayak 5 detik',
+          'niat stalking akun orang malah kepencet like postingan tahun 2019',
+          'pulpen ilang pas lagi dibutuhin, munculnya pas udah gak butuh',
+          'udah siap rebahan eh baru inget pintu depan belum dikunci',
+          'nungguin balasan chat sejam, pas dibales cuma "y" doang'
         ];
-        return ctx.reply(`🕯️ SANTET ONLINE\nTarget: ${target}\nEfek: ${effects[Math.floor(Math.random() * effects.length)]} (canda ya!)`);
+        const mantras = [
+          'Level Dukun: Cabang WiFi Tetangga',
+          'Level Dukun: Senior Magang Malam Jumat',
+          'Level Dukun: S3 Ilmu Per-random-an',
+          'Level Dukun: Pakar Santet Jalur Online 5G'
+        ];
+        const eff = pickFunRandom('santet_eff', effects);
+        const mantra = pickFunRandom('santet_lvl', mantras);
+        return ctx.reply(`🕯️ SANTET ONLINE\nTarget: ${target}\n${mantra}\nEfek: ${eff} (canda ya!)`);
       }
 
       if (cmd === 'siapakahaku') {
         const roles = [
-          'Orang paling random tapi bikin grup hidup',
-          'Admin bayangan yang suka muncul tengah malam',
-          'Kang stiker andalan grup ini',
-          'Pencari koin sejati di SPIDERIZ BOT',
-          'Si paling kalem tapi diam-diam menghanyutkan'
+          'Orang paling random tapi kalau gak ada kamu grup langsung sepi kayak kuburan',
+          'Admin bayangan yang munculnya cuma jam 1 pagi sambil kirim stiker gajelas',
+          'Kang stiker andalan grup, stok stiker recehnya lebih banyak dari chat penting',
+          'Pencari koin sejati di SPIDERIZ BOT, tidur aja mimpiin leaderboard',
+          'Si paling kalem di luar, padahal aslinya otaknya penuh plot twist kocak',
+          'Penunggu setia chat gebetan, balesnya 0,2 detik padahal cuma dibales "ok"',
+          'Duta rebahan nasional, cita-cita kaya tapi gerak dari kasur aja males',
+          'Si paling update gosip padahal bilangnya "aku gak kepo orangnya"',
+          'Tukang bikin grup rame tiap malam, tapi giliran diajak ketemu bilangnya sibuk',
+          'Master overthinking jam 2 pagi, mikirin hal memalukan 5 tahun lalu',
+          'Kolektor tangkapan layar chat buat bahan ketawaan nanti',
+          'Orang yang bilangnya "bentar lagi otw" padahal baru mau mandi',
+          'Pahlawan tanpa tanda jasa yang selalu ngeramein game grup walaupun sering salah jawab',
+          'Si paling kuat pura-pura gak liat chat kalau lagi males bales',
+          'CEO wacana liburan yang dari tahun lalu cuma jadi rencana doang',
+          'Orang yang beli HP mahal-mahal cuma buat scrolling sosmed sambil tiduran miring',
+          'Pengamat diam-diam alias sider profesional bersertifikat internasional',
+          'Si paling gampang laper tengah malam tapi takut keluar kamar gelap'
         ];
-        return ctx.reply(`🪞 SIAPAKAH AKU?\n${displayNameWithOwner(freshUser)} adalah: ${roles[Math.floor(Math.random() * roles.length)]}`);
+        const auras = [
+          'Aura saat ini: 80% ngantuk, 20% butuh jajan',
+          'Aura saat ini: Sinyal hati lagi 1 bar',
+          'Aura saat ini: Cerah ceria pengen ditraktir',
+          'Aura saat ini: Mode hemat baterai tapi tetep nimbrung',
+          'Aura saat ini: Magnet stiker lucu & meme receh'
+        ];
+        const role = pickFunRandom('siapakahaku_role', roles);
+        const aura = pickFunRandom('siapakahaku_aura', auras);
+        return ctx.reply(`🪞 SIAPAKAH AKU?\n${displayNameWithOwner(freshUser)} adalah:\n${role}\n\n✨ ${aura}`);
       }
 
       if (cmd === 'alaykata') {
@@ -3313,59 +3484,259 @@ if (bot) {
 
       if (cmd === 'tarot') {
         const cards = [
-          'The Fool — Awal baru penuh keberuntungan menantimu minggu ini.',
-          'The Magician — Skill tersembunyimu bakal bikin orang terkesan.',
-          'The Empress — Rezeki dan kebahagiaan lagi mengalir lancar.',
-          'Wheel of Fortune — Roda nasib berputar ke arah positif, tetap gas!',
-          'The Sun — Hari ini penuh energi cerah dan kabar baik.',
-          'The Star — Harapan lama yang kamu tunggu perlahan terwujud.'
+          'The Fool — Nekat tapi hoki! Awas aja pas jalan ke warung malah salah ambil sandal orang.',
+          'The Magician — Skill tersembunyimu bakal muncul pas lagi mepet deadline, mendadak jadi jenius!',
+          'The Empress — Aura sultan lagi nempel! Cocok buat kodein temen biar traktir es kopi.',
+          'Wheel of Fortune — Nasib lagi muter ke atas, tapi jangan kepedean dulu nanti kepeleset keset.',
+          'The Sun — Hari ini cerah banget, secerah harapanmu yang sayangnya belum tentu dibalas dia.',
+          'The Star — Keinginan lama perlahan mendekat, asal jangan cuma rebahan nunggu keajaiban.',
+          'The Hermit — Kamu butuh me-time di kamar sambil dengerin lagu galau dan ngemil kerupuk.',
+          'The Lovers — Ada yang diam-diam memperhatikanmu... eh ternyata cuma admin nagih uang kas.',
+          'The Chariot — Gas terus jangan kasih kendor! Masalah bakal lewat kayak notif yang langsung di-swipe.',
+          'Strength — Sabarmu hari ini diuji sama sinyal lemot dan orang ngetik lama banget.',
+          'Justice — Apa yang kamu tabur itu yang kamu tuai. Kalau kemaren minjem korek, balikin woy!',
+          'The Moon — Hati-hati halusinasi jam 12 malam, nanti chat mantan pas lagi ngantuk.',
+          'Temperance — Jaga emosi dan saldo rekening. Jangan lihat keranjang belanja dulu malam ini.',
+          'The Tower — Ada kejutan mendadak di grup, siapin popcorn karena bakal rame banget!',
+          'The World — Semua urusan beres dengan mulus, tinggal siapin alasan kenapa belum mandi.',
+          'Ace of Cups — Hati lagi berbunga-bunga, cuma ya gitu... bunga plastik, gak ada baunya.',
+          'Knight of Wands — Semangat menggebu-gebu di awal, 10 menit kemudian ngantuk berat.',
+          'Queen of Swords — Lidahmu hari ini tajem bener, sekali nyindir langsung kena mental orang.'
         ];
-        return ctx.reply(`🃏 KARTU TAROT HARI INI\n${cards[Math.floor(Math.random() * cards.length)]}`);
+        const warnings = [
+          'Pantangan hari ini: Jangan buka aplikasi belanja pas tengah malam.',
+          'Benda hoki: Charger HP yang kabelnya gak putus-putus.',
+          'Pantangan hari ini: Jangan bilang "terserah" pas ditanya mau makan apa.',
+          'Benda hoki: Gorengan hangat isi tahu atau bakwan.',
+          'Pantangan hari ini: Jangan stalking profil mantan tanpa sengaja nge-like.'
+        ];
+        const card = pickFunRandom('tarot_card', cards);
+        const warn = pickFunRandom('tarot_warn', warnings);
+        return ctx.reply(`🃏 KARTU TAROT HARI INI\n${card}\n\n🔮 ${warn}`);
       }
 
       if (cmd === 'artinama') {
-        const nama = argsText || freshUser.name;
+        const nama = argsText || displayNameWithOwner(freshUser);
         const traits = [
-          'Pribadi yang cerdas, kreatif, dan selalu membawa suasana hangat di tongkrongan.',
-          'Sosok pekerja keras yang setia kawan dan gampang bikin orang lain nyaman.',
-          'Pemikir strategis yang punya insting tajam dan humoris.',
-          'Berjiwa pemimpin, penyabar, dan sering jadi tempat curhat teman.'
+          'Pribadi yang cerdas dan berwibawa, tapi gampang goyah kalau ditawarin bakso urat gratis.',
+          'Sosok setia kawan yang katanya pendiam, padahal kalau udah akrab mulutnya gak ada rem.',
+          'Pemikir strategis ber-IQ tinggi, sayang sering dipake buat mikirin alasan telat.',
+          'Berjiwa pemimpin yang karismatik, cocok jadi ketua panitia wacana liburan.',
+          'Orang yang manis senyumnya, penyabar hatinya, tapi boros banget tiap gajian.',
+          'Memiliki aura misterius yang bikin orang penasaran, padahal aslinya cuma bingung mau ngomong apa.',
+          'Kreatif, humoris, dan pembawa kebahagiaan di grup, walaupun hidupnya sendiri penuh drama receh.',
+          'Tipe pejuang tangguh yang pantang menyerah sebelum saldo e-wallet beneran nol rupiah.',
+          'Hatinya lembut kayak puding, gampang baper kalau dikasih perhatian dikit aja.',
+          'Punya insting tajam kayak detektif, apalagi kalau soal nyari wifi gratisan.',
+          'Sosok pekerja keras yang rajin menabung... menabung rencana tanpa eksekusi.',
+          'Penyayang, perhatian, dan cocok jadi pasangan idaman — cuma sayangnya masih suka ghosting chat.',
+          'Pembawa hoki buat tongkrongan karena kalau dia datang pasti suasana langsung pecah.',
+          'Kelihatannya cuek dan dingin, aslinya kalau nonton video kucing sedih ikut mewek.',
+          'Pribadi elegan yang selalu keliatan sibuk padahal lagi nyari meme lucu di internet.',
+          'Orang yang tahan banting menghadapi cobaan, kecuali cobaan bangun pagi pas hari Senin.',
+          'Punya selera humor unik yang kadang cuma dia sendiri yang ketawa, tapi tetep ngangenin.',
+          'Calon orang sukses masa depan, tinggal nunggu momen pas buat berhenti rebahan.'
         ];
-        const idx = nama.split('').reduce((a, c) => a + c.charCodeAt(0), 0) % traits.length;
-        return ctx.reply(`📖 ARTI NAMA: ${nama}\n${traits[idx]}`);
+        const jobs = [
+          'Cocok jadi: CEO perusahaan rebahan internasional',
+          'Cocok jadi: Menteri keuangan jajan malam',
+          'Cocok jadi: Konsultan percintaan orang lain (padahal sendiri jomblo)',
+          'Cocok jadi: Duta besar stiker grup Telegram',
+          'Cocok jadi: Pengusaha sukses yang hobi traktir temen'
+        ];
+        const trait = pickFunRandom('artinama_trait', traits);
+        const job = pickFunRandom('artinama_job', jobs);
+        return ctx.reply(`📖 ARTI NAMA: ${nama}\n✨ Makna: ${trait}\n💼 ${job}`);
       }
 
       if (cmd === 'ramalancinta' || cmd === 'ramalanjodoh') {
-        if (!argsText) return ctx.reply(`Contoh: .${cmd} Budi & Ani`);
-        const pct = Math.floor(Math.random() * 45) + 55;
-        const notes = [
-          'Cocok banget! Tinggal komunikasi dijaga biar makin langleng.',
-          'Lumayan serasi, kadang beda pendapat tapi tetap saling kangen.',
-          'Chemistry kuat! Ada peluang serius kalau sama-sama jujur.'
+        const replyMsg = ctx.message.reply_to_message;
+        let pairText = argsText;
+        if (!pairText && replyMsg && replyMsg.from) {
+          pairText = `${displayNameWithOwner(freshUser)} & ${displayNameWithOwner(getUser(replyMsg.from.id, replyMsg.from))}`;
+        }
+        if (!pairText) {
+          return ctx.reply(`Contoh: .${cmd} Budi & Ani atau .${cmd} @pasangan`);
+        }
+        if (!pairText.includes('&') && !pairText.includes('dan') && !pairText.includes('+')) {
+          pairText = `${displayNameWithOwner(freshUser)} & ${pairText}`;
+        }
+        const pct = Math.floor(Math.random() * 96) + 5;
+        let notes;
+        if (pct >= 85) {
+          notes = [
+            'Jodoh sejati nih! Tinggal siapin katering sama tenda biru aja tahun depan.',
+            'Chemistry-nya nembus langit! Satu ngode dikit, satunya udah langsung paham.',
+            'Cocok parah! Kalau nikah kayaknya maharnya seperangkat WiFi unlimited.',
+            'Fix ini mah soulmate! Yang lain cuma bisa jadi penonton dan panitia prasmanan.',
+            'Udah klop 1000%, tinggal jangan gengsi duluan pas lagi kangen!'
+          ];
+        } else if (pct >= 60) {
+          notes = [
+            'Lumayan serasi! Berantemnya paling gara-gara bingung mau makan di mana.',
+            'Ada peluang besar jadian! Syaratnya satu: jangan bales chat "hmm" doang.',
+            'Cocok sih, cuma dua-duanya sama-sama gengsi nungguin siapa yang chat duluan.',
+            'Bibit-bibit baper udah keliatan! Tinggal gas sebelum ditikung orang lain.',
+            'Serasi banget, beda pendapat dikit ujung-ujungnya tetep nyariin.'
+          ];
+        } else if (pct >= 35) {
+          notes = [
+            'Masih 50:50 nih, butuh usaha ekstra minimal traktir boba seminggu tiga kali.',
+            'Lumayan menantang! Satunya peka, satunya lagi sinyalnya masih 2G.',
+            'Bisa cocok kok asal jangan terlalu sering ngilang tanpa kabar.',
+            'Temen tapi agak mesra, hati-hati kejebak di zona nyaman tanpa status!'
+          ];
+        } else {
+          notes = [
+            'Waduh skor tipis! Kayaknya lebih cocok jadi partner mabar daripada pacar.',
+            'Aduh agak berat nih, saran peramal mending ngopi dulu biar gak salah langkah.',
+            'Sinyalnya lagi tabrakan! Coba kenalan ulang dari awal sambil bawa martabak.',
+            'Cocoknya sih jadi sahabat yang saling ngejek, tapi siapa tau nanti kena karma cinta!'
+          ];
+        }
+        const statuses = [
+          'Status Ramalan: Lampu hijau menyala terang',
+          'Status Ramalan: Sinyal baper terdeteksi',
+          'Status Ramalan: Butuh perjuangan & martabak',
+          'Status Ramalan: Dipantau dukun asmara online'
         ];
-        return ctx.reply(`💞 ${cmd === 'ramalancinta' ? 'RAMALAN CINTA' : 'RAMALAN JODOH'}\nPasangan: ${argsText}\nSkor Kecocokan: ${pct}%\nPrediksi: ${notes[pct % notes.length]}`);
+        const note = pickFunRandom('ramalan_note', notes);
+        const status = pickFunRandom('ramalan_status', statuses);
+        return ctx.reply(
+          `💞 ${cmd === 'ramalancinta' ? 'RAMALAN CINTA' : 'RAMALAN JODOH'}\n` +
+          `Pasangan: ${pairText}\n` +
+          `Skor Kecocokan: ${pct}%\n` +
+          `${status}\n` +
+          `Prediksi: ${note}`
+        );
       }
 
       if (cmd === 'zodiak') {
-        const z = (args[0] || '').toLowerCase();
+        const zodiacAliases = {
+          aries: 'aries',
+          taurus: 'taurus',
+          gemini: 'gemini',
+          cancer: 'cancer',
+          kanser: 'cancer',
+          leo: 'leo',
+          virgo: 'virgo',
+          libra: 'libra',
+          scorpio: 'scorpio',
+          skorpion: 'scorpio',
+          sagittarius: 'sagittarius',
+          sagitarius: 'sagittarius',
+          capricorn: 'capricorn',
+          kaprikonus: 'capricorn',
+          aquarius: 'aquarius',
+          akuarius: 'aquarius',
+          pisces: 'pisces',
+          pises: 'pisces'
+        };
+        const rawZ = (args[0] || '').toLowerCase();
+        const z = zodiacAliases[rawZ];
         const ramalan = {
-          aries: 'Energi tinggi hari ini, cocok buat eksekusi rencana tertunda.',
-          taurus: 'Fokus ke keuangan, ada rezeki kecil yang nggak disangka.',
-          gemini: 'Komunikasi lancar, obrolan santai bisa buka peluang baru.',
-          cancer: 'Saatnya istirahat sejenak dan manjakan diri sendiri.',
-          leo: 'Karisma lagi naik, orang sekitar gampang terinspirasi sama kamu.',
-          virgo: 'Detail kecil yang kamu perhatikan hari ini membuahkan hasil besar.',
-          libra: 'Keseimbangan emosi bikin hari ini terasa damai dan produktif.',
-          scorpio: 'Intuisi tajam, ikuti kata hati dalam mengambil keputusan.',
-          sagittarius: 'Jiwa petualang memanggil, coba hal baru biar nggak bosan.',
-          capricorn: 'Konsistensi kerja kerasmu mulai kelihatan hasilnya.',
-          aquarius: 'Ide unikmu bakal diapresiasi banyak orang hari ini.',
-          pisces: 'Kreativitas mengalir deras, cocok buat bikin karya atau nulis.'
+          aries: [
+            'Energi meledak-ledak hari ini! Cocok buat beresin kerjaan, tapi jangan emosi pas kalah main game.',
+            'Ada rezeki tak terduga mampir, awas aja langsung habis buat jajan online dalam 5 menit.',
+            'Kamu lagi berani banget hari ini, tapi kalau nge-chat dia tetep deg-degan ya.',
+            'Jangan buru-buru ambil keputusan pas lagi laper, nanti nyesel kayak kemaren.',
+            'Keberuntungan lagi berpihak padamu, gas coba hal baru tapi jangan lupa bawa dompet.'
+          ],
+          taurus: [
+            'Dompet mulai tersenyum dikit, tapi godaan promo makanan datang bertubi-tubi!',
+            'Mood kamu hari ini adem ayem, asal jangan ada yang ganggu jam tidur siangmu.',
+            'Lagi pengen dimanja tapi gengsi bilang, akhirnya cuma kode lewat status doang.',
+            'Keras kepalamu lagi kumat, tapi untungnya kali ini beneran bawa hasil bagus.',
+            'Ada yang diem-diem kangen kamu, coba cek chat paling bawah siapa tau ada notif.'
+          ],
+          gemini: [
+            'Mulutmu hari ini gak bisa diem, cocok buat ngehost grup yang lagi sepi!',
+            'Mood berubah 4 kali dalam sejam: pagi semangat, siang ngantuk, sore galau, malem ngemil.',
+            'Kabar baik datang lewat chat grup, jangan cuma jadi sider doang hari ini.',
+            'Banyak ide brilian muncul di kepalamu, sayangnya separuhnya lupa pas mau dicatat.',
+            'Skill ngelesmu hari ini level dewa, semua pertanyaan sulit lolos dengan mulus!'
+          ],
+          cancer: [
+            'Hati lagi sensitif banget, denger lagu galau dikit langsung berasa main sinetron.',
+            'Waktunya istirahat dan jajan enak, kamu terlalu banyak mikirin orang yang gak mikirin kamu.',
+            'Aura keibuan/penyayangmu naik drastis, bikin temen-temen pada betah curhat ke kamu.',
+            'Kenangan lama nyoba mampir di pikiran, langsung usir aja pake mie goreng telor.',
+            'Rezeki lancar hari ini, asal jangan kebawa emosi kalau ada yang bales chat singkat.'
+          ],
+          leo: [
+            'Karisma lagi maksimal! Masuk grup langsung berasa punya karpet merah.',
+            'Semua mata tertuju padamu hari ini, pastikan rambut rapi dan baterai HP penuh.',
+            'Jiwa bossy lagi keluar, tapi temen-temen tetep nurut soalnya kamu suka traktir.',
+            'Jangan terlalu gengsi minta maaf duluan, kalah di argumen gak bikin mahkotamu jatuh kok.',
+            'Ada peluang dapet pujian tak terduga hari ini, tahan senyumnya biar tetep elegan!'
+          ],
+          virgo: [
+            'Jiwa perfeksionismu meronta-ronta lihat temen ngetik typo di grup.',
+            'Detail kecil yang kamu perhatikan hari ini menyelamatkanmu dari masalah gede.',
+            'Jangan terlalu keras sama diri sendiri, rebahan 15 menit gak bikin dunia kiamat kok.',
+            'Rencana rapi banget dari A sampai Z, tinggal eksekusinya yang masih nunggu mood.',
+            'Dompet aman terkendali karena kamu teliti banget ngecek harga sebelum bayar.'
+          ],
+          libra: [
+            'Bingung pilih A atau B sampe besok pagi — ujung-ujungnya malah gak pilih dua-duanya.',
+            'Aura damai banget hari ini, cocok jadi penengah kalau ada dua temen lagi debat receh.',
+            'Pesonamu bikin seseorang salah tingkah, tapi kamu malah gak sadar dan dikira cuma ramah.',
+            'Hindari drama yang gak perlu, fokus aja sama ketenangan batin dan es kopi susu.',
+            'Ada kabar seru soal asmara atau pertemanan yang bikin harimu mendadak cerah.'
+          ],
+          scorpio: [
+            'Insting detektifmu lagi tajam! Gampang banget ketahuan kalau ada yang bohong ke kamu.',
+            'Kelihatannya dingin dan cuek, padahal dalem hati udah nyusun rencana balas budi yang manis.',
+            'Misterius banget hari ini, sampe orang-orang bingung kamu lagi seneng atau lagi ngantuk.',
+            'Fokusmu lagi tinggi, kalau udah niat sesuatu pasti dapet — tinggal jaga jangan kebawa baper.',
+            'Rahasia kecilmu aman terkendali, tapi jangan lupa hapus history chat yang gak perlu.'
+          ],
+          sagittarius: [
+            'Jiwa petualang memanggil! Pengen jalan-jalan jauh tapi cek saldo akhirnya jalan ke dapur.',
+            'Kejujuranmu hari ini kelewat polos, hati-hati bikin orang tersenyum kecut mendengarnya.',
+            'Keberuntungan dateng dari obrolan santai sama orang yang gak disangka-sangka.',
+            'Lagi anti diatur-atur, pengen bebas kayak WiFi tanpa password.',
+            'Humor recehmu hari ini ampuh banget mencairkan suasana yang lagi tegang.'
+          ],
+          capricorn: [
+            'Kerja kerasmu mulai kelihatan hasilnya, walau badan rasanya udah minta dipijat.',
+            'Terlalu serius mulu, sekali-kali ikut ketawa receh di grup biar awet muda!',
+            'Keuangan stabil dan makin naik, cocok buat mulai nabung atau beli barang impian.',
+            'Ada orang yang diam-diam kagum sama tanggung jawab dan keteguhanmu.',
+            'Target yang sempat tertunda akhirnya mulai kelihatan titik terangnya hari ini.'
+          ],
+          aquarius: [
+            'Ide unikmu hari ini agak di luar nalar tapi malah berhasil dan dipuji banyak orang!',
+            'Tiba-tiba pengen ngilang dari sosmed bentar biar tenang, eh sejam kemudian balik lagi.',
+            'Kamu lagi anti-mainstream banget, semua tren malah kebalikan dari pilihanmu.',
+            'Pertemanan makin asik karena ada satu orang yang nyambung banget sama pemikiran randommu.',
+            'Jangan kebanyakan mikir teori aneh-aneh tengah malam, tidur biar besok seger!'
+          ],
+          pisces: [
+            'Imajinasimu melayang tinggi banget hari ini, cocok buat bikin karya atau ngayal masa depan.',
+            'Empatimu tinggi, gampang kasihan sama orang — hati-hati dimanfaatin buat dipinjemin duit.',
+            'Lagi romantis-romantisnya, liat awan bentuk hati aja langsung keinget seseorang.',
+            'Intuisimu hari ini akurat banget, ikuti kata hati pertama sebelum ragu datang.',
+            'Rezeki kecil tapi manis bakal nyapa kamu sebelum malam tiba!'
+          ]
         };
         if (!z || !ramalan[z]) {
-          return ctx.reply('Contoh: .zodiak leo\nDaftar: aries, taurus, gemini, cancer, leo, virgo, libra, scorpio, sagittarius, capricorn, aquarius, pisces');
+          return ctx.reply('Contoh: .zodiak leo\nDaftar: aries, taurus, gemini, cancer, leo, virgo, libra, scorpio, sagitarius, capricorn, aquarius, pisces');
         }
-        return ctx.reply(`♈ RAMALAN ZODIAK ${z.toUpperCase()}\n${ramalan[z]}`);
+        const fortune = pickFunRandom(`zodiak_${z}`, ramalan[z]);
+        const luckyColors = ['Biru Langit', 'Hitam Elegan', 'Pink Gemoy', 'Hijau Mint', 'Ungu Galaxy', 'Kuning Cerah'];
+        const financeMoods = ['Aman terkendali', 'Rada rawan jajan', 'Ada peluang rezeki kecil', 'Tahan godaan diskon!'];
+        const loveMoods = ['Ada yang diam-diam kepo', 'Lagi manis-manisnya', 'Fokus self-love dulu', 'Sinyal hijau tipis-tipis'];
+        const lColor = pickFunRandom('zodiak_clr', luckyColors);
+        const fMood = pickFunRandom('zodiak_fin', financeMoods);
+        const lMood = pickFunRandom('zodiak_lov', loveMoods);
+        return ctx.reply(
+          `♈ RAMALAN ZODIAK ${z.toUpperCase()}\n\n` +
+          `${fortune}\n\n` +
+          `💰 Keuangan: ${fMood}\n` +
+          `💘 Asmara: ${lMood}\n` +
+          `🎨 Warna Hoki: ${lColor}`
+        );
       }
 
       return;
@@ -3554,12 +3925,12 @@ async function startPollingWithRetry() {
       botOnline = false;
     }).catch((err) => {
       botOnline = false;
+      pollingStarting = false;
       console.error(`[${formatWib()}] Telegram polling terhenti (${err.message}), auto-restart dalam ${Math.round(pollingRetryMs / 1000)}d...`);
       setTimeout(() => startPollingWithRetry(), pollingRetryMs);
       pollingRetryMs = Math.min(30000, pollingRetryMs * 2);
-    }).finally(() => {
-      pollingStarting = false;
     });
+    pollingStarting = false;
   } catch (err) {
     botOnline = false;
     pollingStarting = false;
@@ -3569,7 +3940,32 @@ async function startPollingWithRetry() {
   }
 }
 
+function pruneBotCaches() {
+  const now = Date.now();
+  const pruneExpiring = (map, maxSize = 5000) => {
+    for (const [k, v] of map.entries()) {
+      if (v && v.expiresAt && v.expiresAt <= now) map.delete(k);
+    }
+    if (map.size > maxSize) map.clear();
+  };
+  pruneExpiring(userAdminCache);
+  pruneExpiring(botAdminCache);
+  pruneExpiring(memberTrackCache);
+  pruneExpiring(avatarPngCache, 500);
+  if (groupMetaSyncCache.size > 2000) groupMetaSyncCache.clear();
+  if (groupNoticeCooldown.size > 2000) groupNoticeCooldown.clear();
+  if (gameWrongCooldown.size > 2000) gameWrongCooldown.clear();
+  if (global.__funLastPick && global.__funLastPick.size > 3000) global.__funLastPick.clear();
+}
+
 if (!IS_VERCEL && require.main === module) {
+  process.on('unhandledRejection', (reason) => {
+    console.error(`[${formatWib()}] UnhandledRejection (bot tetap hidup):`, reason && reason.message ? reason.message : reason);
+  });
+  process.on('uncaughtException', (err) => {
+    console.error(`[${formatWib()}] UncaughtException (bot tetap hidup):`, err && err.message ? err.message : err);
+  });
+
   ensureRemoteReady().finally(() => {
     app.listen(PORT, '0.0.0.0', () => {
       console.log(`[${formatWib()}] SPIDERIZ BOT Web Dashboard aktif di http://0.0.0.0:${PORT}`);
@@ -3591,6 +3987,9 @@ if (!IS_VERCEL && require.main === module) {
           startPollingWithRetry();
         }
       }, 45000);
+
+      // Periodic in-memory cache pruning for stable 24/7 memory usage
+      setInterval(pruneBotCaches, 10 * 60 * 1000).unref();
 
       // Periodic remote snapshot backup when Upstash is configured
       if (isRemoteStoreConfigured()) {
