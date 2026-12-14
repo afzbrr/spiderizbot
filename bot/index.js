@@ -1352,7 +1352,7 @@ app.get('*', (req, res, next) => {
 });
 
 // Telegram Bot Setup & TTL Caches (Prevents Telegram API rate limits during group spam)
-const bot = BOT_TOKEN ? new Telegraf(BOT_TOKEN, { handlerTimeout: 90000 }) : null;
+const bot = BOT_TOKEN ? new Telegraf(BOT_TOKEN, { handlerTimeout: IS_VERCEL ? 45000 : 90000 }) : null;
 
 const userAdminCache = new Map();
 const botAdminCache = new Map();
@@ -1361,18 +1361,21 @@ const groupNoticeCooldown = new Map();
 const memberTrackCache = new Map();
 const gameWrongCooldown = new Map();
 
-// Concurrency semaphore for heavy commands (downloads/ffmpeg/AI) so group spam never stalls fast commands/games
+// Concurrency semaphore for heavy commands (downloads/ffmpeg/AI) with timeout safety so hung tasks never leak slots
 const MAX_HEAVY_CONCURRENT = 5;
 let activeHeavyCount = 0;
 const heavyWaitQueue = [];
 
-async function withHeavyLock(fn) {
+async function withHeavyLock(fn, timeoutMs = 36000) {
   if (activeHeavyCount >= MAX_HEAVY_CONCURRENT) {
     await new Promise((resolve) => heavyWaitQueue.push(resolve));
   }
   activeHeavyCount++;
   try {
-    return await fn();
+    return await Promise.race([
+      Promise.resolve().then(fn),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Task timeout')), timeoutMs))
+    ]);
   } finally {
     activeHeavyCount--;
     if (heavyWaitQueue.length > 0 && activeHeavyCount < MAX_HEAVY_CONCURRENT) {
@@ -1449,16 +1452,19 @@ async function isBotAdminInGroup(ctx) {
   if (cached && cached.expiresAt > Date.now()) {
     return cached.value;
   }
-  try {
-    const me = ctx.botInfo || (await ctx.telegram.getMe());
-    const member = await ctx.telegram.getChatMember(ctx.chat.id, me.id);
-    const isAdmin = Boolean(member && (member.status === 'administrator' || member.status === 'creator'));
-    botAdminCache.set(chatKey, { value: isAdmin, expiresAt: Date.now() + (isAdmin ? 120000 : 15000) });
-    return isAdmin;
-  } catch (_) {
-    botAdminCache.set(chatKey, { value: false, expiresAt: Date.now() + 15000 });
-    return false;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const me = ctx.botInfo || (await ctx.telegram.getMe());
+      const member = await ctx.telegram.getChatMember(ctx.chat.id, me.id);
+      const isAdmin = Boolean(member && (member.status === 'administrator' || member.status === 'creator'));
+      botAdminCache.set(chatKey, { value: isAdmin, expiresAt: Date.now() + (isAdmin ? 120000 : 12000) });
+      return isAdmin;
+    } catch (_) {
+      if (attempt === 0) await new Promise((r) => setTimeout(r, 200));
+    }
   }
+  // Do NOT poison-cache false when Telegram API temporarily hiccups
+  return false;
 }
 
 function syncGroupMetadataNonBlocking(ctx, force = false) {
@@ -2747,18 +2753,19 @@ if (bot) {
           return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         }
 
-        await safeTelegramCall(
+        const noticePromise = safeTelegramCall(
           () => ctx.reply(`🎵 Sedang mencari lagu resmi "${songQuery}"...`, { reply_to_message_id: ctx.message.message_id }),
           () => ctx.reply(`🎵 Sedang mencari lagu resmi "${songQuery}"...`)
         ).catch(() => {});
 
         let result;
         try {
-          result = await withHeavyLock(() => downloadSongByTitle(songQuery));
+          result = await withHeavyLock(() => downloadSongByTitle(songQuery), 30000);
         } catch (err) {
           console.error(`[${formatWib()}] downloadSongByTitle error:`, err.message);
           result = { success: false };
         }
+        await noticePromise;
 
         if (!result || !result.success || (!result.url && !result.buffer)) {
           addLimit(ctx.from.id, 1);

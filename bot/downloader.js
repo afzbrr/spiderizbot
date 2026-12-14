@@ -1235,10 +1235,10 @@ async function getNotubeBaseUrl() {
 async function fetchYouTubeAudioViaNotube(videoId) {
   if (!videoId) return null;
   const ytUrl = `https://www.youtube.com/watch?v=${videoId}`;
-  const bases = [await getNotubeBaseUrl(), 'https://s61.notube.net', 'https://s60.notube.net'];
-  const uniqueBases = [...new Set(bases)];
+  // Try fast known backend first to avoid an extra HTML page fetch; only resolve dynamically if needed
+  const bases = ['https://s61.notube.net', 'https://s60.notube.net'];
 
-  for (const base of uniqueBases) {
+  const tryBase = async (base) => {
     try {
       const wRes = await http.post(
         `${base}/recover_weight.php`,
@@ -1249,11 +1249,11 @@ async function fetchYouTubeAudioViaNotube(videoId) {
             Origin: 'https://notube.net',
             Referer: 'https://notube.net/'
           },
-          timeout: 10000
+          timeout: 7000
         }
       );
       const token = wRes.data && wRes.data.token;
-      if (!token) continue;
+      if (!token) return null;
 
       const fRes = await http.post(
         `${base}/recover_file.php`,
@@ -1273,24 +1273,24 @@ async function fetchYouTubeAudioViaNotube(videoId) {
             Origin: 'https://notube.net',
             Referer: 'https://notube.net/'
           },
-          timeout: 26000
+          timeout: 15000
         }
       );
-      if (!fRes.data || (fRes.data.retour !== 'OK' && String(fRes.data).indexOf('OK') === -1)) continue;
+      if (!fRes.data || (fRes.data.retour !== 'OK' && String(fRes.data).indexOf('OK') === -1)) return null;
 
       const dlPage = await http.get(`https://notube.net/en/download?token=${encodeURIComponent(token)}`, {
         headers: { 'User-Agent': BROWSER_UA },
-        timeout: 10000
+        timeout: 7000
       });
       const m = String(dlPage.data || '').match(/https:\/\/s\d+\.notube\.net\/download\.php\?[^"'\s<>]+/);
-      if (!m || !m[0]) continue;
+      if (!m || !m[0]) return null;
 
       const audioRes = await axios.get(m[0], {
         responseType: 'arraybuffer',
-        maxContentLength: 47 * 1024 * 1024,
-        maxBodyLength: 47 * 1024 * 1024,
+        maxContentLength: 35 * 1024 * 1024,
+        maxBodyLength: 35 * 1024 * 1024,
         headers: { 'User-Agent': BROWSER_UA, Referer: 'https://notube.net/' },
-        timeout: 26000
+        timeout: 16000
       });
       const buf = Buffer.from(audioRes.data);
       const ct = String(audioRes.headers?.['content-type'] || '').toLowerCase();
@@ -1298,6 +1298,16 @@ async function fetchYouTubeAudioViaNotube(videoId) {
         return { buffer: buf, contentType: 'audio/mpeg', url: m[0] };
       }
     } catch (_) {}
+    return null;
+  };
+
+  for (const base of bases) {
+    const out = await tryBase(base);
+    if (out) return out;
+  }
+  const dynBase = await getNotubeBaseUrl().catch(() => '');
+  if (dynBase && !bases.includes(dynBase)) {
+    return await tryBase(dynBase);
   }
   return null;
 }
@@ -1344,15 +1354,16 @@ function scoreSongCandidate(title, uploader, durationSec, sourceBonus, rawQuery,
     const diff = Math.abs(durationSec - expectedDur);
     if (diff <= 8) score += 45;
     else if (diff <= 18) score += 25;
-    else if (diff <= 35) score += 8;
-    else if (diff > 55) score -= 75;
+    else if (diff <= 30) score += 8;
+    else if (diff > 35) score -= 85;
   }
 
   const badMods = [
     'cover', 'karaoke', 'instrumental', 'slowed', 'reverb', 'nightcore', 'sped up', 'speed up',
     'remix', 'koplo', 'dangdut', 'jandhut', 'acoustic', 'mash up', 'mashup', 'live', 'parody',
     'reaction', 'tik tok', 'tiktok', '8d', 'bachata', 'violin', 'piano', 'guitar', 'lofi',
-    'lo-fi', 'demo', 'ai cover', '1 hour', 'loop', 'shorts', 'edit'
+    'lo-fi', 'demo', 'ai cover', '1 hour', 'loop', 'shorts', 'edit', 'christmas', 'special',
+    'teaser', 'snippet'
   ];
   for (const mod of badMods) {
     if (fullLow.includes(mod) && !qLower.includes(mod)) score -= 110;
@@ -1505,10 +1516,10 @@ async function fetchSoundCloudBestSong(queries, rawQuery, meta) {
         if (segUrls.length === 0) continue;
         const chunks = [];
         let ok = true;
-        for (let i = 0; i < segUrls.length; i += 6) {
-          const batch = segUrls.slice(i, i + 6);
+        for (let i = 0; i < segUrls.length; i += 12) {
+          const batch = segUrls.slice(i, i + 12);
           const bufs = await Promise.all(
-            batch.map(u => axios.get(u, { responseType: 'arraybuffer', timeout: 10000 }).then(r => Buffer.from(r.data)))
+            batch.map(u => axios.get(u, { responseType: 'arraybuffer', timeout: 8000 }).then(r => Buffer.from(r.data)))
           ).catch(() => null);
           if (!bufs) { ok = false; break; }
           chunks.push(...bufs);
@@ -1532,6 +1543,39 @@ async function fetchSoundCloudBestSong(queries, rawQuery, meta) {
   return null;
 }
 
+function firstValidPromise(promises, timeoutMs) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let remaining = promises.length;
+    if (remaining === 0) return resolve(null);
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(null);
+      }
+    }, timeoutMs);
+    for (const p of promises) {
+      Promise.resolve(p)
+        .then((val) => {
+          if (!settled && val && val.buffer && val.buffer.length > 16384) {
+            settled = true;
+            clearTimeout(timer);
+            resolve(val);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          remaining--;
+          if (remaining === 0 && !settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve(null);
+          }
+        });
+    }
+  });
+}
+
 async function downloadSongByTitle(rawQuery) {
   const query = String(rawQuery || '').trim();
   if (!query) return { success: false };
@@ -1547,85 +1591,47 @@ async function downloadSongByTitle(rawQuery) {
   ytQueries.push(`${query} official audio`);
   altQueries.push(query);
 
-  // Run Audius/SoundCloud lookups concurrently with YouTube search so responses stay super fast
+  // Run YouTube search, Audius, and SoundCloud ALL simultaneously
   const ytRankedPromise = searchYouTubeSongCandidates(ytQueries, query, meta).catch(() => []);
   const audiusPromise = fetchAudiusBestSong(altQueries, query, meta).catch(() => null);
   const scPromise = fetchSoundCloudBestSong(altQueries, query, meta).catch(() => null);
 
+  const ytDirectPromise = (async () => {
+    const ranked = await ytRankedPromise;
+    const good = ranked
+      .map(c => ({ ...c, score: scoreSongCandidate(c.title, c.channel, c.durationSec, c.channel.toLowerCase().endsWith('- topic') ? 20 : 0, query, meta) }))
+      .filter(c => c.score >= 20)
+      .sort((a, b) => b.score - a.score);
+    const cand = good[0];
+    if (!cand) return null;
+    const ytAudio = await fetchYouTubeDirect(cand.videoId, true).catch(() => null);
+    if (!ytAudio || !ytAudio.url) return null;
+    const dl = await downloadUrlWithMeta(ytAudio.url, ytAudio.headers || {}, 35 * 1024 * 1024).catch(() => null);
+    if (!dl || !dl.buffer || dl.buffer.length <= 16384) return null;
+    return {
+      buffer: dl.buffer,
+      contentType: dl.contentType || 'audio/mp4',
+      url: ytAudio.url,
+      title: meta ? meta.trackName : cand.title,
+      artist: (meta ? meta.artistName : cand.channel.replace(/\s*-\s*Topic$/i, '').trim()) || 'Original Artist',
+      duration: cand.durationSec || (meta ? meta.durationSec : 0) || 0,
+      thumbnailUrl: meta ? meta.artworkUrl : ''
+    };
+  })();
+
+  // Race the fastest valid official track from YouTube Direct, Audius, or SoundCloud (up to 7.5s)
+  const fastWin = await firstValidPromise([ytDirectPromise, scPromise, audiusPromise], 7500);
+  if (fastWin) {
+    return { success: true, type: 'audio', requiresBufferUpload: true, ...fastWin };
+  }
+
+  // Fallback to YouTube -> Notube MP3 converter on top official matches (handles brand-new copyrighted hits)
   const ytRanked = await ytRankedPromise;
-  const goodYt = ytRanked
+  const orderedYt = ytRanked
     .map(c => ({ ...c, score: scoreSongCandidate(c.title, c.channel, c.durationSec, c.channel.toLowerCase().endsWith('- topic') ? 20 : 0, query, meta) }))
-    .filter(c => c.score >= 20)
     .sort((a, b) => b.score - a.score);
 
-  // 1. Try YouTube Direct InnerTube first (instant when IP is allowed), then Notube MP3 converter on official match
-  for (const cand of goodYt.slice(0, 2)) {
-    const displayTitle = meta ? meta.trackName : cand.title;
-    const artistName = meta ? meta.artistName : cand.channel.replace(/\s*-\s*Topic$/i, '').trim();
-    const duration = cand.durationSec || (meta ? meta.durationSec : 0) || 0;
-    const thumbnailUrl = meta ? meta.artworkUrl : '';
-
-    const ytAudio = await fetchYouTubeDirect(cand.videoId, true).catch(() => null);
-    if (ytAudio && ytAudio.url) {
-      try {
-        const dl = await downloadUrlWithMeta(ytAudio.url, ytAudio.headers || {}, 47 * 1024 * 1024);
-        if (dl && dl.buffer && dl.buffer.length > 16384) {
-          return {
-            success: true,
-            type: 'audio',
-            buffer: dl.buffer,
-            contentType: dl.contentType || 'audio/mp4',
-            url: ytAudio.url,
-            title: displayTitle,
-            artist: artistName || 'Original Artist',
-            duration,
-            thumbnailUrl,
-            requiresBufferUpload: true
-          };
-        }
-      } catch (_) {}
-    }
-
-    // If an already-resolved clean Audius or SoundCloud official match is ready, prefer its lossless/clean stream before Notube conversion
-    const [audiusFast, scFast] = await Promise.all([
-      Promise.race([audiusPromise, new Promise(r => setTimeout(() => r(null), 1500))]),
-      Promise.race([scPromise, new Promise(r => setTimeout(() => r(null), 1500))])
-    ]);
-    if (audiusFast && audiusFast.buffer) {
-      return { success: true, type: 'audio', requiresBufferUpload: true, ...audiusFast };
-    }
-    if (scFast && scFast.buffer) {
-      return { success: true, type: 'audio', requiresBufferUpload: true, ...scFast };
-    }
-
-    const notubeRes = await fetchYouTubeAudioViaNotube(cand.videoId).catch(() => null);
-    if (notubeRes && notubeRes.buffer) {
-      return {
-        success: true,
-        type: 'audio',
-        buffer: notubeRes.buffer,
-        contentType: notubeRes.contentType || 'audio/mpeg',
-        url: notubeRes.url,
-        title: displayTitle,
-        artist: artistName || 'Original Artist',
-        duration,
-        thumbnailUrl,
-        requiresBufferUpload: true
-      };
-    }
-  }
-
-  // 2. Final fallback wait on Audius & SoundCloud if YouTube search returned nothing usable
-  const [audiusRes, scRes] = await Promise.all([audiusPromise, scPromise]);
-  if (audiusRes && audiusRes.buffer) {
-    return { success: true, type: 'audio', requiresBufferUpload: true, ...audiusRes };
-  }
-  if (scRes && scRes.buffer) {
-    return { success: true, type: 'audio', requiresBufferUpload: true, ...scRes };
-  }
-
-  // 3. Last-resort YouTube Notube attempt even on lower-scored candidate if meta matched loosely
-  for (const cand of ytRanked.slice(0, 2)) {
+  for (const cand of orderedYt.slice(0, 2)) {
     if (cand.durationSec > 0 && cand.durationSec < 45) continue;
     const notubeRes = await fetchYouTubeAudioViaNotube(cand.videoId).catch(() => null);
     if (notubeRes && notubeRes.buffer) {
