@@ -3,6 +3,11 @@ const axios = require('axios');
 const Database = require('better-sqlite3');
 
 const OWNER_ID = String(process.env.OWNER_ID || '6189849073');
+const BOT_TOKEN_ID = (() => {
+  const raw = String(process.env.BOT_TOKEN || '').split(':')[0].trim();
+  return /^\d+$/.test(raw) ? raw : null;
+})();
+const SERVICE_BOT_USER_IDS = new Set(['777000', '1087968824', '136817688', '42777', ...(BOT_TOKEN_ID ? [BOT_TOKEN_ID] : [])]);
 const IS_VERCEL = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
 const DB_PATH = process.env.DB_PATH || (IS_VERCEL ? '/tmp/spideriz.db' : path.join(__dirname, '..', 'spideriz.db'));
 const DAILY_LIMIT = 100;
@@ -196,6 +201,9 @@ function initDb() {
   ensureColumn('users', 'wm_author', "TEXT DEFAULT 'faiz @istamina'");
   ensureColumn('users', 'limit_count', 'INTEGER DEFAULT 100');
   ensureColumn('users', 'limit_reset_at', 'INTEGER DEFAULT 0');
+  ensureColumn('users', 'is_bot', 'INTEGER DEFAULT 0');
+  ensureColumn('users', 'used_private', 'INTEGER DEFAULT 0');
+  ensureColumn('users', 'used_group', 'INTEGER DEFAULT 0');
   ensureColumn('groups', 'link', 'TEXT');
   ensureColumn('groups', 'member_count', 'INTEGER DEFAULT 0');
   ensureColumn('groups', 'is_approved', 'INTEGER DEFAULT 0');
@@ -204,18 +212,57 @@ function initDb() {
   ensureColumn('orders', 'receipt_hash', "TEXT DEFAULT ''");
   ensureColumn('orders', 'verified_by', "TEXT DEFAULT ''");
 
+  // Clean up malformed / non-user / bot / channel rows from earlier runs
+  db.prepare(`
+    DELETE FROM users
+    WHERE id != ?
+      AND (
+        id NOT GLOB '[0-9]*'
+        OR CAST(id AS INTEGER) <= 0
+        OR id IN ('777000', '1087968824', '136817688', '42777')
+        OR is_bot = 1
+        OR LOWER(COALESCE(push_name, '')) LIKE '%bot'
+      )
+  `).run(OWNER_ID);
+  db.prepare(`DELETE FROM groups WHERE id NOT GLOB '-[0-9]*'`).run();
+
   const now = Date.now();
   db.prepare(`
-    INSERT OR IGNORE INTO users (id, name, push_name, coin, level, limit_count, limit_reset_at, is_owner, created_at)
-    VALUES (?, 'faiz', 'istamina', 50, 1, 100, ?, 1, ?)
+    INSERT OR IGNORE INTO users (id, name, push_name, coin, level, limit_count, limit_reset_at, is_owner, is_bot, created_at)
+    VALUES (?, 'faiz', 'istamina', 50, 1, 100, ?, 1, 0, ?)
   `).run(OWNER_ID, now, now);
 
   db.prepare(`
-    UPDATE users SET is_owner = 1 WHERE id = ?
+    UPDATE users SET is_owner = 1, is_bot = 0 WHERE id = ?
   `).run(OWNER_ID);
 }
 
 initDb();
+
+function normalizeScalarId(rawId) {
+  if (rawId && typeof rawId === 'object' && rawId.id !== undefined) {
+    return String(rawId.id).trim();
+  }
+  return String(rawId ?? '').trim();
+}
+
+function isRealTelegramUser(id, profile = {}) {
+  const uid = normalizeScalarId(id);
+  if (!/^\d+$/.test(uid)) return false;
+  if (Number(uid) <= 0) return false;
+  if (uid === OWNER_ID) return true;
+  if (SERVICE_BOT_USER_IDS.has(uid)) return false;
+  if (profile && (profile.is_bot === true || profile.is_bot === 1)) return false;
+  if (profile && ['channel', 'group', 'supergroup'].includes(String(profile.type || '').toLowerCase())) return false;
+  const uname = String((profile && (profile.username || profile.push_name)) || '').replace(/^@+/, '').trim().toLowerCase();
+  if (uname && uname.endsWith('bot')) return false;
+  return true;
+}
+
+function isValidTelegramGroupId(groupId) {
+  const gid = normalizeScalarId(groupId);
+  return /^-\d+$/.test(gid);
+}
 
 function getWibParts(date = new Date()) {
   const formatter = new Intl.DateTimeFormat('en-GB', {
@@ -254,27 +301,53 @@ function formatWib(date = new Date()) {
 }
 
 function getUser(id, profile = {}) {
-  const uid = String(id);
+  const safeProfile = profile && typeof profile === 'object' ? profile : {};
+  const uid = normalizeScalarId(id);
   const isOwnerUser = uid === OWNER_ID;
   const now = Date.now();
 
-  let user = db.prepare('SELECT * FROM users WHERE id = ?').get(uid);
-  const profileFullName = (profile.name || [profile.first_name, profile.last_name].filter(Boolean).join(' ') || '').trim();
+  const profileFullName = (safeProfile.name || [safeProfile.first_name, safeProfile.last_name].filter(Boolean).join(' ') || '').trim();
   const incomingName = profileFullName || (isOwnerUser ? 'faiz' : 'Pengguna');
-  const incomingPushName = profile.username || profile.push_name || (isOwnerUser ? 'istamina' : '');
+  const incomingPushName = String(safeProfile.username || safeProfile.push_name || (isOwnerUser ? 'istamina' : '')).replace(/^@+/, '').trim();
+
+  // Never persist bots, channels, or malformed IDs into users table
+  if (!isRealTelegramUser(uid, { ...safeProfile, push_name: incomingPushName })) {
+    return {
+      id: uid,
+      name: incomingName,
+      push_name: incomingPushName,
+      coin: 50,
+      level: 1,
+      limit_count: DAILY_LIMIT,
+      limit_reset_at: now,
+      afk_reason: null,
+      is_banned: 0,
+      total_postingan: 0,
+      total_gift: 0,
+      is_owner: 0,
+      is_bot: 1,
+      used_private: 0,
+      used_group: 0,
+      wm_pack: 'SPIDERIZ BOT ON TELEGRAM @spideriz_bot',
+      wm_author: 'faiz @istamina',
+      created_at: now
+    };
+  }
+
+  let user = db.prepare('SELECT * FROM users WHERE id = ?').get(uid);
 
   if (!user) {
     db.prepare(`
-      INSERT INTO users (id, name, push_name, coin, level, limit_count, limit_reset_at, is_owner, created_at)
-      VALUES (?, ?, ?, 50, 1, ?, ?, ?, ?)
+      INSERT INTO users (id, name, push_name, coin, level, limit_count, limit_reset_at, is_owner, is_bot, created_at)
+      VALUES (?, ?, ?, 50, 1, ?, ?, ?, 0, ?)
     `).run(uid, incomingName, incomingPushName, DAILY_LIMIT, now, isOwnerUser ? 1 : 0, now);
     user = db.prepare('SELECT * FROM users WHERE id = ?').get(uid);
   } else {
     const nextName = profileFullName || user.name || (isOwnerUser ? 'faiz' : 'Pengguna');
     const nextPush = incomingPushName || user.push_name || '';
     const nextOwner = isOwnerUser ? 1 : user.is_owner;
-    if (nextName !== user.name || nextPush !== user.push_name || nextOwner !== user.is_owner) {
-      db.prepare('UPDATE users SET name = ?, push_name = ?, is_owner = ? WHERE id = ?')
+    if (nextName !== user.name || nextPush !== user.push_name || nextOwner !== user.is_owner || user.is_bot !== 0) {
+      db.prepare('UPDATE users SET name = ?, push_name = ?, is_owner = ?, is_bot = 0 WHERE id = ?')
         .run(nextName, nextPush, nextOwner, uid);
       user = db.prepare('SELECT * FROM users WHERE id = ?').get(uid);
     }
@@ -347,26 +420,55 @@ function addCoinDirect(userId, amount) {
 }
 
 function incrementPostingan(userId, profile = {}) {
+  if (!isRealTelegramUser(userId, profile)) return;
   getUser(userId, profile);
-  db.prepare('UPDATE users SET total_postingan = COALESCE(total_postingan, 0) + 1 WHERE id = ?').run(String(userId));
+  db.prepare('UPDATE users SET total_postingan = COALESCE(total_postingan, 0) + 1 WHERE id = ?').run(normalizeScalarId(userId));
+}
+
+function markUserChatUsage(userId, chatType = 'private', profile = {}, countActivity = true) {
+  if (!isRealTelegramUser(userId, profile)) return null;
+  const uid = normalizeScalarId(userId);
+  const user = getUser(uid, profile);
+  const isPriv = chatType === 'private';
+  const isGrp = chatType === 'group' || chatType === 'supergroup';
+  db.prepare(`
+    UPDATE users SET
+      used_private = CASE WHEN ? THEN 1 ELSE COALESCE(used_private, 0) END,
+      used_group = CASE WHEN ? THEN 1 ELSE COALESCE(used_group, 0) END,
+      total_postingan = COALESCE(total_postingan, 0) + ?
+    WHERE id = ?
+  `).run(isPriv ? 1 : 0, isGrp ? 1 : 0, countActivity ? 1 : 0, uid);
+  return db.prepare('SELECT * FROM users WHERE id = ?').get(uid) || user;
 }
 
 function setUserAfk(userId, reason) {
+  if (!isRealTelegramUser(userId)) return;
   getUser(userId);
-  db.prepare('UPDATE users SET afk_reason = ? WHERE id = ?').run(reason, String(userId));
+  db.prepare('UPDATE users SET afk_reason = ? WHERE id = ?').run(reason, normalizeScalarId(userId));
 }
 
 function clearUserAfk(userId) {
-  db.prepare('UPDATE users SET afk_reason = NULL WHERE id = ?').run(String(userId));
+  db.prepare('UPDATE users SET afk_reason = NULL WHERE id = ?').run(normalizeScalarId(userId));
 }
 
 function setUserWm(userId, pack, author) {
+  if (!isRealTelegramUser(userId)) return;
   getUser(userId);
-  db.prepare('UPDATE users SET wm_pack = ?, wm_author = ? WHERE id = ?').run(pack, author, String(userId));
+  db.prepare('UPDATE users SET wm_pack = ?, wm_author = ? WHERE id = ?').run(pack, author, normalizeScalarId(userId));
 }
 
 function getGroup(groupId, name = '', link = null, memberCount = null) {
-  const gid = String(groupId);
+  const gid = normalizeScalarId(groupId);
+  if (!isValidTelegramGroupId(gid)) {
+    return {
+      id: gid,
+      name: name || 'Grup Telegram',
+      link: link || '',
+      member_count: memberCount || 0,
+      is_approved: 0,
+      created_at: Date.now()
+    };
+  }
   let group = db.prepare('SELECT * FROM groups WHERE id = ?').get(gid);
   const now = Date.now();
   if (!group) {
@@ -386,6 +488,11 @@ function getGroup(groupId, name = '', link = null, memberCount = null) {
     }
   }
   return group;
+}
+
+function deleteGroupRecord(groupId) {
+  const gid = normalizeScalarId(groupId);
+  db.prepare('DELETE FROM groups WHERE id = ?').run(gid);
 }
 
 function updateGroupField(groupId, field, value) {
@@ -488,23 +595,37 @@ function getAllDiscoverableGroupMembers(groupId, excludeBotId = null) {
 }
 
 function getAllUsers() {
-  return db.prepare('SELECT * FROM users').all();
+  return db.prepare('SELECT * FROM users').all().filter(u => isRealTelegramUser(u.id, u));
 }
 
 function getAllGroups() {
-  return db.prepare('SELECT * FROM groups').all();
+  return db.prepare('SELECT * FROM groups').all().filter(g => isValidTelegramGroupId(g.id));
 }
 
-function getTopUsers(limit = 20) {
-  return db.prepare('SELECT * FROM users ORDER BY is_owner DESC, coin DESC, level DESC LIMIT ?').all(limit);
+function getTopUsers(limit = 50) {
+  const rows = db.prepare(`
+    SELECT * FROM users
+    ORDER BY is_owner DESC, coin DESC, total_postingan DESC, level DESC, created_at ASC
+  `).all();
+  return rows.filter(u => isRealTelegramUser(u.id, u)).slice(0, limit);
 }
 
 function getTopLimitUsers(limit = 20) {
-  return db.prepare('SELECT * FROM users WHERE id != ? AND is_owner != 1 ORDER BY limit_count DESC, level DESC LIMIT ?').all(OWNER_ID, limit);
+  const rows = db.prepare(`
+    SELECT * FROM users
+    WHERE id != ? AND is_owner != 1
+    ORDER BY limit_count DESC, level DESC, coin DESC
+  `).all(OWNER_ID);
+  return rows.filter(u => isRealTelegramUser(u.id, u)).slice(0, limit);
 }
 
 function getTopCoinUsers(limit = 20) {
-  return db.prepare('SELECT * FROM users WHERE id != ? AND is_owner != 1 ORDER BY coin DESC, level DESC LIMIT ?').all(OWNER_ID, limit);
+  const rows = db.prepare(`
+    SELECT * FROM users
+    WHERE id != ? AND is_owner != 1
+    ORDER BY coin DESC, level DESC, total_postingan DESC
+  `).all(OWNER_ID);
+  return rows.filter(u => isRealTelegramUser(u.id, u)).slice(0, limit);
 }
 
 function createOrder(userId, userName, username, itemType, amount, price) {
@@ -559,15 +680,18 @@ function updateOrderStatus(orderId, status) {
   db.prepare('UPDATE orders SET status = ? WHERE id = ?').run(status, Number(orderId));
 }
 
-function getTopGroups(limit = 20) {
-  return db.prepare('SELECT * FROM groups ORDER BY member_count DESC, created_at ASC LIMIT ?').all(limit);
+function getTopGroups(limit = 30) {
+  const rows = db.prepare('SELECT * FROM groups ORDER BY member_count DESC, created_at ASC').all();
+  return rows.filter(g => isValidTelegramGroupId(g.id)).slice(0, limit);
 }
 
 function getStats() {
-  const totalUsers = db.prepare('SELECT COUNT(*) AS count FROM users').get().count;
-  const totalGroups = db.prepare('SELECT COUNT(*) AS count FROM groups').get().count;
-  const totalCoins = db.prepare('SELECT COALESCE(SUM(coin), 0) AS total FROM users').get().total;
-  const totalMessages = db.prepare('SELECT COALESCE(SUM(total_postingan), 0) AS total FROM users').get().total;
+  const validUsers = getAllUsers();
+  const validGroups = getAllGroups();
+  const totalUsers = validUsers.length;
+  const totalGroups = validGroups.length;
+  const totalCoins = validUsers.reduce((acc, u) => acc + Number(u.coin || 0), 0);
+  const totalMessages = validUsers.reduce((acc, u) => acc + Number(u.total_postingan || 0), 0);
   return { totalUsers, totalGroups, totalCoins, totalMessages };
 }
 
@@ -634,8 +758,8 @@ function importDbSnapshot(snap) {
   const tx = db.transaction(() => {
     if (Array.isArray(snap.users)) {
       const stmt = db.prepare(`
-        INSERT INTO users (id, name, push_name, coin, level, limit_count, limit_reset_at, afk_reason, is_banned, total_postingan, total_gift, is_owner, wm_pack, wm_author, created_at)
-        VALUES (@id, @name, @push_name, @coin, @level, @limit_count, @limit_reset_at, @afk_reason, @is_banned, @total_postingan, @total_gift, @is_owner, @wm_pack, @wm_author, @created_at)
+        INSERT INTO users (id, name, push_name, coin, level, limit_count, limit_reset_at, afk_reason, is_banned, total_postingan, total_gift, is_owner, is_bot, used_private, used_group, wm_pack, wm_author, created_at)
+        VALUES (@id, @name, @push_name, @coin, @level, @limit_count, @limit_reset_at, @afk_reason, @is_banned, @total_postingan, @total_gift, @is_owner, 0, @used_private, @used_group, @wm_pack, @wm_author, @created_at)
         ON CONFLICT(id) DO UPDATE SET
           name = excluded.name,
           push_name = COALESCE(NULLIF(excluded.push_name, ''), users.push_name),
@@ -643,14 +767,19 @@ function importDbSnapshot(snap) {
           level = MAX(users.level, excluded.level),
           limit_count = excluded.limit_count,
           limit_reset_at = excluded.limit_reset_at,
+          total_postingan = MAX(users.total_postingan, excluded.total_postingan),
           is_owner = MAX(users.is_owner, excluded.is_owner),
+          is_bot = 0,
+          used_private = MAX(users.used_private, excluded.used_private),
+          used_group = MAX(users.used_group, excluded.used_group),
           total_gift = MAX(users.total_gift, excluded.total_gift)
       `);
       for (const u of snap.users) {
+        if (!u || !isRealTelegramUser(u.id, u)) continue;
         stmt.run({
-          id: String(u.id),
+          id: normalizeScalarId(u.id),
           name: u.name || 'Pengguna',
-          push_name: u.push_name || '',
+          push_name: String(u.push_name || '').replace(/^@+/, '').trim(),
           coin: Number(u.coin ?? 50),
           level: Number(u.level ?? 1),
           limit_count: Number(u.limit_count ?? DAILY_LIMIT),
@@ -660,6 +789,8 @@ function importDbSnapshot(snap) {
           total_postingan: Number(u.total_postingan ?? 0),
           total_gift: Number(u.total_gift ?? 0),
           is_owner: Number(u.is_owner ?? 0),
+          used_private: Number(u.used_private ?? 0),
+          used_group: Number(u.used_group ?? 0),
           wm_pack: u.wm_pack || 'SPIDERIZ BOT ON TELEGRAM @spideriz_bot',
           wm_author: u.wm_author || 'faiz @istamina',
           created_at: Number(u.created_at ?? Date.now())
@@ -678,8 +809,9 @@ function importDbSnapshot(snap) {
           is_approved = MAX(groups.is_approved, excluded.is_approved)
       `);
       for (const g of snap.groups) {
+        if (!g || !isValidTelegramGroupId(g.id)) continue;
         stmt.run({
-          id: String(g.id),
+          id: normalizeScalarId(g.id),
           name: g.name || 'Grup Telegram',
           link: g.link || '',
           member_count: Number(g.member_count ?? 0),
@@ -908,16 +1040,20 @@ module.exports = {
   getWibParts,
   formatWib,
   getUser,
+  isRealTelegramUser,
+  isValidTelegramGroupId,
   getUserByUsername,
   addCoin,
   addCoinDirect,
   useLimit,
   addLimit,
   incrementPostingan,
+  markUserChatUsage,
   setUserAfk,
   clearUserAfk,
   setUserWm,
   getGroup,
+  deleteGroupRecord,
   updateGroupField,
   setGroupApproved,
   createGroupRequest,
