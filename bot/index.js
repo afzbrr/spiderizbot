@@ -2545,9 +2545,9 @@ if (bot) {
           return;
         }
         if (isOwner(ctx)) {
-          return ctx.reply('halo owner spideriz bot yang ganteng, aku hadirrr');
+          return ctx.reply('halo faiz ganteng, bot online ya abangku');
         } else {
-          return ctx.reply('bat bot bat bot, lu bot');
+          return ctx.reply('halo, bot online ya, silahkan ketik .menu untuk melihat semua menu');
         }
       }
 
