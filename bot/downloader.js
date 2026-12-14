@@ -456,12 +456,12 @@ async function downloadPinterest(url) {
         return { success: true, type: 'video', url: ogVid, title: extractMetaTag(html, 'og:title') || 'Pinterest Video', requiresBufferUpload: true };
       }
 
-      const directMp4 = unesc.match(/https:\/\/v\.pinimg\.com\/videos\/[^\s"'<>\\]+\.mp4/i);
+      const directMp4 = unesc.match(/https:\/\/v\d*\.pinimg\.com\/videos\/[^\s"'<>\\]+\.mp4/i);
       if (directMp4 && directMp4[0]) {
         return { success: true, type: 'video', url: directMp4[0], title: extractMetaTag(html, 'og:title') || 'Pinterest Video', requiresBufferUpload: true };
       }
 
-      const directHls = unesc.match(/https:\/\/v\.pinimg\.com\/videos\/[^\s"'<>\\]+\.m3u8/i);
+      const directHls = unesc.match(/https:\/\/v\d*\.pinimg\.com\/videos\/[^\s"'<>\\]+\.m3u8/i);
       if (directHls && directHls[0]) {
         return { success: true, type: 'video', url: directHls[0], isHls: true, title: extractMetaTag(html, 'og:title') || 'Pinterest Video', requiresBufferUpload: true };
       }

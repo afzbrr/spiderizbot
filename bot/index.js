@@ -11,6 +11,22 @@ const sharp = require('sharp');
 const { Telegraf, Markup } = require('telegraf');
 const { GoogleGenAI, Type } = require('@google/genai');
 
+const FFMPEG_BIN = (() => {
+  try {
+    const bin = require('ffmpeg-static');
+    if (bin && fs.existsSync(bin)) return bin;
+  } catch (_) {}
+  return 'ffmpeg';
+})();
+
+const { waitUntil: vercelWaitUntil } = (() => {
+  try {
+    return require('@vercel/functions');
+  } catch (_) {
+    return {};
+  }
+})();
+
 const {
   db,
   OWNER_ID,
@@ -384,7 +400,7 @@ async function encodeFramesToWebmSticker(frameEntries, transparent = false) {
     };
 
     await new Promise((resolve, reject) => {
-      execFile('ffmpeg', buildArgs('260k', '24'), { timeout: 25000 }, (err) => {
+      execFile(FFMPEG_BIN, buildArgs('260k', '24'), { timeout: 25000 }, (err) => {
         if (err) reject(err);
         else resolve();
       });
@@ -395,7 +411,7 @@ async function encodeFramesToWebmSticker(frameEntries, transparent = false) {
       return webmBuf;
     }
     await new Promise((resolve, reject) => {
-      execFile('ffmpeg', buildArgs('140k', '34'), { timeout: 25000 }, (err) => {
+      execFile(FFMPEG_BIN, buildArgs('140k', '34'), { timeout: 25000 }, (err) => {
         if (err) reject(err);
         else resolve();
       });
@@ -1050,14 +1066,14 @@ async function convertStickerToFullImage(rawBuffer, isVideo = false) {
       fs.writeFileSync(inPath, rawBuffer);
       try {
         await new Promise((resolve, reject) => {
-          execFile('ffmpeg', ['-y', '-sseof', '-0.3', '-i', inPath, '-frames:v', '1', outPath], { timeout: 15000 }, (err) => {
+          execFile(FFMPEG_BIN, ['-y', '-sseof', '-0.3', '-i', inPath, '-frames:v', '1', outPath], { timeout: 15000 }, (err) => {
             if (err) reject(err);
             else resolve();
           });
         });
       } catch (_) {
         await new Promise((resolve, reject) => {
-          execFile('ffmpeg', ['-y', '-i', inPath, '-frames:v', '1', outPath], { timeout: 15000 }, (err) => {
+          execFile(FFMPEG_BIN, ['-y', '-i', inPath, '-frames:v', '1', outPath], { timeout: 15000 }, (err) => {
             if (err) reject(err);
             else resolve();
           });
@@ -1292,16 +1308,34 @@ async function handleTelegramWebhook(req, res) {
       webhookEnsured = true;
       botOnline = true;
     }
-    await Promise.race([
-      bot.handleUpdate(update),
-      new Promise((resolve) => setTimeout(resolve, 48000))
-    ]);
-    if (isRemoteStoreConfigured()) {
+
+    const workPromise = (async () => {
       await Promise.race([
-        flushDbToRemote().catch(() => {}),
-        new Promise((resolve) => setTimeout(resolve, 3500))
+        bot.handleUpdate(update),
+        new Promise((resolve) => setTimeout(resolve, 48000))
       ]);
+      if (isRemoteStoreConfigured()) {
+        await Promise.race([
+          flushDbToRemote().catch(() => {}),
+          new Promise((resolve) => setTimeout(resolve, 3500))
+        ]);
+      }
+    })().catch((err) => {
+      console.error(`[${formatWib()}] Async webhook task error:`, err && err.message ? err.message : err);
+    });
+
+    if (IS_VERCEL && typeof vercelWaitUntil === 'function') {
+      const outcome = await Promise.race([
+        workPromise.then(() => 'done'),
+        new Promise((resolve) => setTimeout(() => resolve('background'), 4500))
+      ]);
+      if (outcome === 'background') {
+        vercelWaitUntil(workPromise);
+      }
+      return res.status(200).json({ ok: true });
     }
+
+    await workPromise;
     return res.status(200).json({ ok: true });
   } catch (err) {
     console.error(`[${formatWib()}] Webhook error:`, err && err.message ? err.message : err);
@@ -2646,19 +2680,92 @@ if (bot) {
         }
 
         try {
-          const remuxHlsToMp4Buffer = async (hlsUrl) => {
+          const remuxHlsToMp4Buffer = async (hlsUrl, allowFfmpeg = true) => {
+            const parsedUrl = new URL(hlsUrl);
+            if (!['https:', 'http:'].includes(parsedUrl.protocol)) {
+              throw new Error('Invalid HLS protocol');
+            }
+            const hlsUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
             const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sp_hls_'));
             const outPath = path.join(tmpDir, 'video.mp4');
             try {
-              await new Promise((resolve, reject) => {
-                execFile(
-                  'ffmpeg',
-                  ['-y', '-user_agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36', '-i', hlsUrl, '-c', 'copy', '-bsf:a', 'aac_adtstoasc', outPath],
-                  { timeout: 35000 },
-                  (err) => (err ? reject(err) : resolve())
-                );
-              });
-              return fs.readFileSync(outPath);
+              if (allowFfmpeg) {
+                const runFfmpeg = (args) => new Promise((resolve, reject) => {
+                  execFile(FFMPEG_BIN, args, { timeout: 25000 }, (err) => (err ? reject(err) : resolve()));
+                });
+                try {
+                  await runFfmpeg(['-y', '-user_agent', hlsUa, '-i', hlsUrl, '-c', 'copy', '-bsf:a', 'aac_adtstoasc', '-movflags', '+faststart', outPath]);
+                } catch (_) {
+                  try {
+                    await runFfmpeg(['-y', '-user_agent', hlsUa, '-i', hlsUrl, '-c', 'copy', '-movflags', '+faststart', outPath]);
+                  } catch (_) {}
+                }
+                if (fs.existsSync(outPath) && fs.statSync(outPath).size > 2048) {
+                  return fs.readFileSync(outPath);
+                }
+              }
+
+              // Pure-JS CMAF/HLS fallback (for single-file .cmfv or fragmented MP4 segments)
+              const reqHeaders = { 'User-Agent': hlsUa };
+              let variantUrl = hlsUrl;
+              let playlistText = String((await axios.get(hlsUrl, { headers: reqHeaders, timeout: 10000 })).data || '');
+              if (playlistText.includes('#EXT-X-STREAM-INF')) {
+                const lines = playlistText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+                const variants = [];
+                for (let i = 0; i < lines.length; i++) {
+                  if (lines[i].startsWith('#EXT-X-STREAM-INF')) {
+                    const bwMatch = lines[i].match(/BANDWIDTH=(\d+)/i);
+                    const nextLine = lines[i + 1];
+                    if (nextLine && !nextLine.startsWith('#')) {
+                      variants.push({
+                        bandwidth: bwMatch ? Number(bwMatch[1]) : 0,
+                        uri: new URL(nextLine, hlsUrl).toString()
+                      });
+                    }
+                  }
+                }
+                variants.sort((a, b) => b.bandwidth - a.bandwidth);
+                if (variants.length > 0) {
+                  variantUrl = variants[0].uri;
+                  playlistText = String((await axios.get(variantUrl, { headers: reqHeaders, timeout: 10000 })).data || '');
+                }
+              }
+
+              const vLines = playlistText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+              const segUrls = [];
+              let mapUrl = null;
+              for (const line of vLines) {
+                if (line.startsWith('#EXT-X-MAP:')) {
+                  const mUri = line.match(/URI="([^"]+)"/i);
+                  if (mUri && mUri[1]) mapUrl = new URL(mUri[1], variantUrl).toString();
+                } else if (!line.startsWith('#')) {
+                  segUrls.push(new URL(line, variantUrl).toString());
+                }
+              }
+
+              const uniqueUrls = Array.from(new Set([mapUrl, ...segUrls].filter(Boolean)));
+              if (uniqueUrls.length === 1 && /\.(cmfv|mp4|m4s)(\?|$)/i.test(uniqueUrls[0])) {
+                const fullRes = await axios.get(uniqueUrls[0], { headers: reqHeaders, responseType: 'arraybuffer', timeout: 15000, maxContentLength: 48 * 1024 * 1024 });
+                return Buffer.from(fullRes.data);
+              }
+
+              const chunks = [];
+              let totalBytes = 0;
+              if (mapUrl) {
+                const mRes = await axios.get(mapUrl, { headers: reqHeaders, responseType: 'arraybuffer', timeout: 10000 });
+                const mBuf = Buffer.from(mRes.data);
+                chunks.push(mBuf);
+                totalBytes += mBuf.length;
+              }
+              for (const sUrl of segUrls) {
+                const sRes = await axios.get(sUrl, { headers: reqHeaders, responseType: 'arraybuffer', timeout: 10000 });
+                const sBuf = Buffer.from(sRes.data);
+                totalBytes += sBuf.length;
+                if (totalBytes > 48 * 1024 * 1024) throw new Error('HLS file too large');
+                chunks.push(sBuf);
+              }
+              if (chunks.length > 0) return Buffer.concat(chunks);
+              throw new Error('Empty HLS stream');
             } finally {
               try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
             }
@@ -2791,7 +2898,10 @@ if (bot) {
             try {
               const tRes = await axios.get(result.thumbnailUrl, { responseType: 'arraybuffer', timeout: 4000 });
               if (tRes.data && Buffer.byteLength(tRes.data) > 512) {
-                thumbBuf = Buffer.from(tRes.data);
+                thumbBuf = await sharp(Buffer.from(tRes.data))
+                  .resize(320, 320, { fit: 'cover' })
+                  .jpeg({ quality: 82 })
+                  .toBuffer();
               }
             } catch (_) {}
           }
@@ -2840,7 +2950,7 @@ if (bot) {
             fs.writeFileSync(tmpIn, Buffer.from(res.data));
 
             await new Promise((resolve, reject) => {
-              execFile('ffmpeg', ['-y', '-i', tmpIn, '-vn', '-ab', '192k', tmpOut], (err) => {
+              execFile(FFMPEG_BIN, ['-y', '-i', tmpIn, '-vn', '-ab', '192k', tmpOut], { timeout: 25000 }, (err) => {
                 if (err) reject(err);
                 else resolve();
               });
