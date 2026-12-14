@@ -48,7 +48,10 @@ const {
   createGroupRequest,
   updateGroupRequestStatus,
   trackGroupMember,
+  upsertPassiveGroupMember,
+  removeGroupMember,
   getGroupMembers,
+  getAllDiscoverableGroupMembers,
   getAllUsers,
   getAllGroups,
   getTopUsers,
@@ -103,6 +106,9 @@ const GROUP_REJECT_TEXT = 'halo kak maaf permintaan masukin bot ke grup di tolak
 const QRIS_IMAGE_PATH = path.join(__dirname, '..', 'public', 'assets', 'aistudio', 'IMG_20260920_210457_246_ab87caf4.png');
 const PORT = Number(process.env.PORT || 3000);
 const BOT_TOKEN = (process.env.BOT_TOKEN || '').trim();
+const BOT_NUMERIC_ID = /^\d+$/.test((BOT_TOKEN.split(':')[0] || '').trim())
+  ? Number(BOT_TOKEN.split(':')[0].trim())
+  : null;
 const START_TIME = Date.now();
 const ALLOWED_WEBHOOK_UPDATES = ['message', 'callback_query', 'my_chat_member', 'chat_member'];
 
@@ -1426,7 +1432,7 @@ async function safeTelegramCall(fn, strippedFn = null) {
     const code = err && err.response && err.response.error_code;
     const msg = String((err && (err.description || err.message)) || '');
 
-    if ((code === 400 || /message to be replied not found|REPLY_MESSAGE_ID_INVALID|replied message not found/i.test(msg)) && strippedFn) {
+    if ((code === 400 && /message to (?:be )?repl(?:y|ied) not found|REPLY_MESSAGE_ID_INVALID|replied message not found|reply_parameters/i.test(msg)) && strippedFn) {
       return await safeTelegramCall(strippedFn, null);
     }
 
@@ -1461,6 +1467,9 @@ function invalidateGroupCaches(chatId) {
 
 async function isGroupAdmin(ctx, userId = null) {
   if (!isGroupChat(ctx)) return false;
+  if (!userId && ctx.message && ctx.message.sender_chat && String(ctx.message.sender_chat.id) === String(ctx.chat.id)) {
+    return true;
+  }
   const targetId = userId ? String(userId) : String(ctx.from.id);
   if (targetId === OWNER_ID) return true;
   const cacheKey = `${ctx.chat.id}:${targetId}`;
@@ -1488,8 +1497,8 @@ async function isBotAdminInGroup(ctx) {
   }
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const me = ctx.botInfo || (await ctx.telegram.getMe());
-      const member = await ctx.telegram.getChatMember(ctx.chat.id, me.id);
+      const botId = (ctx.botInfo && ctx.botInfo.id) || (bot && bot.botInfo && bot.botInfo.id) || BOT_NUMERIC_ID || (await ctx.telegram.getMe()).id;
+      const member = await ctx.telegram.getChatMember(ctx.chat.id, botId);
       const isAdmin = Boolean(member && (member.status === 'administrator' || member.status === 'creator'));
       botAdminCache.set(chatKey, { value: isAdmin, expiresAt: Date.now() + (isAdmin ? 120000 : 12000) });
       return isAdmin;
@@ -1522,6 +1531,14 @@ function syncGroupMetadataNonBlocking(ctx, force = false) {
           link = await ctx.telegram.exportChatInviteLink(ctx.chat.id);
         } catch (_) {}
       }
+      try {
+        const admins = await ctx.telegram.getChatAdministrators(ctx.chat.id);
+        for (const adm of admins) {
+          if (adm && adm.user && !adm.user.is_bot) {
+            upsertPassiveGroupMember(chatId, adm.user);
+          }
+        }
+      } catch (_) {}
       getGroup(chatId, ctx.chat.title || existing.name, link, memberCount);
     } catch (_) {}
   })();
@@ -1535,19 +1552,20 @@ async function ensureGroupReady(ctx) {
   if (grp.is_approved === 1) {
     return { ok: true, group: grp };
   }
+  const reqRow = db.prepare('SELECT status FROM group_requests WHERE group_id = ? ORDER BY created_at DESC LIMIT 1').get(chatId);
+  if (reqRow && reqRow.status === 'rejected' && !isOwner(ctx)) {
+    return { ok: false, group: grp, status: 'rejected' };
+  }
   if (isOwner(ctx)) {
     setGroupApproved(chatId, true);
     return { ok: true, group: getGroup(chatId) };
   }
-  const reqRow = db.prepare('SELECT status FROM group_requests WHERE group_id = ? ORDER BY created_at DESC LIMIT 1').get(chatId);
-  if (!reqRow || reqRow.status === 'approved') {
-    const botAdmin = await isBotAdminInGroup(ctx);
-    if (botAdmin) {
-      setGroupApproved(chatId, true);
-      return { ok: true, group: getGroup(chatId) };
-    }
+  const botAdmin = await isBotAdminInGroup(ctx);
+  if (botAdmin || !reqRow || reqRow.status === 'approved') {
+    setGroupApproved(chatId, true);
+    return { ok: true, group: getGroup(chatId) };
   }
-  return { ok: false, group: grp, status: reqRow ? reqRow.status : 'unapproved' };
+  return { ok: false, group: grp, status: reqRow ? reqRow.status : 'pending' };
 }
 
 async function findGroupTargetUser(ctx, argText = '', options = {}) {
@@ -1726,6 +1744,16 @@ if (bot) {
         if (!cachedTrack || cachedTrack.expiresAt <= nowTs || cachedTrack.name !== curName || cachedTrack.username !== curUname) {
           memberTrackCache.set(trackKey, { name: curName, username: curUname, expiresAt: nowTs + 60000 });
           trackGroupMember(ctx.chat.id, ctx.from);
+        }
+        const replyFrom = ctx.message && ctx.message.reply_to_message && ctx.message.reply_to_message.from;
+        if (replyFrom && !replyFrom.is_bot && String(replyFrom.id) !== String(ctx.from.id)) {
+          upsertPassiveGroupMember(ctx.chat.id, replyFrom);
+        }
+        const ents = ctx.message && Array.isArray(ctx.message.entities) ? ctx.message.entities : [];
+        for (const ent of ents) {
+          if (ent && ent.type === 'text_mention' && ent.user && !ent.user.is_bot) {
+            upsertPassiveGroupMember(ctx.chat.id, ent.user);
+          }
         }
         syncGroupMetadataNonBlocking(ctx);
       }
@@ -1974,13 +2002,35 @@ if (bot) {
     }
   });
 
+  bot.on('chat_member', async (ctx) => {
+    try {
+      const upd = ctx.chatMember;
+      if (!upd || !upd.chat || (upd.chat.type !== 'group' && upd.chat.type !== 'supergroup')) return;
+      const memberInfo = upd.new_chat_member;
+      const u = memberInfo && memberInfo.user;
+      if (!u || u.is_bot) return;
+      const st = memberInfo.status;
+      if (st === 'left' || st === 'kicked') {
+        removeGroupMember(upd.chat.id, u.id);
+      } else if (['creator', 'administrator', 'member', 'restricted'].includes(st) && memberInfo.is_member !== false) {
+        getUser(u.id, u);
+        upsertPassiveGroupMember(upd.chat.id, u);
+      }
+    } catch (e) {
+      console.error(`[${formatWib()}] chat_member error:`, e.message);
+    }
+  });
+
   bot.on('left_chat_member', async (ctx) => {
     try {
       if (!isGroupChat(ctx)) return;
+      const member = ctx.message.left_chat_member;
+      if (member && !member.is_bot) {
+        removeGroupMember(ctx.chat.id, member.id);
+      }
       const ready = await ensureGroupReady(ctx);
       if (!ready.ok) return;
       const group = syncGroupMetadataNonBlocking(ctx, true) || ready.group;
-      const member = ctx.message.left_chat_member;
       if (member && !member.is_bot && group && group.welcome_on && group.left_text) {
         const msg = group.left_text.replace(/\{nama\}/gi, member.first_name || 'Member').replace(/\{grup\}/gi, ctx.chat.title || 'Grup');
         await ctx.reply(msg);
@@ -2008,10 +2058,8 @@ if (bot) {
       }
 
     const caption = (ctx.message.caption || '').trim().toLowerCase();
-    if (caption === '.stiker' || caption === '.sticker') {
-      if (isGroupChat(ctx) && !isOwner(ctx) && !(await isBotAdminInGroup(ctx))) {
-        return ctx.reply('⚠️ Bot wajib dijadikan Admin grup dulu agar bisa digunakan di grup ini!');
-      }
+    const isStickerCaption = /^\.(stiker|sticker|s)(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption) || /^\/(stiker|sticker)(?:@spideriz_bot)?(?:\s|$)/i.test(caption);
+    if (isStickerCaption) {
       const limitCheck = useLimit(ctx.from.id, 1);
       if (!limitCheck.ok) {
         return ctx.reply(LIMIT_EXHAUSTED_TEXT);
@@ -2197,14 +2245,30 @@ if (bot) {
 
   bot.on('text', async (ctx) => {
     try {
-      const text = (ctx.message.text || '').trim();
-      if (!text) return;
+      const rawText = (ctx.message.text || '').trim();
+      if (!rawText) return;
+
+      // Support /cmd@spideriz_bot and /menu, /me, /help aliases in groups as well as .cmd
+      const cleanBotUname = botUsername.replace(/^@/, '').toLowerCase();
+      let text = rawText;
+      if (rawText.startsWith('/')) {
+        const slashMatch = rawText.match(/^\/([a-z0-9_]+)(?:@([a-z0-9_]+))?(?:\s+([\s\S]*))?$/i);
+        if (slashMatch) {
+          const sCmd = slashMatch[1].toLowerCase();
+          const sTarget = (slashMatch[2] || '').toLowerCase();
+          const sRest = slashMatch[3] || '';
+          if ((sTarget && sTarget === cleanBotUname) || (!sTarget && ['menu', 'me', 'help', 'pasangantoday', 'jadian', 'couplegc', 'lagu'].includes(sCmd))) {
+            text = `.${sCmd === 'help' ? 'menu' : sCmd}${sRest ? ` ${sRest}` : ''}`;
+          }
+        }
+      }
 
       const isDotCmd = text.startsWith('.');
       let groupReady = { ok: true, group: null };
       if (isGroupChat(ctx)) {
         groupReady = await ensureGroupReady(ctx);
-        if (!groupReady.ok && !isDotCmd) return;
+        if (!groupReady.ok && groupReady.status === 'rejected' && !isOwner(ctx)) return;
+        if (!groupReady.ok && !isDotCmd && text.toLowerCase() !== 'bot') return;
       }
 
       if (isPrivateBotBlocked(ctx)) {
@@ -2213,7 +2277,15 @@ if (bot) {
 
       // 1. PRIORITY HANDLER: "bot" (Group & Private, checks OWNER_ID first)
       if (text.toLowerCase().trim() === 'bot') {
-        if (isGroupChat(ctx) && !groupReady.ok) return;
+        if (isGroupChat(ctx) && !groupReady.ok) {
+          if (groupReady.status === 'rejected') return;
+          const lastWarn = groupNoticeCooldown.get(`unapp:${ctx.chat.id}`) || 0;
+          if (Date.now() - lastWarn > 15000) {
+            groupNoticeCooldown.set(`unapp:${ctx.chat.id}`, Date.now());
+            return ctx.reply('⏳ Grup ini menunggu persetujuan Owner Faiz (@istamina). Jadikan bot Admin grup atau tunggu ACC Owner.');
+          }
+          return;
+        }
         if (isOwner(ctx)) {
           return ctx.reply('halo owner spideriz bot yang ganteng, aku hadirrr');
         } else {
@@ -2300,23 +2372,23 @@ if (bot) {
       const argsText = spaceIdx === -1 ? '' : rawBody.slice(spaceIdx + 1).trim();
       const args = argsText ? argsText.split(/\s+/) : [];
 
-      // Group guard: must be approved by Owner Faiz AND bot must be group admin
+      // Group guard: pending/rejected groups require Owner ACC; only admin-moderation commands strictly require bot admin status
+      const botAdminRequiredCmds = new Set([
+        'open', 'close', 'pinchat', 'unpinchat', 'add', 'acc',
+        'antilink', 'antibadword', 'addbadword', 'antifoto', 'antistiker', 'antivideo', 'antitagsw', 'welcome'
+      ]);
       if (isGroupChat(ctx) && !isOwner(ctx)) {
         if (!groupReady.ok) {
+          if (groupReady.status === 'rejected') return;
           const lastWarn = groupNoticeCooldown.get(`unapp:${ctx.chat.id}`) || 0;
-          if (Date.now() - lastWarn > 60000) {
+          if (Date.now() - lastWarn > 15000) {
             groupNoticeCooldown.set(`unapp:${ctx.chat.id}`, Date.now());
-            return ctx.reply('⏳ Grup ini belum mendapat persetujuan Owner Faiz (@istamina). Pastikan bot sudah dijadikan Admin lalu tunggu ACC Owner.');
+            return ctx.reply('⏳ Grup ini belum mendapat persetujuan Owner Faiz (@istamina). Jadikan bot Admin grup atau tunggu ACC Owner.');
           }
           return;
         }
-        if (!(await isBotAdminInGroup(ctx))) {
-          const lastAdminWarn = groupNoticeCooldown.get(`noadmin:${ctx.chat.id}`) || 0;
-          if (Date.now() - lastAdminWarn > 30000) {
-            groupNoticeCooldown.set(`noadmin:${ctx.chat.id}`, Date.now());
-            return ctx.reply('⚠️ Bot wajib dijadikan Admin grup dulu agar bisa digunakan di grup ini!');
-          }
-          return;
+        if (botAdminRequiredCmds.has(cmd) && !(await isBotAdminInGroup(ctx))) {
+          return ctx.reply('⚠️ Bot wajib dijadikan Admin grup dulu agar bisa menjalankan fitur pengaturan/moderasi grup ini!');
         }
       }
 
@@ -3524,7 +3596,13 @@ if (bot) {
 
         if (cmd === 'hidetag') {
           const msg = argsText || 'Perhatian semuanya!';
-          const members = getGroupMembers(ctx.chat.id);
+          try {
+            const admins = await ctx.telegram.getChatAdministrators(ctx.chat.id);
+            for (const adm of admins) {
+              if (adm && adm.user && !adm.user.is_bot) upsertPassiveGroupMember(ctx.chat.id, adm.user);
+            }
+          } catch (_) {}
+          const members = getAllDiscoverableGroupMembers(ctx.chat.id, BOT_NUMERIC_ID);
           const tags = members.slice(0, 60).map(m => `<a href="tg://user?id=${m.user_id}">\u200B</a>`).join('');
           return ctx.reply(`${escapeHtml(msg)}${tags}`, { parse_mode: 'HTML' });
         }
@@ -3597,13 +3675,40 @@ if (bot) {
       // --- FUN COMMANDS ---
       if (cmd === 'jadian' || cmd === 'pasangantoday') {
         if (!isGroupChat(ctx)) return ctx.reply('Perintah ini hanya bisa dipakai di dalam grup.');
-        const members = getGroupMembers(ctx.chat.id);
-        if (members.length < 2) return ctx.reply('Minimal harus ada 2 member aktif di grup ini untuk dijodohkan!');
-        const idx1 = Math.floor(Math.random() * members.length);
-        let idx2 = Math.floor(Math.random() * members.length);
-        while (idx2 === idx1) idx2 = Math.floor(Math.random() * members.length);
-        const m1 = members[idx1];
-        const m2 = members[idx2];
+        try {
+          const admins = await ctx.telegram.getChatAdministrators(ctx.chat.id);
+          for (const adm of admins) {
+            if (adm && adm.user && !adm.user.is_bot) {
+              upsertPassiveGroupMember(ctx.chat.id, adm.user);
+            }
+          }
+        } catch (_) {}
+
+        const members = getAllDiscoverableGroupMembers(ctx.chat.id, BOT_NUMERIC_ID);
+        if (members.length < 2) {
+          return ctx.reply('Minimal harus ada 2 member yang terdata di grup ini untuk dijodohkan! Ajak member lain chat sebentar di grup agar terdata.');
+        }
+
+        // Uniform Fisher-Yates shuffle across ALL known group members (not biased to recent joiners/chatters)
+        const pool = [...members];
+        for (let i = pool.length - 1; i > 0; i--) {
+          const j = crypto.randomInt(0, i + 1);
+          [pool[i], pool[j]] = [pool[j], pool[i]];
+        }
+
+        let m1 = pool[0];
+        let m2 = pool[1];
+        if (pool.length >= 4) {
+          const lastCouple = db.prepare('SELECT user1_id, user2_id FROM couples WHERE group_id = ? ORDER BY created_at DESC LIMIT 1').get(String(ctx.chat.id));
+          if (lastCouple) {
+            const lastPair = new Set([String(lastCouple.user1_id), String(lastCouple.user2_id)]);
+            if (lastPair.has(String(m1.user_id)) && lastPair.has(String(m2.user_id))) {
+              m1 = pool[2];
+              m2 = pool[3];
+            }
+          }
+        }
+
         const wibDate = getWibParts().ddmmyyyy;
         const n1 = String(m1.user_id) === OWNER_ID ? 'Faiz 👑 [OWNER]' : m1.name;
         const n2 = String(m2.user_id) === OWNER_ID ? 'Faiz 👑 [OWNER]' : m2.name;
@@ -3613,7 +3718,7 @@ if (bot) {
           VALUES (?, ?, ?, ?, ?, ?, ?)
         `).run(String(ctx.chat.id), m1.user_id, n1, m2.user_id, n2, wibDate, Date.now());
 
-        const pct = Math.floor(Math.random() * 41) + 60;
+        const pct = crypto.randomInt(60, 101);
         return ctx.reply(
           `💘 ${cmd === 'jadian' ? 'CIYEEE JADIAN!' : 'PASANGAN HARI INI'}\n\n<a href="tg://user?id=${m1.user_id}">${escapeHtml(n1)}</a> ❤️ <a href="tg://user?id=${m2.user_id}">${escapeHtml(n2)}</a>\nKecocokan: ${pct}%\nTanggal: ${wibDate} WIB`,
           { parse_mode: 'HTML' }

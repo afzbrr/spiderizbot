@@ -403,8 +403,9 @@ function updateGroupField(groupId, field, value) {
 
 function trackGroupMember(groupId, user) {
   if (!user || user.is_bot) return;
-  const gid = String(groupId);
   const uid = String(user.id);
+  if (uid === '1087968824' || uid === '136817688' || uid === '777000') return;
+  const gid = String(groupId);
   const isOwnerUser = uid === OWNER_ID;
   const name = [user.first_name, user.last_name].filter(Boolean).join(' ') || user.username || (isOwnerUser ? 'faiz' : 'User');
   const username = user.username || (isOwnerUser ? 'istamina' : '');
@@ -421,8 +422,69 @@ function trackGroupMember(groupId, user) {
   `).run(gid, uid, name, username, now);
 }
 
+function upsertPassiveGroupMember(groupId, user) {
+  if (!user || user.is_bot) return;
+  const uid = String(user.id);
+  if (!/^\d+$/.test(uid) || uid === '1087968824' || uid === '136817688' || uid === '777000') return;
+  const gid = String(groupId);
+  const isOwnerUser = uid === OWNER_ID;
+  const name = [user.first_name, user.last_name].filter(Boolean).join(' ') || user.username || (isOwnerUser ? 'faiz' : 'User');
+  const username = user.username || (isOwnerUser ? 'istamina' : '');
+
+  db.prepare(`
+    INSERT INTO group_members (group_id, user_id, name, username, last_seen, message_count)
+    VALUES (?, ?, ?, ?, 0, 0)
+    ON CONFLICT(group_id, user_id) DO UPDATE SET
+      name = CASE WHEN excluded.name != '' THEN excluded.name ELSE group_members.name END,
+      username = CASE WHEN excluded.username != '' THEN excluded.username ELSE group_members.username END
+  `).run(gid, uid, name, username);
+}
+
+function removeGroupMember(groupId, userId) {
+  db.prepare('DELETE FROM group_members WHERE group_id = ? AND user_id = ?').run(String(groupId), String(userId));
+}
+
 function getGroupMembers(groupId) {
-  return db.prepare('SELECT * FROM group_members WHERE group_id = ? ORDER BY last_seen DESC').all(String(groupId));
+  return db.prepare(`
+    SELECT * FROM group_members
+    WHERE group_id = ? AND user_id NOT IN ('1087968824', '136817688', '777000')
+    ORDER BY last_seen DESC
+  `).all(String(groupId));
+}
+
+function getAllDiscoverableGroupMembers(groupId, excludeBotId = null) {
+  const gid = String(groupId);
+  const excluded = new Set(['1087968824', '136817688', '777000']);
+  if (excludeBotId) excluded.add(String(excludeBotId));
+
+  const map = new Map();
+  const addRow = (userId, name, username = '') => {
+    const uid = String(userId || '').trim();
+    if (!/^\d+$/.test(uid) || excluded.has(uid)) return;
+    if (!map.has(uid)) {
+      map.set(uid, {
+        user_id: uid,
+        name: uid === OWNER_ID ? 'faiz' : (String(name || '').trim() || (username ? `@${username}` : 'Member')),
+        username: String(username || '').trim()
+      });
+    }
+  };
+
+  for (const m of db.prepare('SELECT user_id, name, username FROM group_members WHERE group_id = ?').all(gid)) {
+    addRow(m.user_id, m.name, m.username);
+  }
+  for (const h of db.prepare('SELECT user_id, name, username FROM hbd WHERE group_id = ?').all(gid)) {
+    addRow(h.user_id, h.name, h.username);
+  }
+  for (const a of db.prepare('SELECT user_id, user_name FROM absen WHERE group_id = ?').all(gid)) {
+    addRow(a.user_id, a.user_name, '');
+  }
+  for (const c of db.prepare('SELECT user1_id, user1_name, user2_id, user2_name FROM couples WHERE group_id = ?').all(gid)) {
+    addRow(c.user1_id, c.user1_name, '');
+    addRow(c.user2_id, c.user2_name, '');
+  }
+
+  return Array.from(map.values());
 }
 
 function getAllUsers() {
@@ -658,6 +720,28 @@ function importDbSnapshot(snap) {
       }
     }
 
+    if (Array.isArray(snap.group_requests)) {
+      const existingCount = db.prepare('SELECT COUNT(*) AS c FROM group_requests').get().c;
+      if (existingCount === 0) {
+        const stmt = db.prepare(`
+          INSERT INTO group_requests (group_id, group_name, requester_id, requester_name, requester_username, bot_is_admin, status, created_at)
+          VALUES (@group_id, @group_name, @requester_id, @requester_name, @requester_username, @bot_is_admin, @status, @created_at)
+        `);
+        for (const r of snap.group_requests) {
+          stmt.run({
+            group_id: String(r.group_id),
+            group_name: r.group_name || 'Grup Telegram',
+            requester_id: String(r.requester_id || '0'),
+            requester_name: r.requester_name || 'Pengguna',
+            requester_username: r.requester_username || '',
+            bot_is_admin: Number(r.bot_is_admin ?? 0),
+            status: r.status || 'pending',
+            created_at: Number(r.created_at ?? Date.now())
+          });
+        }
+      }
+    }
+
     if (Array.isArray(snap.settings)) {
       const stmt = db.prepare(`
         INSERT OR IGNORE INTO settings (key, value, updated_at)
@@ -839,7 +923,10 @@ module.exports = {
   createGroupRequest,
   updateGroupRequestStatus,
   trackGroupMember,
+  upsertPassiveGroupMember,
+  removeGroupMember,
   getGroupMembers,
+  getAllDiscoverableGroupMembers,
   getAllUsers,
   getAllGroups,
   getTopUsers,
