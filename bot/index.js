@@ -80,7 +80,7 @@ const {
   getTruthOrDare
 } = require('./games');
 
-const { downloadMedia, downloadUrlAsBuffer, downloadUrlWithMeta } = require('./downloader');
+const { downloadMedia, downloadUrlAsBuffer, downloadUrlWithMeta, downloadSongByTitle } = require('./downloader');
 
 const DEFAULT_WM = 'SPIDERIZ BOT ON TELEGRAM @spideriz_bot';
 const GROUP_REJECT_TEXT = 'halo kak maaf permintaan masukin bot ke grup di tolak, silahkan kirim permintaan masukin bot lagi';
@@ -88,9 +88,11 @@ const QRIS_IMAGE_PATH = path.join(__dirname, '..', 'public', 'assets', 'aistudio
 const PORT = Number(process.env.PORT || 3000);
 const BOT_TOKEN = (process.env.BOT_TOKEN || '').trim();
 const START_TIME = Date.now();
+const ALLOWED_WEBHOOK_UPDATES = ['message', 'callback_query', 'my_chat_member', 'chat_member'];
 
 let botOnline = false;
 let botUsername = '@spideriz_bot';
+let liveWebhookUrl = '';
 
 process.on('uncaughtException', (err) => {
   console.error(`[${formatWib()}] Uncaught Exception:`, err && err.stack ? err.stack : err);
@@ -1120,18 +1122,92 @@ async function ensureRemoteReady() {
   return remoteReadyPromise;
 }
 
+function normalizeWebhookUrl(rawUrl) {
+  const trimmed = String(rawUrl || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    if (!parsed.pathname || parsed.pathname === '/') {
+      parsed.pathname = '/api/telegram';
+    }
+    return parsed.toString();
+  } catch (_) {
+    return '';
+  }
+}
+
+function resolveTargetWebhookUrl(req = null) {
+  const explicit = normalizeWebhookUrl(process.env.WEBHOOK_URL || '');
+  if (explicit) return explicit;
+  if (req) {
+    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+    const host = String(req.headers['x-forwarded-host'] || req.get('host') || '').split(',')[0].trim();
+    if (host && !/localhost|127\.0\.0\.1|0\.0\.0\.0/i.test(host)) {
+      return normalizeWebhookUrl(`${proto}://${host}/api/telegram`);
+    }
+  }
+  const vercelUrl = String(process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL || '').trim();
+  if (vercelUrl) {
+    return normalizeWebhookUrl(`https://${vercelUrl.replace(/^https?:\/\//i, '')}/api/telegram`);
+  }
+  return '';
+}
+
+let webhookEnsured = false;
+let webhookEnsurePromise = null;
+
+async function ensureWebhookIfNeeded(req = null) {
+  if (!bot || !IS_VERCEL || webhookEnsured) return liveWebhookUrl;
+  if (webhookEnsurePromise) return webhookEnsurePromise;
+  webhookEnsurePromise = (async () => {
+    try {
+      const targetUrl = resolveTargetWebhookUrl(req);
+      if (!targetUrl) return '';
+      const info = await Promise.race([
+        bot.telegram.getWebhookInfo(),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('getWebhookInfo timeout')), 3500))
+      ]).catch(() => null);
+
+      const currentUrl = info && info.url ? normalizeWebhookUrl(info.url) : '';
+      if (currentUrl !== targetUrl) {
+        await bot.telegram.setWebhook(targetUrl, {
+          drop_pending_updates: false,
+          allowed_updates: ALLOWED_WEBHOOK_UPDATES
+        });
+      }
+      liveWebhookUrl = targetUrl;
+      botOnline = true;
+      webhookEnsured = true;
+      return targetUrl;
+    } catch (err) {
+      console.error(`[${formatWib()}] ensureWebhookIfNeeded error:`, err && err.message ? err.message : err);
+      return '';
+    } finally {
+      webhookEnsurePromise = null;
+    }
+  })();
+  return webhookEnsurePromise;
+}
+
 // Express App & Web Dashboard
 const app = express();
 app.use(express.json({ limit: '5mb' }));
 app.use(express.static(path.join(__dirname, '..', 'web')));
 
 app.get('/api/health', (req, res) => {
+  if (IS_VERCEL && BOT_TOKEN && !webhookEnsured) {
+    ensureWebhookIfNeeded(req).catch(() => {});
+  }
+  const activeHook = liveWebhookUrl || normalizeWebhookUrl(process.env.WEBHOOK_URL || '');
   res.json({
     ok: true,
-    botOnline: IS_VERCEL ? Boolean(BOT_TOKEN) : botOnline,
-    mode: IS_VERCEL ? 'vercel-webhook' : 'server-polling',
+    botOnline: IS_VERCEL ? Boolean(BOT_TOKEN) : (botOnline || Boolean(liveWebhookUrl)),
+    mode: IS_VERCEL ? 'vercel-webhook' : (liveWebhookUrl ? 'remote-webhook-active' : 'server-polling'),
     tokenConfigured: Boolean(BOT_TOKEN),
     remoteStoreConfigured: isRemoteStoreConfigured(),
+    webhookConfigured: Boolean(activeHook),
+    webhookUrl: activeHook || null,
     botUsername,
     uptimeSeconds: Math.floor((Date.now() - START_TIME) / 1000),
     wibTime: formatWib()
@@ -1140,13 +1216,17 @@ app.get('/api/health', (req, res) => {
 
 app.get('/api/status', async (req, res) => {
   await ensureRemoteReady();
+  if (IS_VERCEL && BOT_TOKEN && !webhookEnsured) {
+    ensureWebhookIfNeeded(req).catch(() => {});
+  }
   const stats = getStats();
   const ownerRow = getUser(OWNER_ID);
   res.json({
-    botOnline: IS_VERCEL ? Boolean(BOT_TOKEN) : botOnline,
+    botOnline: IS_VERCEL ? Boolean(BOT_TOKEN) : (botOnline || Boolean(liveWebhookUrl)),
     tokenConfigured: Boolean(BOT_TOKEN),
     remoteStoreConfigured: isRemoteStoreConfigured(),
-    mode: IS_VERCEL ? 'webhook' : 'polling',
+    mode: IS_VERCEL ? 'webhook' : (liveWebhookUrl ? 'webhook-external' : 'polling'),
+    webhookUrl: liveWebhookUrl || normalizeWebhookUrl(process.env.WEBHOOK_URL || '') || null,
     botName: 'SPIDERIZ BOT',
     botUsername,
     owner: {
@@ -1207,9 +1287,20 @@ async function handleTelegramWebhook(req, res) {
     if (!update || typeof update !== 'object') {
       return res.status(200).json({ ok: true });
     }
-    await bot.handleUpdate(update);
+    if (IS_VERCEL && !webhookEnsured) {
+      liveWebhookUrl = resolveTargetWebhookUrl(req) || liveWebhookUrl;
+      webhookEnsured = true;
+      botOnline = true;
+    }
+    await Promise.race([
+      bot.handleUpdate(update),
+      new Promise((resolve) => setTimeout(resolve, 48000))
+    ]);
     if (isRemoteStoreConfigured()) {
-      await flushDbToRemote().catch(() => {});
+      await Promise.race([
+        flushDbToRemote().catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 3500))
+      ]);
     }
     return res.status(200).json({ ok: true });
   } catch (err) {
@@ -1218,24 +1309,30 @@ async function handleTelegramWebhook(req, res) {
   }
 }
 
-app.post('/api/telegram', handleTelegramWebhook);
+app.post(['/api/telegram', '/api/telegram/'], handleTelegramWebhook);
+app.post('/', (req, res, next) => {
+  if (req.body && typeof req.body.update_id === 'number') {
+    return handleTelegramWebhook(req, res);
+  }
+  return next();
+});
 
 app.get('/api/setup-webhook', async (req, res) => {
   if (!bot) {
     return res.status(503).json({ ok: false, error: 'BOT_TOKEN belum dikonfigurasi' });
   }
   try {
-    const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
-    const host = req.headers['x-forwarded-host'] || req.get('host');
-    const targetUrl = (process.env.WEBHOOK_URL || (host ? `${proto}://${host}/api/telegram` : '')).trim();
+    const targetUrl = resolveTargetWebhookUrl(req);
     if (!targetUrl) {
       return res.status(400).json({ ok: false, error: 'Host tidak terdeteksi untuk URL webhook' });
     }
     await bot.telegram.setWebhook(targetUrl, {
       drop_pending_updates: false,
-      allowed_updates: ['message', 'callback_query', 'my_chat_member', 'chat_member']
+      allowed_updates: ALLOWED_WEBHOOK_UPDATES
     });
     const info = await bot.telegram.getWebhookInfo();
+    liveWebhookUrl = targetUrl;
+    webhookEnsured = true;
     botOnline = true;
     return res.json({
       ok: true,
@@ -2611,6 +2708,19 @@ if (bot) {
             return;
           }
 
+          if (result.type === 'audio' && result.buffer) {
+            const safeTitle = String(result.title || 'SPIDERIZ Audio').replace(/[\\/:*?"<>|]/g, '').trim() || 'audio';
+            const ext = String(result.contentType || '').includes('mpeg') ? 'mp3' : 'm4a';
+            return await ctx.replyWithAudio(
+              { source: result.buffer, filename: `${safeTitle}.${ext}` },
+              {
+                title: result.title || 'SPIDERIZ Audio',
+                ...(result.artist ? { performer: result.artist } : {}),
+                ...(result.duration > 0 ? { duration: Math.round(result.duration) } : {})
+              }
+            );
+          }
+
           return await sendSingleByMeta(
             result.url,
             result.type,
@@ -2623,6 +2733,83 @@ if (bot) {
           console.error(`[${formatWib()}] downloader send error (${cmd}):`, sendErr.message);
           addLimit(ctx.from.id, 1);
           return ctx.reply('Gagal download. File terlalu besar atau sumber menolak koneksi. (Limit kamu sudah dikembalikan)');
+        }
+      }
+
+      if (cmd === 'lagu' || cmd === 'play' || cmd === 'song') {
+        const songQuery = String(argsText || '').trim();
+        if (!songQuery) {
+          return ctx.reply('Masukkan judul lagunya!\nContoh: .lagu Komang Raim Laode\nAtau: .lagu Gone Gone Gone Phillip Phillips');
+        }
+
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) {
+          return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+        }
+
+        await safeTelegramCall(
+          () => ctx.reply(`🎵 Sedang mencari lagu resmi "${songQuery}"...`, { reply_to_message_id: ctx.message.message_id }),
+          () => ctx.reply(`🎵 Sedang mencari lagu resmi "${songQuery}"...`)
+        ).catch(() => {});
+
+        let result;
+        try {
+          result = await withHeavyLock(() => downloadSongByTitle(songQuery));
+        } catch (err) {
+          console.error(`[${formatWib()}] downloadSongByTitle error:`, err.message);
+          result = { success: false };
+        }
+
+        if (!result || !result.success || (!result.url && !result.buffer)) {
+          addLimit(ctx.from.id, 1);
+          return ctx.reply(`Lagu "${songQuery}" tidak ditemukan atau sedang dibatasi. Coba tulis judul + nama penyanyinya! (Limit kamu sudah dikembalikan)`);
+        }
+
+        try {
+          let buffer = result.buffer || null;
+          let contentType = String(result.contentType || '').toLowerCase();
+          if (!buffer) {
+            const dl = await withHeavyLock(() =>
+              downloadUrlWithMeta(result.url, result.headers || {}, 48 * 1024 * 1024)
+            );
+            buffer = dl.buffer;
+            contentType = String(dl.contentType || '').toLowerCase();
+          }
+          if (!buffer || buffer.length < 4096) {
+            throw new Error('Empty audio buffer');
+          }
+
+          let thumbBuf = null;
+          if (result.thumbnailUrl) {
+            try {
+              const tRes = await axios.get(result.thumbnailUrl, { responseType: 'arraybuffer', timeout: 4000 });
+              if (tRes.data && Buffer.byteLength(tRes.data) > 512) {
+                thumbBuf = Buffer.from(tRes.data);
+              }
+            } catch (_) {}
+          }
+
+          const songTitle = String(result.title || songQuery).trim();
+          const songArtist = String(result.artist || 'Original Artist').trim();
+          const safeBase = `${songArtist} - ${songTitle}`.replace(/[\\/:*?"<>|]/g, '').trim().slice(0, 72) || 'lagu';
+          const ext = contentType.includes('mpeg') ? 'mp3' : (contentType.includes('ogg') ? 'ogg' : 'm4a');
+          const audioExtra = {
+            title: songTitle,
+            performer: songArtist,
+            caption: `🎵 ${songTitle} — ${songArtist}\n\nSPIDERIZ BOT`,
+            ...(result.duration > 0 ? { duration: Math.round(result.duration) } : {}),
+            ...(thumbBuf ? { thumbnail: { source: thumbBuf } } : {})
+          };
+
+          await safeTelegramCall(
+            () => ctx.replyWithAudio({ source: buffer, filename: `${safeBase}.${ext}` }, { ...audioExtra, reply_to_message_id: ctx.message.message_id }),
+            () => ctx.replyWithAudio({ source: buffer, filename: `${safeBase}.${ext}` }, audioExtra)
+          );
+          return;
+        } catch (sendErr) {
+          console.error(`[${formatWib()}] .lagu send error:`, sendErr.message);
+          addLimit(ctx.from.id, 1);
+          return ctx.reply(`Gagal mengirim audio "${songQuery}". Silakan coba lagi sebentar lagi! (Limit kamu sudah dikembalikan)`);
         }
       }
 
@@ -3869,17 +4056,31 @@ async function startPollingWithRetry() {
       botUsername = `@${me.username}`;
     }
 
-    const explicitWebhook = (process.env.WEBHOOK_URL || '').trim();
+    const explicitWebhook = normalizeWebhookUrl(process.env.WEBHOOK_URL || '');
     if (explicitWebhook) {
       await bot.telegram.setWebhook(explicitWebhook, {
         drop_pending_updates: false,
-        allowed_updates: ['message', 'callback_query', 'my_chat_member', 'chat_member']
+        allowed_updates: ALLOWED_WEBHOOK_UPDATES
       });
+      liveWebhookUrl = explicitWebhook;
       botOnline = true;
       lastPollAt = Date.now();
       pollingStarting = false;
       console.log(`[${formatWib()}] SPIDERIZ BOT (${botUsername}) mode WEBHOOK aktif: ${explicitWebhook}`);
       return;
+    }
+
+    // CRITICAL: Preserve any existing live Telegram webhook (e.g., Vercel 24/7 deployment) when running in a non-webhook environment
+    if (process.env.FORCE_LOCAL_POLLING !== '1') {
+      const currentWebhook = await bot.telegram.getWebhookInfo().catch(() => null);
+      if (currentWebhook && currentWebhook.url) {
+        liveWebhookUrl = currentWebhook.url;
+        botOnline = true;
+        lastPollAt = Date.now();
+        pollingStarting = false;
+        console.log(`[${formatWib()}] Webhook aktif terdeteksi (${currentWebhook.url}); polling lokal dilewati agar bot Vercel tetap online 24 jam.`);
+        return;
+      }
     }
 
     try {
@@ -3920,7 +4121,7 @@ async function startPollingWithRetry() {
 
     bot.launch({
       dropPendingUpdates: false,
-      allowedUpdates: ['message', 'callback_query', 'my_chat_member', 'chat_member']
+      allowedUpdates: ALLOWED_WEBHOOK_UPDATES
     }).then(() => {
       botOnline = false;
     }).catch((err) => {
@@ -3977,10 +4178,10 @@ if (!IS_VERCEL && require.main === module) {
 
       startPollingWithRetry();
 
-      // Watchdog ensures polling self-heals if connection drops or stalls silently
+      // Watchdog ensures polling self-heals if connection drops or stalls silently (never interrupts active external webhooks)
       setInterval(() => {
         const pollStale = Date.now() - lastPollAt > 120000;
-        if (BOT_TOKEN && !process.env.WEBHOOK_URL && !pollingStarting && (!botOnline || pollStale)) {
+        if (BOT_TOKEN && !process.env.WEBHOOK_URL && !liveWebhookUrl && !pollingStarting && (!botOnline || pollStale)) {
           console.log(`[${formatWib()}] Watchdog mendeteksi bot ${pollStale ? 'macet/stale' : 'offline'}, memulai ulang polling...`);
           try { if (botOnline) bot.stop('WATCHDOG'); } catch (_) {}
           botOnline = false;

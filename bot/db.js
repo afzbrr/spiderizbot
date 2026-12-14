@@ -745,30 +745,46 @@ function importDbSnapshot(snap) {
   return true;
 }
 
+let hydrateInFlight = null;
+let lastForceHydrateAt = 0;
+
 async function hydrateDbFromRemote(force = false) {
   if (remoteHydrated && !force) return false;
   if (!isRemoteStoreConfigured()) {
     remoteHydrated = true;
     return false;
   }
-  try {
-    const baseUrl = process.env.UPSTASH_REDIS_REST_URL.replace(/\/+$/, '');
-    const token = process.env.UPSTASH_REDIS_REST_TOKEN;
-    const res = await axios.get(`${baseUrl}/get/${REMOTE_SNAPSHOT_KEY}`, {
-      headers: { Authorization: `Bearer ${token}` },
-      timeout: 5000
-    });
-    const raw = res.data && res.data.result;
-    if (raw) {
-      const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
-      importDbSnapshot(parsed);
-    }
-    remoteHydrated = true;
-    return true;
-  } catch (err) {
-    console.error(`[${formatWib()}] Remote DB hydrate error:`, err.message);
+  const now = Date.now();
+  if (force && remoteHydrated && now - lastForceHydrateAt < 4000) {
     return false;
   }
+  if (hydrateInFlight) {
+    return hydrateInFlight;
+  }
+  hydrateInFlight = (async () => {
+    try {
+      const baseUrl = process.env.UPSTASH_REDIS_REST_URL.replace(/\/+$/, '');
+      const token = process.env.UPSTASH_REDIS_REST_TOKEN;
+      const res = await axios.get(`${baseUrl}/get/${REMOTE_SNAPSHOT_KEY}`, {
+        headers: { Authorization: `Bearer ${token}` },
+        timeout: 3500
+      });
+      const raw = res.data && res.data.result;
+      if (raw) {
+        const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        importDbSnapshot(parsed);
+      }
+      remoteHydrated = true;
+      lastForceHydrateAt = Date.now();
+      return true;
+    } catch (err) {
+      console.error(`[${formatWib()}] Remote DB hydrate error:`, err.message);
+      return false;
+    } finally {
+      hydrateInFlight = null;
+    }
+  })();
+  return hydrateInFlight;
 }
 
 async function flushDbToRemote() {
@@ -782,7 +798,7 @@ async function flushDbToRemote() {
         Authorization: `Bearer ${token}`,
         'Content-Type': 'text/plain'
       },
-      timeout: 5000
+      timeout: 3500
     });
     return true;
   } catch (err) {

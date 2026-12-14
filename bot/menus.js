@@ -67,9 +67,10 @@ const MENU_DOWNLOAD = `MENU DOWNLOAD
 .capcut (link)
 .am (link)
 .pinterest (link)
+.lagu (judul)
 
-Cara pakai: .tiktok <link>
-Bisa foto, video, reels, sesuai link yang dikirim.
+Cara pakai: .tiktok <link> atau .lagu <judul>
+Bisa foto, video, reels, sesuai link yang dikirim, atau download audio lagu full.
 Tanpa watermark semua.
 Untuk video, reply video dengan .toaudio untuk download audionya.`;
 
