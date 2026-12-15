@@ -77,16 +77,21 @@ const {
   flushDbToRemote,
   scheduleRemoteSync,
   getGiveawayDraft,
+  resetGiveawayDraft,
   saveGiveawayDraft,
   clearGiveawayDraft,
   createGiveaway,
+  updateGiveawayMessage,
+  deleteGiveaway,
   getActiveGiveaways,
   getGiveaway,
-  finishGiveaway,
+  finishGiveawayAtomically,
   addGiveawayParticipant,
+  getGiveawayParticipantCount,
   getGiveawayParticipants,
   getUserGiveaways,
-  getNextGiveawayNum
+  getNextGiveawayNum,
+  getGiveawayLeaderboard
 } = require('./db');
 
 const {
@@ -310,15 +315,54 @@ function buildStickerExif(packName, authorName) {
 
 function injectWebpExifChunk(webpBuf, exifPayload) {
   try {
+    if (!Buffer.isBuffer(webpBuf) || webpBuf.length < 20) return webpBuf;
     if (webpBuf.slice(0, 4).toString('ascii') !== 'RIFF' || webpBuf.slice(8, 12).toString('ascii') !== 'WEBP') {
       return webpBuf;
     }
-    const chunkTag = Buffer.from('EXIF', 'ascii');
+    const exifTag = Buffer.from('EXIF', 'ascii');
     const pad = exifPayload.length % 2 === 1 ? Buffer.from([0x00]) : Buffer.alloc(0);
-    const lenBuf = Buffer.alloc(4);
-    lenBuf.writeUInt32LE(exifPayload.length, 0);
-    const exifChunk = Buffer.concat([chunkTag, lenBuf, exifPayload, pad]);
-    const combined = Buffer.concat([webpBuf, exifChunk]);
+    const exifLenBuf = Buffer.alloc(4);
+    exifLenBuf.writeUInt32LE(exifPayload.length, 0);
+    const exifChunk = Buffer.concat([exifTag, exifLenBuf, exifPayload, pad]);
+
+    const firstTag = webpBuf.slice(12, 16).toString('ascii');
+    if (firstTag === 'VP8X') {
+      const copy = Buffer.from(webpBuf);
+      copy[20] = copy[20] | 0x08;
+      const combined = Buffer.concat([copy, exifChunk]);
+      combined.writeUInt32LE(combined.length - 8, 4);
+      return combined;
+    }
+
+    let width = 512;
+    let height = 512;
+    let hasAlpha = false;
+    if (firstTag === 'VP8L' && webpBuf.length >= 25 && webpBuf[20] === 0x2f) {
+      const bits = webpBuf.readUInt32LE(21);
+      width = (bits & 0x3fff) + 1;
+      height = ((bits >> 14) & 0x3fff) + 1;
+      hasAlpha = Boolean((bits >> 28) & 1);
+    } else if (firstTag === 'VP8 ' && webpBuf.length >= 30 && webpBuf[23] === 0x9d && webpBuf[24] === 0x01 && webpBuf[25] === 0x2a) {
+      width = webpBuf.readUInt16LE(26) & 0x3fff;
+      height = webpBuf.readUInt16LE(28) & 0x3fff;
+    }
+
+    const vp8x = Buffer.alloc(18);
+    vp8x.write('VP8X', 0, 4, 'ascii');
+    vp8x.writeUInt32LE(10, 4);
+    vp8x[8] = 0x08 | (hasAlpha ? 0x10 : 0x00);
+    const wm1 = Math.max(0, width - 1);
+    const hm1 = Math.max(0, height - 1);
+    vp8x[12] = wm1 & 0xff;
+    vp8x[13] = (wm1 >> 8) & 0xff;
+    vp8x[14] = (wm1 >> 16) & 0xff;
+    vp8x[15] = hm1 & 0xff;
+    vp8x[16] = (hm1 >> 8) & 0xff;
+    vp8x[17] = (hm1 >> 16) & 0xff;
+
+    const header = Buffer.from('RIFF\x00\x00\x00\x00WEBP', 'latin1');
+    const bodyChunks = webpBuf.slice(12);
+    const combined = Buffer.concat([header, vp8x, bodyChunks, exifChunk]);
     combined.writeUInt32LE(combined.length - 8, 4);
     return combined;
   } catch (_) {
@@ -750,7 +794,7 @@ async function fetchTelegramAvatarPng(ctx, userId, sizePx = 160) {
       return null;
     }
     const link = await ctx.telegram.getFileLink(fileId);
-    const res = await axios.get(link.href, { responseType: 'arraybuffer', timeout: 12000 });
+    const res = await axios.get(link.href, { responseType: 'arraybuffer', timeout: 4500 });
     const circleMask = Buffer.from(
       `<svg width="${sizePx}" height="${sizePx}" xmlns="http://www.w3.org/2000/svg"><circle cx="${sizePx / 2}" cy="${sizePx / 2}" r="${sizePx / 2}" fill="#ffffff"/></svg>`
     );
@@ -1425,6 +1469,8 @@ app.get('/api/leaderboard', async (req, res) => {
   });
 });
 
+let checkActiveGiveawaysLoop = null;
+
 async function handleTelegramWebhook(req, res) {
   try {
     if (IS_VERCEL && isRemoteStoreConfigured()) {
@@ -1450,6 +1496,9 @@ async function handleTelegramWebhook(req, res) {
         bot.handleUpdate(update),
         new Promise((resolve) => setTimeout(resolve, 48000))
       ]);
+      if (typeof checkActiveGiveawaysLoop === 'function') {
+        await checkActiveGiveawaysLoop().catch(() => {});
+      }
       if (isRemoteStoreConfigured()) {
         await Promise.race([
           flushDbToRemote().catch(() => {}),
@@ -2124,143 +2173,407 @@ if (bot) {
     } catch (_) {}
   });
 
-  bot.action(/^gw_join:(\d+)$/, async (ctx) => {
+  // --- GIVEAWAY SYSTEM & REAL-TIME ENGINE ---
+  const giveawayLocks = new Map();
+  const giveawayEditThrottle = new Map();
+  const giveawayScheduledTimers = new Map();
+
+  async function withGiveawayLock(gwId, fn) {
+    const key = String(gwId);
+    const prev = giveawayLocks.get(key) || Promise.resolve();
+    let release;
+    const next = new Promise((resolve) => { release = resolve; });
+    giveawayLocks.set(key, prev.then(() => next, () => next));
+    await prev;
     try {
-      const gwId = parseInt(ctx.match[1], 10);
-      const gw = getGiveaway(gwId);
-      if (!gw || gw.status !== 'active') {
-        return ctx.answerCbQuery('Giveaway sudah berakhir atau tidak ditemukan!', { show_alert: true });
+      return await fn();
+    } finally {
+      release();
+      if (giveawayLocks.get(key) === next) {
+        giveawayLocks.delete(key);
       }
-
-      const participants = getGiveawayParticipants(gwId);
-      if (participants.some(p => String(p.user_id) === String(ctx.from.id))) {
-        return ctx.answerCbQuery(`Kamu sudah terdaftar! Total peserta: ${participants.length} orang`, { show_alert: false });
-      }
-
-      if (gw.syarat && gw.syarat.startsWith('@')) {
-        try {
-          const member = await ctx.telegram.getChatMember(gw.syarat, ctx.from.id);
-          const status = member && member.status;
-          if (['left', 'kicked', 'banned'].includes(status)) {
-            return ctx.answerCbQuery(`⚠️ Kamu wajib join ${gw.syarat} terlebih dahulu untuk mengikuti giveaway ini!`, { show_alert: true });
-          }
-        } catch (_) {}
-      }
-
-      const res = addGiveawayParticipant(gwId, ctx.from);
-      if (!res.success) {
-        return ctx.answerCbQuery('Kamu sudah terdaftar sebelumnya!', { show_alert: false });
-      }
-
-      const totalCount = res.count;
-      await ctx.answerCbQuery(`Kamu terdaftar! Peserta ke-${totalCount}`, { show_alert: false });
-
-      const nowTs = Date.now();
-      if (!global.__gwLastEdit) global.__gwLastEdit = new Map();
-      const lastEdit = global.__gwLastEdit.get(gwId) || 0;
-      if (nowTs - lastEdit > 2000) {
-        global.__gwLastEdit.set(gwId, nowTs);
-        try {
-          const hadiahList = gw.hadiah.map((h, i) => `${i + 1}. ${h.name} (${h.winners} pemenang)`).join('\n');
-          let updatedText = `🎉 GIVEAWAY #${gw.giveaway_num} MULAI\n\nHADIAH:\n${hadiahList}\n\nSYARAT MENGIKUTI:\nWajib join channel: ${gw.syarat}`;
-          if (gw.has_pdn && gw.pdn) {
-            updatedText += `\nWajib pakai PDN: ${gw.pdn}`;
-          }
-          updatedText += `\n\nDurasi: ${gw.duration_text}\nSelesai: ${gw.end_time_str}\n\nTotal Peserta: ${totalCount} orang`;
-
-          const kb = Markup.inlineKeyboard([
-            [Markup.button.callback('🎉 IKUTI GIVEAWAY', `gw_join:${gwId}`)]
-          ]);
-          await ctx.telegram.editMessageText(gw.chat_id, gw.message_id, undefined, updatedText, kb);
-        } catch (_) {}
-      }
-    } catch (err) {
-      console.error('Giveaway join error:', err);
     }
-  });
+  }
 
-  async function checkActiveGiveawaysLoop() {
-    try {
-      const activeList = getActiveGiveaways();
-      const now = Date.now();
-      for (const gw of activeList) {
-        if (now >= gw.end_time_ts) {
-          await concludeGiveaway(gw);
+  function buildGiveawayStartText(gw, participantCount) {
+    const hadiahList = (gw.hadiah || []).map((h, i) => `${i + 1}. ${h.name} (${h.winners} pemenang)`).join('\n');
+    let text =
+      `🎉 GIVEAWAY #${gw.giveaway_num} MULAI\n\n` +
+      `HADIAH:\n${hadiahList}\n\n` +
+      `SYARAT MENGIKUTI:\n` +
+      `Wajib join channel: ${gw.syarat}`;
+    if (Number(gw.has_pdn) === 1 && gw.pdn) {
+      text += `\nWajib pakai PDN: ${gw.pdn}`;
+    }
+    text +=
+      `\n\nDurasi: ${gw.duration_text}\n` +
+      `Selesai: ${gw.end_time_str}\n\n` +
+      `Total Peserta: ${participantCount} orang`;
+    return text;
+  }
+
+  function buildGiveawayKeyboard(gwId) {
+    return Markup.inlineKeyboard([
+      [Markup.button.callback('🎉 IKUTI GIVEAWAY', `gw_join:${gwId}`)]
+    ]);
+  }
+
+  async function refreshGiveawayMessageCount(gwId) {
+    const gw = getGiveaway(gwId);
+    if (!gw || gw.status !== 'active' || !gw.message_id || !gw.chat_id) return;
+    const totalCount = getGiveawayParticipantCount(gwId);
+    const state = giveawayEditThrottle.get(String(gwId)) || { lastSent: 0, timer: null };
+    const now = Date.now();
+    const waitMs = 2000 - (now - state.lastSent);
+
+    const doEdit = async () => {
+      try {
+        const latestGw = getGiveaway(gwId);
+        if (!latestGw || latestGw.status !== 'active') return;
+        const latestCount = getGiveawayParticipantCount(gwId);
+        const text = buildGiveawayStartText(latestGw, latestCount);
+        await bot.telegram.editMessageText(latestGw.chat_id, latestGw.message_id, undefined, text, buildGiveawayKeyboard(gwId));
+      } catch (e) {
+        const msg = String((e && (e.description || e.message)) || '');
+        if (!/message is not modified|too many requests|retry after/i.test(msg)) {
+          // Non-fatal edit failure
         }
       }
-    } catch (err) {
-      console.error('Giveaway loop error:', err);
+    };
+
+    if (waitMs <= 0) {
+      if (state.timer) {
+        clearTimeout(state.timer);
+        state.timer = null;
+      }
+      state.lastSent = now;
+      giveawayEditThrottle.set(String(gwId), state);
+      await doEdit();
+    } else if (!state.timer) {
+      state.timer = setTimeout(() => {
+        state.timer = null;
+        state.lastSent = Date.now();
+        giveawayEditThrottle.set(String(gwId), state);
+        doEdit().catch(() => {});
+      }, waitMs + 50);
+      giveawayEditThrottle.set(String(gwId), state);
     }
   }
 
   async function concludeGiveaway(gw) {
-    try {
-      const participants = getGiveawayParticipants(gw.id);
-      const winnersLines = [];
-      const summaryLines = [];
+    if (!gw) return;
+    await withGiveawayLock(gw.id, async () => {
+      const fresh = getGiveaway(gw.id);
+      if (!fresh || fresh.status !== 'active') return;
+
+      const participants = getGiveawayParticipants(fresh.id);
       const shuffled = [...participants];
       for (let i = shuffled.length - 1; i > 0; i--) {
         const j = crypto.randomInt(0, i + 1);
         [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
       }
 
-      let participantIdx = 0;
-      for (let i = 0; i < gw.hadiah.length; i++) {
-        const h = gw.hadiah[i];
-        const prizeName = h.name;
-        const needWinners = h.winners || 1;
-        const assignedWinners = [];
+      const winnersLines = [];
+      const summaryLines = [];
+      let pIdx = 0;
 
-        for (let w = 0; w < needWinners; w++) {
-          if (participantIdx < shuffled.length) {
-            assignedWinners.push(shuffled[participantIdx]);
-            participantIdx++;
+      for (let i = 0; i < (fresh.hadiah || []).length; i++) {
+        const h = fresh.hadiah[i];
+        const prizeName = h.name;
+        const need = Math.max(1, Number(h.winners || 1));
+        const picked = [];
+        for (let w = 0; w < need; w++) {
+          if (pIdx < shuffled.length) {
+            picked.push(shuffled[pIdx]);
+            pIdx++;
           }
         }
-
-        if (assignedWinners.length > 0) {
-          const winnerTags = assignedWinners.map(p => (p.username ? p.username : p.user_name)).join(', ');
-          winnersLines.push(`${i + 1}. ${prizeName} → ${winnerTags}`);
-          summaryLines.push(`${i + 1}. ${prizeName} → ${winnerTags}`);
+        if (picked.length > 0) {
+          const tags = picked.map((p) => {
+            if (p.username) {
+              return p.username.startsWith('@') ? p.username : `@${p.username}`;
+            }
+            return p.user_name || `ID:${p.user_id}`;
+          }).join(', ');
+          winnersLines.push(`${i + 1}. ${prizeName} → ${tags}`);
+          summaryLines.push(`${i + 1}. ${prizeName} → ${tags}`);
         } else {
-          winnersLines.push(`${i + 1}. ${prizeName} → Belum ada pemenang (0 peserta)`);
-          summaryLines.push(`${i + 1}. ${prizeName} → Belum ada pemenang (0 peserta)`);
+          winnersLines.push(`${i + 1}. ${prizeName} → Tidak ada peserta`);
+          summaryLines.push(`${i + 1}. ${prizeName} → Tidak ada peserta`);
         }
       }
 
-      const finishText =
-        `🏁 GIVEAWAY #${gw.giveaway_num} SELESAI\n\n` +
-        `🎉 SELAMAT KEPADA PEMENANG 🎉\n\n` +
-        winnersLines.join('\n') +
-        `\n\nTERIMAKASI SUDAH IKUTAN GIVEAWAY\n\n` +
-        `CLAIM HADIAH: ${gw.claim}`;
+      const claimedOk = finishGiveawayAtomically(fresh.id, JSON.stringify(summaryLines));
+      if (!claimedOk) return;
 
-      finishGiveaway(gw.id, JSON.stringify(summaryLines));
+      const finishText =
+        `🏁 GIVEAWAY #${fresh.giveaway_num} SELESAI\n\n` +
+        `🎉 SELAMAT KEPADA PEMENANG 🎉\n\n` +
+        `${winnersLines.join('\n')}\n\n` +
+        `TERIMAKASI SUDAH IKUTAN GIVEAWAY\n\n` +
+        `CLAIM HADIAH: ${fresh.claim}`;
 
       let finishMsgId = null;
       try {
-        const sentFinish = await bot.telegram.sendMessage(gw.chat_id, finishText);
+        const sentFinish = await bot.telegram.sendMessage(fresh.chat_id, finishText);
         finishMsgId = sentFinish.message_id;
-      } catch (_) {}
+      } catch (err) {
+        console.error(`[${formatWib()}] Gagal kirim pengumuman giveaway #${fresh.id}:`, err.message);
+      }
 
       try {
-        if (gw.message_id) {
-          await bot.telegram.unpinChatMessage(gw.chat_id, gw.message_id);
+        if (fresh.message_id) {
+          await bot.telegram.unpinChatMessage(fresh.chat_id, fresh.message_id);
         }
       } catch (_) {}
 
       try {
         if (finishMsgId) {
-          await bot.telegram.pinChatMessage(gw.chat_id, finishMsgId, { disable_notification: true });
+          await bot.telegram.pinChatMessage(fresh.chat_id, finishMsgId, { disable_notification: true });
         }
       } catch (_) {}
 
+      const timer = giveawayScheduledTimers.get(String(fresh.id));
+      if (timer) {
+        clearTimeout(timer);
+        giveawayScheduledTimers.delete(String(fresh.id));
+      }
+      scheduleRemoteSync();
+    });
+  }
+
+  function scheduleGiveawayTimer(gw) {
+    if (!gw || gw.status !== 'active' || IS_VERCEL) return;
+    const key = String(gw.id);
+    if (giveawayScheduledTimers.has(key)) {
+      clearTimeout(giveawayScheduledTimers.get(key));
+    }
+    const delayMs = Math.max(0, Number(gw.end_time_ts) - Date.now());
+    const safeDelay = Math.min(delayMs, 2147483000);
+    const t = setTimeout(() => {
+      giveawayScheduledTimers.delete(key);
+      const latest = getGiveaway(gw.id);
+      if (!latest || latest.status !== 'active') return;
+      if (Date.now() >= latest.end_time_ts) {
+        concludeGiveaway(latest).catch(() => {});
+      } else {
+        scheduleGiveawayTimer(latest);
+      }
+    }, safeDelay);
+    if (t.unref) t.unref();
+    giveawayScheduledTimers.set(key, t);
+  }
+
+  checkActiveGiveawaysLoop = async function checkActiveGiveawaysLoop() {
+    try {
+      const activeList = getActiveGiveaways();
+      const now = Date.now();
+      for (const gw of activeList) {
+        if (now >= Number(gw.end_time_ts || 0)) {
+          await concludeGiveaway(gw);
+        } else if (!IS_VERCEL && !giveawayScheduledTimers.has(String(gw.id))) {
+          scheduleGiveawayTimer(gw);
+        }
+      }
     } catch (err) {
-      console.error('Conclude giveaway error:', err);
+      console.error(`[${formatWib()}] Giveaway loop error:`, err.message);
     }
   }
 
-  setInterval(checkActiveGiveawaysLoop, 10000);
+  if (!IS_VERCEL) {
+    setInterval(() => { checkActiveGiveawaysLoop().catch(() => {}); }, 5000).unref();
+  }
+
+  bot.action(/^gw_join:(\d+)$/, async (ctx) => {
+    try {
+      const gwId = parseInt(ctx.match[1], 10);
+      const gw = getGiveaway(gwId);
+      if (!gw || gw.status !== 'active') {
+        return ctx.answerCbQuery('Giveaway ini sudah berakhir!', { show_alert: true });
+      }
+      if (Date.now() >= Number(gw.end_time_ts || 0)) {
+        concludeGiveaway(gw).catch(() => {});
+        return ctx.answerCbQuery('Waktu giveaway sudah habis dan sedang diumumkan!', { show_alert: true });
+      }
+
+      const result = await withGiveawayLock(gwId, async () => {
+        const latestGw = getGiveaway(gwId);
+        if (!latestGw || latestGw.status !== 'active') {
+          return { ended: true };
+        }
+        const existingParticipants = getGiveawayParticipants(gwId);
+        if (existingParticipants.some((p) => String(p.user_id) === String(ctx.from.id))) {
+          return { already: true, count: existingParticipants.length };
+        }
+
+        // Check required channel/group membership
+        const checkTarget = latestGw.syarat && latestGw.syarat.startsWith('@') ? latestGw.syarat : latestGw.chat_id;
+        if (checkTarget) {
+          try {
+            const member = await ctx.telegram.getChatMember(checkTarget, ctx.from.id);
+            const st = member && member.status;
+            if (['left', 'kicked', 'banned'].includes(st)) {
+              return { notJoined: true, target: latestGw.syarat || 'channel syarat' };
+            }
+          } catch (_) {}
+        }
+
+        // Check PDN ONLY if PDN is configured (if /skip was used, has_pdn === 0 -> never check PDN!)
+        if (Number(latestGw.has_pdn) === 1 && latestGw.pdn) {
+          const pdnNeedle = String(latestGw.pdn).trim();
+          const fullName = [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(' ');
+          let hasPdn = fullName.toLowerCase().includes(pdnNeedle.toLowerCase());
+          if (!hasPdn) {
+            try {
+              const userChat = await Promise.race([
+                ctx.telegram.getChat(ctx.from.id),
+                new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 1500))
+              ]);
+              if (userChat && userChat.bio && String(userChat.bio).toLowerCase().includes(pdnNeedle.toLowerCase())) {
+                hasPdn = true;
+              }
+            } catch (_) {}
+          }
+          if (!hasPdn) {
+            return { missingPdn: true, pdn: pdnNeedle };
+          }
+        }
+
+        const addRes = addGiveawayParticipant(gwId, ctx.from);
+        return {
+          joinedNow: addRes.success,
+          already: addRes.alreadyJoined,
+          count: addRes.count
+        };
+      });
+
+      if (result.ended) {
+        return ctx.answerCbQuery('Giveaway ini sudah berakhir!', { show_alert: true });
+      }
+      if (result.notJoined) {
+        return ctx.answerCbQuery(`⚠️ Wajib join ${result.target} dulu sebelum ikut giveaway!`, { show_alert: true });
+      }
+      if (result.missingPdn) {
+        return ctx.answerCbQuery(`⚠️ Wajib pakai PDN "${result.pdn}" di nama/bio profil Telegram kamu!`, { show_alert: true });
+      }
+      if (result.already) {
+        return ctx.answerCbQuery(`Kamu sudah terdaftar! Total peserta: ${result.count} orang`, { show_alert: true });
+      }
+
+      await ctx.answerCbQuery(`Kamu terdaftar! Peserta ke-${result.count}`, { show_alert: true });
+      refreshGiveawayMessageCount(gwId).catch(() => {});
+    } catch (err) {
+      console.error(`[${formatWib()}] gw_join error:`, err.message);
+      try { await ctx.answerCbQuery('Sedang memproses, coba klik lagi sebentar.', { show_alert: false }); } catch (_) {}
+    }
+  });
+
+  // --- OWNER MENU CALLBACKS (/menuown) ---
+  function buildOwnerMenuPayload() {
+    const stats = getStats();
+    const text =
+      `👑 <b>MENU OWNER SPIDERIZ BOT</b>\n` +
+      `Owner: Faiz (@istamina)\n` +
+      `━━━━━━━━━━━━━━━━━━\n` +
+      `👥 Total User: <b>${stats.totalUsers}</b>\n` +
+      `🏘️ Total Grup: <b>${stats.totalGroups}</b>\n` +
+      `🎉 Giveaway Aktif: <b>${getActiveGiveaways().length}</b>\n\n` +
+      `📢 <b>Broadcast:</b>\n` +
+      `• <code>.broadcastbot pesan</code> — Kirim ke semua user\n` +
+      `• <code>.broadcastgrup pesan</code> — Kirim ke semua grup\n\n` +
+      `🏆 <b>Leaderboard:</b>\n` +
+      `Pilih tombol di bawah atau ketik <code>.leaderboarduser</code> / <code>.leaderboardgrup</code>`;
+    const kb = Markup.inlineKeyboard([
+      [
+        Markup.button.callback('👥 Leaderboard User', 'own_menu:lb_user'),
+        Markup.button.callback('🏘️ Leaderboard Grup', 'own_menu:lb_grup')
+      ],
+      [
+        Markup.button.callback('🎉 Leaderboard Giveaway', 'own_menu:lb_gw'),
+        Markup.button.callback('🔄 Refresh', 'own_menu:home')
+      ]
+    ]);
+    return { text, kb };
+  }
+
+  bot.action(/^own_menu:([a-z_]+)$/, async (ctx) => {
+    if (!isOwner(ctx)) {
+      return ctx.answerCbQuery('Kamu bukan owner!', { show_alert: true });
+    }
+    const mode = ctx.match[1];
+    await ctx.answerCbQuery().catch(() => {});
+    const backKb = Markup.inlineKeyboard([[Markup.button.callback('⬅️ Kembali ke /menuown', 'own_menu:home')]]);
+
+    if (mode === 'home') {
+      const payload = buildOwnerMenuPayload();
+      try {
+        await ctx.editMessageText(payload.text, { parse_mode: 'HTML', ...payload.kb });
+      } catch (_) {}
+      return;
+    }
+
+    if (mode === 'lb_user') {
+      const allReal = getAllUsers();
+      const top = getTopUsers(25);
+      const privateCount = allReal.filter((u) => Number(u.used_private) === 1).length;
+      const badge = (idx) => (idx === 0 ? '🥇' : idx === 1 ? '🥈' : idx === 2 ? '🥉' : '▫️');
+      const rows = top.map((u, idx) => {
+        const isOwn = String(u.id) === OWNER_ID || u.is_owner === 1;
+        const cleanName = escapeHtml(u.name || (isOwn ? 'Faiz' : 'Pengguna'));
+        const uname = u.push_name ? ` (@${escapeHtml(String(u.push_name).replace(/^@+/, ''))})` : '';
+        if (isOwn) {
+          return `👑 <b>${idx + 1}. ${cleanName} [OWNER]</b>${uname}\n     🪙 Unlimited Coin  •  🔥 Unlimited Limit`;
+        }
+        return `${badge(idx)} <b>${idx + 1}. ${cleanName}</b>${uname}\n     🪙 ${Number(u.coin ?? 0).toLocaleString('id-ID')} Coin  •  🔥 ${Number(u.limit_count ?? 0).toLocaleString('id-ID')} Limit  •  ⭐ Lv ${Number(u.level ?? 1)}`;
+      });
+      const msg =
+        `🏆 <b>LEADERBOARD USER SPIDERIZ BOT</b>\n` +
+        `👥 Total User: <b>${allReal.length}</b>  •  💬 Pribadi: <b>${privateCount}</b>\n` +
+        `━━━━━━━━━━━━━━━━━━\n\n` +
+        (rows.length ? rows.join('\n\n') : 'Belum ada data user.');
+      try {
+        await ctx.editMessageText(msg.slice(0, 4000), { parse_mode: 'HTML', ...backKb });
+      } catch (_) {}
+      return;
+    }
+
+    if (mode === 'lb_grup') {
+      const topGroups = getTopGroups(25);
+      const badge = (idx) => (idx === 0 ? '🥇' : idx === 1 ? '🥈' : idx === 2 ? '🥉' : '▫️');
+      const rows = topGroups.map((g, idx) => {
+        const safeTitle = escapeHtml(g.name || 'Grup Telegram');
+        const safeCount = Number(g.member_count || 0).toLocaleString('id-ID');
+        const linkLine = g.link ? `🔗 ${escapeHtml(g.link)}` : '🔒 <i>Grup Privat</i>';
+        return `${badge(idx)} <b>${idx + 1}. ${safeTitle}</b>\n     👥 ${safeCount} Member\n     ${linkLine}`;
+      });
+      const msg =
+        `🏆 <b>LEADERBOARD GRUP SPIDERIZ BOT</b>\n` +
+        `🏘️ Total Grup: <b>${topGroups.length}</b>\n` +
+        `━━━━━━━━━━━━━━━━━━\n\n` +
+        (rows.length ? rows.join('\n\n') : 'Belum ada data grup.');
+      try {
+        await ctx.editMessageText(msg.slice(0, 4000), { parse_mode: 'HTML', link_preview_options: { is_disabled: true }, ...backKb });
+      } catch (_) {}
+      return;
+    }
+
+    if (mode === 'lb_gw') {
+      const topGw = getGiveawayLeaderboard(25);
+      const badge = (idx) => (idx === 0 ? '🥇' : idx === 1 ? '🥈' : idx === 2 ? '🥉' : '▫️');
+      const rows = topGw.map((row, idx) => {
+        const cleanName = escapeHtml(row.creator_name || 'User');
+        const uname = row.username ? ` (@${escapeHtml(String(row.username).replace(/^@+/, ''))})` : '';
+        return `${badge(idx)} <b>${idx + 1}. ${cleanName}</b>${uname}\n     🎉 ${row.total_giveaways} Giveaway  •  👥 ${row.total_participants} Total Peserta`;
+      });
+      const msg =
+        `🎉 <b>LEADERBOARD PEMBUAT GIVEAWAY</b>\n` +
+        `━━━━━━━━━━━━━━━━━━\n\n` +
+        (rows.length ? rows.join('\n\n') : 'Belum ada giveaway yang dibuat.');
+      try {
+        await ctx.editMessageText(msg.slice(0, 4000), { parse_mode: 'HTML', ...backKb });
+      } catch (_) {}
+    }
+  });
 
   bot.on('new_chat_members', async (ctx) => {
     try {
@@ -2339,7 +2652,7 @@ if (bot) {
       }
 
     const caption = (ctx.message.caption || '').trim().toLowerCase();
-    const isStickerCaption = /^\.(stiker|sticker|s)(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption) || /^\/(stiker|sticker)(?:@spideriz_bot)?(?:\s|$)/i.test(caption);
+    const isStickerCaption = /^[./](stiker|sticker|s)(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption);
     if (isStickerCaption) {
       const limitCheck = useLimit(ctx.from.id, 1);
       if (!limitCheck.ok) {
@@ -2359,8 +2672,9 @@ if (bot) {
           return applyStickerWatermark(webp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
         });
         addCoin(ctx.from.id, 1);
-        return ctx.replyWithSticker({ source: wmWebp });
-      } catch (_) {
+        return await ctx.replyWithSticker({ source: wmWebp, filename: 'stiker.webp' });
+      } catch (err) {
+        console.error(`[${formatWib()}] photo .stiker error:`, err.message);
         addLimit(ctx.from.id, 1);
         return ctx.reply('Gagal membuat stiker dari foto ini. (Limit dikembalikan)');
       }
@@ -2525,7 +2839,8 @@ if (bot) {
           });
           addCoin(ctx.from.id, 1);
           return await ctx.replyWithSticker({ source: webmBuf, filename: 'video_stiker.webm' });
-        } catch (_) {
+        } catch (err) {
+          console.error(`[${formatWib()}] video .stiker error:`, err.message);
           addLimit(ctx.from.id, 1);
           return ctx.reply('Gagal mengubah video ke stiker (maksimal durasi 3 detik / ukuran kecil). (Limit dikembalikan)');
         }
@@ -2589,7 +2904,8 @@ if (bot) {
           });
           addCoin(ctx.from.id, 1);
           return await ctx.replyWithSticker({ source: webmBuf, filename: 'gif_stiker.webm' });
-        } catch (_) {
+        } catch (err) {
+          console.error(`[${formatWib()}] gif .stiker error:`, err.message);
           addLimit(ctx.from.id, 1);
           return ctx.reply('Gagal membuat stiker dari GIF ini. (Limit dikembalikan)');
         }
@@ -2634,7 +2950,8 @@ if (bot) {
           });
           addCoin(ctx.from.id, 1);
           return await ctx.replyWithSticker({ source: out.buffer, filename: out.filename });
-        } catch (_) {
+        } catch (err) {
+          console.error(`[${formatWib()}] doc .stiker error:`, err.message);
           addLimit(ctx.from.id, 1);
           return ctx.reply('Gagal mengubah file ini menjadi stiker. (Limit dikembalikan)');
         }
@@ -2655,8 +2972,16 @@ if (bot) {
       const rawText = (ctx.message.text || '').trim();
       if (!rawText) return;
 
-      // Support /cmd@spideriz_bot and /menu, /me, /help aliases in groups as well as .cmd
+      // Support /cmd@spideriz_bot and /cmd aliases for menu, sticker, giveaway, owner, and main commands
       const cleanBotUname = botUsername.replace(/^@/, '').toLowerCase();
+      const slashAllowedCmds = new Set([
+        'menu', 'me', 'help', 'pasangantoday', 'jadian', 'couplegc', 'lagu',
+        'menustiker', 'stiker', 'sticker', 's', 'brat', 'bratvid', 'ttp', 'attp',
+        'qc', 'stikerteksip', 'stikerteksip2', 'emojimix', 'toimage', 'toimg', 'wm',
+        'buatgiveaway', 'new', 'addhadiah', 'addpemenang', 'addsyarat', 'addclaim',
+        'addtime', 'addwaktu', 'addpdn', 'skip', 'data', 'post', 'mygiveaway', 'cancel',
+        'menuown', 'menurandom'
+      ]);
       let text = rawText;
       if (rawText.startsWith('/')) {
         const slashMatch = rawText.match(/^\/([a-z0-9_]+)(?:@([a-z0-9_]+))?(?:\s+([\s\S]*))?$/i);
@@ -2664,8 +2989,10 @@ if (bot) {
           const sCmd = slashMatch[1].toLowerCase();
           const sTarget = (slashMatch[2] || '').toLowerCase();
           const sRest = slashMatch[3] || '';
-          if ((sTarget && sTarget === cleanBotUname) || (!sTarget && ['menu', 'me', 'help', 'pasangantoday', 'jadian', 'couplegc', 'lagu'].includes(sCmd))) {
-            text = `.${sCmd === 'help' ? 'menu' : sCmd}${sRest ? ` ${sRest}` : ''}`;
+          if ((sTarget && sTarget === cleanBotUname) || (!sTarget && (!isGroupChat(ctx) || slashAllowedCmds.has(sCmd)))) {
+            if (sCmd !== 'start') {
+              text = `.${sCmd === 'help' ? 'menu' : sCmd}${sRest ? ` ${sRest}` : ''}`;
+            }
           }
         }
       }
@@ -2694,9 +3021,9 @@ if (bot) {
           return;
         }
         if (isOwner(ctx)) {
-          return ctx.reply('halo faiz ganteng, bot online ya abangku');
+          return ctx.reply('HALO FAIZ GANTENG, BOT ONLINE YA ABANGKU 🔥');
         } else {
-          return ctx.reply('halo, bot online ya, silahkan ketik .menu untuk melihat semua menu');
+          return ctx.reply('BOT ONLINE YA, silahkan ketik .menu untuk melihat semua menu');
         }
       }
 
@@ -3000,13 +3327,325 @@ if (bot) {
         );
       }
 
+      // --- GIVEAWAY BUILDER COMMANDS (PRIVATE CHAT ONLY) ---
+      const giveawayCmds = new Set([
+        'buatgiveaway', 'new', 'addhadiah', 'addpemenang', 'addsyarat',
+        'addclaim', 'addtime', 'addwaktu', 'addpdn', 'skip', 'data', 'post', 'mygiveaway', 'cancel'
+      ]);
+      if (giveawayCmds.has(cmd)) {
+        if (isGroupChat(ctx)) {
+          if (cmd === 'buatgiveaway' || cmd === 'new') {
+            return ctx.reply(`Maaf, .buatgiveaway hanya bisa di chat pribadi dengan bot ya! Chat bot dulu di sini: ${botUsername}`);
+          }
+          return ctx.reply('Command giveaway hanya bisa di chat pribadi ya!');
+        }
+
+        const gwFormatText =
+          `FORMAT GIVEAWAY\n` +
+          `Gunakan command:\n` +
+          `/addhadiah - untuk nama hadiah, contoh "daget 10k"\n` +
+          `/addpemenang - untuk jumlah pemenang\n` +
+          `/addsyarat - untuk channel/grup syarat giveaway\n` +
+          `/addclaim - untuk claim hadiah giveaway ke akun mana\n` +
+          `/addtime - untuk waktu giveaway, contoh "10.00 wib"\n` +
+          `/addpdn - untuk tambahkan pdn channel jika ada, kalo tidak ada /skip\n` +
+          `/data - untuk melihat format lengkap\n` +
+          `/post - untuk mulai giveaway`;
+
+        if (cmd === 'buatgiveaway' || cmd === 'new') {
+          resetGiveawayDraft(ctx.from.id);
+          return ctx.reply(gwFormatText);
+        }
+
+        if (cmd === 'cancel') {
+          clearGiveawayDraft(ctx.from.id);
+          return ctx.reply('❌ Draft giveaway kamu berhasil dibatalkan dan dihapus.');
+        }
+
+        if (cmd === 'mygiveaway') {
+          const list = getUserGiveaways(ctx.from.id);
+          if (list.length === 0) {
+            return ctx.reply('Kamu belum pernah membuat giveaway. Ketik .buatgiveaway untuk membuat!');
+          }
+          const lines = list.map((g) => {
+            const st = g.status === 'active' ? '🟢 AKTIF' : '🏁 SELESAI';
+            return `#${g.giveaway_num} | ${st} | ${g.syarat || g.chat_id}\n   Peserta: ${g.participant_count} orang | Selesai: ${g.end_time_str}`;
+          });
+          return ctx.reply(`🎉 DAFTAR GIVEAWAY KAMU\n\n${lines.join('\n\n')}`);
+        }
+
+        const draft = getGiveawayDraft(ctx.from.id);
+
+        if (cmd === 'addhadiah') {
+          if (!argsText) return ctx.reply('Contoh: /addhadiah daget 10k');
+          draft.hadiah.push({ name: argsText, winners: 1 });
+          saveGiveawayDraft(ctx.from.id, draft);
+          return ctx.reply(
+            `✅ Hadiah #${draft.hadiah.length} ditambahkan: "${argsText}" (1 pemenang)\n` +
+            `Ketik /addpemenang <angka> untuk ubah jumlah pemenang, atau /addhadiah lagi untuk tambah hadiah lain.`
+          );
+        }
+
+        if (cmd === 'addpemenang') {
+          if (draft.hadiah.length === 0) {
+            return ctx.reply('Belum ada hadiah! Tambahkan hadiah dulu dengan /addhadiah <nama>');
+          }
+          const num = parseInt(args[0] || '', 10);
+          if (!num || num < 1 || num > 100) {
+            return ctx.reply('Masukkan jumlah pemenang yang valid (1 - 100).\nContoh: /addpemenang 2');
+          }
+          draft.hadiah[draft.hadiah.length - 1].winners = num;
+          saveGiveawayDraft(ctx.from.id, draft);
+          const lastPrize = draft.hadiah[draft.hadiah.length - 1];
+          return ctx.reply(`✅ Jumlah pemenang untuk "${lastPrize.name}" diubah menjadi ${num} pemenang.`);
+        }
+
+        if (cmd === 'addsyarat') {
+          if (!argsText) return ctx.reply('Contoh: /addsyarat @channelsyarat');
+          let target = argsText.split(/\s+/)[0].trim();
+          if (target.startsWith('https://t.me/')) {
+            const slug = target.replace(/^https:\/\/t\.me\//i, '').split(/[/?#]/)[0];
+            if (slug && !slug.startsWith('+')) target = `@${slug}`;
+          }
+          if (!target.startsWith('@') && !/^-?\d+$/.test(target)) {
+            target = `@${target.replace(/^@+/, '')}`;
+          }
+          draft.syarat = target;
+          saveGiveawayDraft(ctx.from.id, draft);
+          return ctx.reply(
+            `✅ Channel/Grup syarat & tempat post diset: ${target}\n` +
+            `⚠️ Pastikan bot sudah dijadikan Admin di ${target} dengan izin kirim & sematkan pesan!`
+          );
+        }
+
+        if (cmd === 'addclaim') {
+          if (!argsText) return ctx.reply('Contoh: /addclaim @afzbrr');
+          draft.claim = argsText;
+          saveGiveawayDraft(ctx.from.id, draft);
+          return ctx.reply(`✅ Akun claim hadiah diset: ${argsText}`);
+        }
+
+        if (cmd === 'addtime' || cmd === 'addwaktu') {
+          if (!argsText) {
+            return ctx.reply('Contoh:\n/addtime 10.00 wib\natau\n/addtime 5 menit');
+          }
+          const monthsId = [
+            'januari', 'februari', 'maret', 'april', 'mei', 'juni',
+            'juli', 'agustus', 'september', 'oktober', 'november', 'desember'
+          ];
+          const monthLookup = {
+            januari: 0, jan: 0, februari: 1, feb: 1, maret: 2, mar: 2,
+            april: 3, apr: 3, mei: 4, juni: 5, jun: 5, juli: 6, jul: 6,
+            agustus: 7, agu: 7, agt: 7, september: 8, sep: 8, sept: 8,
+            oktober: 9, okt: 9, november: 10, nov: 10, desember: 11, des: 11
+          };
+          const formatDurationId = (diffMs) => {
+            const totalSec = Math.max(1, Math.round(diffMs / 1000));
+            if (totalSec < 60) return `${totalSec} detik`;
+            const totalMin = Math.max(1, Math.round(diffMs / 60000));
+            const days = Math.floor(totalMin / 1440);
+            const hours = Math.floor((totalMin % 1440) / 60);
+            const mins = totalMin % 60;
+            const parts = [];
+            if (days > 0) parts.push(`${days} hari`);
+            if (hours > 0) parts.push(`${hours} jam`);
+            if (mins > 0) parts.push(`${mins} menit`);
+            return parts.join(' ') || '1 menit';
+          };
+          const formatWibDateTime = (ms) => {
+            const d = new Date(ms + 7 * 3600 * 1000);
+            const day = d.getUTCDate();
+            const month = monthsId[d.getUTCMonth()];
+            const hh = String(d.getUTCHours()).padStart(2, '0');
+            const mm = String(d.getUTCMinutes()).padStart(2, '0');
+            return `${day} ${month} ${hh}.${mm} wib`;
+          };
+
+          const raw = argsText.trim().toLowerCase();
+          const nowMs = Date.now();
+          const wibNow = new Date(nowMs + 7 * 3600 * 1000);
+          let endTs = 0;
+          let durationText = '';
+
+          const clockMatch = raw.match(/^(\d{1,2})[.:](\d{2})(?:\s*wib)?$/i);
+          const dateClockMatch = raw.match(/^(\d{1,2})\s+([a-z]+)\s+(\d{1,2})[.:](\d{2})(?:\s*wib)?$/i);
+
+          if (clockMatch) {
+            const hh = parseInt(clockMatch[1], 10);
+            const mm = parseInt(clockMatch[2], 10);
+            if (hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+              return ctx.reply('Jam tidak valid! Contoh: /addtime 10.00 wib atau /addtime 20.30 wib');
+            }
+            endTs = Date.UTC(wibNow.getUTCFullYear(), wibNow.getUTCMonth(), wibNow.getUTCDate(), hh, mm, 0) - 7 * 3600 * 1000;
+            if (endTs <= nowMs) {
+              endTs += 24 * 3600 * 1000;
+            }
+            durationText = formatDurationId(endTs - nowMs);
+          } else if (dateClockMatch && monthLookup[dateClockMatch[2]] !== undefined) {
+            const dd = parseInt(dateClockMatch[1], 10);
+            const mo = monthLookup[dateClockMatch[2]];
+            const hh = parseInt(dateClockMatch[3], 10);
+            const mm = parseInt(dateClockMatch[4], 10);
+            if (dd < 1 || dd > 31 || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+              return ctx.reply('Tanggal/jam tidak valid! Contoh: /addtime 15 desember 10.00 wib');
+            }
+            let yr = wibNow.getUTCFullYear();
+            endTs = Date.UTC(yr, mo, dd, hh, mm, 0) - 7 * 3600 * 1000;
+            if (endTs <= nowMs) {
+              endTs = Date.UTC(yr + 1, mo, dd, hh, mm, 0) - 7 * 3600 * 1000;
+            }
+            durationText = formatDurationId(endTs - nowMs);
+          } else {
+            const unitRegex = /(\d+)\s*(detik|dtk|sec|s|menit|mnt|min|m|jam|hr|j|h|hari|day|d)/gi;
+            let m;
+            let totalMs = 0;
+            const durLabels = [];
+            while ((m = unitRegex.exec(raw)) !== null) {
+              const val = parseInt(m[1], 10);
+              const unit = m[2].toLowerCase();
+              if (!val || val <= 0) continue;
+              if (/^(detik|dtk|sec|s)$/.test(unit)) {
+                totalMs += val * 1000;
+                durLabels.push(`${val} detik`);
+              } else if (/^(menit|mnt|min|m)$/.test(unit)) {
+                totalMs += val * 60 * 1000;
+                durLabels.push(`${val} menit`);
+              } else if (/^(jam|j|h)$/.test(unit)) {
+                totalMs += val * 3600 * 1000;
+                durLabels.push(`${val} jam`);
+              } else if (/^(hari|hr|day|d)$/.test(unit)) {
+                totalMs += val * 86400 * 1000;
+                durLabels.push(`${val} hari`);
+              }
+            }
+            if (totalMs < 10000) {
+              return ctx.reply('Format waktu tidak dikenali (minimal 10 detik)!\nContoh: /addtime 10.00 wib atau /addtime 5 menit');
+            }
+            endTs = nowMs + Math.min(totalMs, 30 * 86400 * 1000);
+            durationText = durLabels.join(' ');
+          }
+
+          const endStr = formatWibDateTime(endTs);
+          draft.duration_text = durationText;
+          draft.end_time_ts = endTs;
+          draft.end_time_str = endStr;
+          saveGiveawayDraft(ctx.from.id, draft);
+          return ctx.reply(`✅ Waktu giveaway diset!\nDurasi: ${durationText}\nSelesai: ${endStr}`);
+        }
+
+        if (cmd === 'addpdn') {
+          if (!argsText) return ctx.reply('Contoh: /addpdn 🕷️ atau /addpdn FAIZ (atau ketik /skip jika tidak pakai PDN)');
+          draft.pdn = argsText;
+          draft.has_pdn = 1;
+          draft.pdn_skipped = 0;
+          saveGiveawayDraft(ctx.from.id, draft);
+          return ctx.reply(`✅ Syarat PDN diset: ${argsText}`);
+        }
+
+        if (cmd === 'skip') {
+          draft.pdn = '';
+          draft.has_pdn = 0;
+          draft.pdn_skipped = 1;
+          saveGiveawayDraft(ctx.from.id, draft);
+          return ctx.reply('✅ PDN di-skip! Giveaway ini TIDAK memakai syarat PDN.');
+        }
+
+        if (cmd === 'data') {
+          const nextNum = getNextGiveawayNum(ctx.from.id);
+          const hadiahLines = draft.hadiah.length > 0
+            ? draft.hadiah.map((h, i) => `${i + 1}. ${h.name} (${h.winners} pemenang)`).join('\n')
+            : '(belum diisi — ketik /addhadiah)';
+          const pdnLine = draft.has_pdn && draft.pdn ? `\nWajib pakai PDN: ${draft.pdn}` : '';
+          const preview =
+            `📋 PREVIEW GIVEAWAY #${nextNum}\n\n` +
+            `HADIAH:\n${hadiahLines}\n\n` +
+            `SYARAT MENGIKUTI:\n` +
+            `Wajib join channel: ${draft.syarat || '(belum diisi — ketik /addsyarat)'}` +
+            `${pdnLine}\n\n` +
+            `Durasi: ${draft.duration_text || '(belum diisi — ketik /addtime)'}\n` +
+            `Selesai: ${draft.end_time_str || '-'}\n` +
+            `Claim Hadiah: ${draft.claim || '(belum diisi — ketik /addclaim)'}\n\n` +
+            `Ketik /post jika semua data sudah lengkap!`;
+          return ctx.reply(preview);
+        }
+
+        if (cmd === 'post') {
+          const missing = [];
+          if (!draft.hadiah || draft.hadiah.length === 0) missing.push('/addhadiah');
+          if (!draft.syarat) missing.push('/addsyarat');
+          if (!draft.claim) missing.push('/addclaim');
+          if (!draft.end_time_ts) missing.push('/addtime');
+          if (missing.length > 0) {
+            return ctx.reply(`⚠️ Data giveaway belum lengkap! Lengkapi dulu:\n${missing.join(', ')}`);
+          }
+          if (Date.now() >= Number(draft.end_time_ts)) {
+            return ctx.reply('⚠️ Waktu giveaway sudah terlewat! Silakan atur ulang dengan /addtime');
+          }
+
+          let targetChatId = draft.syarat;
+          try {
+            const chatInfo = await ctx.telegram.getChat(draft.syarat);
+            if (chatInfo && chatInfo.id) {
+              targetChatId = String(chatInfo.id);
+            }
+          } catch (err) {
+            return ctx.reply(
+              `❌ Bot tidak bisa mengakses ${draft.syarat}!\n` +
+              `Pastikan username channel/grup benar dan bot sudah ditambahkan sebagai Admin di sana.`
+            );
+          }
+
+          const gwNum = getNextGiveawayNum(ctx.from.id);
+          const creatorName = plainTelegramName(ctx.from);
+          const gwId = createGiveaway(ctx.from.id, creatorName, targetChatId, 0, draft, gwNum);
+          const createdGw = getGiveaway(gwId);
+          const startText = buildGiveawayStartText(createdGw, 0);
+
+          let sentMsg;
+          try {
+            sentMsg = await bot.telegram.sendMessage(targetChatId, startText, buildGiveawayKeyboard(gwId));
+          } catch (err) {
+            deleteGiveaway(gwId);
+            return ctx.reply(
+              `❌ Gagal memposting giveaway ke ${draft.syarat}: ${err.description || err.message}\n` +
+              `Pastikan bot sudah menjadi Admin di channel/grup tersebut dengan izin kirim pesan.`
+            );
+          }
+
+          updateGiveawayMessage(gwId, targetChatId, sentMsg.message_id);
+          const finalGw = getGiveaway(gwId);
+
+          try {
+            await bot.telegram.pinChatMessage(targetChatId, sentMsg.message_id, { disable_notification: true });
+          } catch (_) {}
+
+          scheduleGiveawayTimer(finalGw);
+          clearGiveawayDraft(ctx.from.id);
+          scheduleRemoteSync();
+
+          return ctx.reply(
+            `✅ GIVEAWAY #${gwNum} BERHASIL DIPOSTING ke ${draft.syarat}!\n` +
+            `Selesai: ${finalGw.end_time_str}\n` +
+            `Pengumuman pemenang akan dikirim & disematkan otomatis tepat waktu.`
+          );
+        }
+      }
+
       // --- OWNER COMMANDS ---
+      if (cmd === 'menuown') {
+        if (!isOwner(ctx)) {
+          return ctx.reply('Kamu bukan owner!');
+        }
+        const payload = buildOwnerMenuPayload();
+        return ctx.reply(payload.text, { parse_mode: 'HTML', ...payload.kb });
+      }
+
       if ([
         'broadcastbot', 'broadcastgrup', 'leaderboarduser', 'leaderboardgrup',
         'leaderboardlimit', 'leaderboardcoin', 'pribadibot', 'publicbot', 'delete', 'del'
       ].includes(cmd)) {
         if (!isOwner(ctx)) {
-          return ctx.reply('Khusus owner!');
+          return ctx.reply('Kamu bukan owner!');
         }
 
         if (cmd === 'pribadibot') {
@@ -3717,7 +4356,7 @@ if (bot) {
               throw vidErr;
             }
           }
-          return await ctx.replyWithPhoto({ source: png }, { caption: 'SPIDERIZ BOT ON TELEGRAM @spideriz_bot' });
+          return await ctx.replyWithPhoto({ source: png, filename: 'toimage.png' }, { caption: 'SPIDERIZ BOT ON TELEGRAM @spideriz_bot' });
         } catch (err) {
           console.error(`[${formatWib()}] .toimage error:`, err.message);
           addLimit(ctx.from.id, 1);
@@ -3731,7 +4370,7 @@ if (bot) {
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         try {
           const webp = await createBratSticker(argsText, freshUser);
-          return ctx.replyWithSticker({ source: webp });
+          return await ctx.replyWithSticker({ source: webp, filename: 'brat.webp' });
         } catch (err) {
           addLimit(ctx.from.id, 1);
           console.error(`[${formatWib()}] .brat error:`, err.message);
@@ -3745,7 +4384,7 @@ if (bot) {
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         try {
           const res = await withHeavyLock(() => createBratVidSticker(argsText, freshUser));
-          return ctx.replyWithSticker({ source: res.buffer, filename: res.filename });
+          return await ctx.replyWithSticker({ source: res.buffer, filename: res.filename });
         } catch (err) {
           addLimit(ctx.from.id, 1);
           console.error(`[${formatWib()}] .bratvid error:`, err.message);
@@ -3759,9 +4398,10 @@ if (bot) {
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         try {
           const res = await createTtpSticker(argsText, freshUser, false);
-          return ctx.replyWithSticker({ source: res.buffer, filename: res.filename });
+          return await ctx.replyWithSticker({ source: res.buffer, filename: res.filename });
         } catch (err) {
           addLimit(ctx.from.id, 1);
+          console.error(`[${formatWib()}] .ttp error:`, err.message);
           return ctx.reply('Gagal membuat stiker ttp. (Limit dikembalikan)');
         }
       }
@@ -3772,9 +4412,10 @@ if (bot) {
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         try {
           const res = await withHeavyLock(() => createTtpSticker(argsText, freshUser, true));
-          return ctx.replyWithSticker({ source: res.buffer, filename: res.filename });
+          return await ctx.replyWithSticker({ source: res.buffer, filename: res.filename });
         } catch (err) {
           addLimit(ctx.from.id, 1);
+          console.error(`[${formatWib()}] .attp error:`, err.message);
           return ctx.reply('Gagal membuat stiker attp. (Limit dikembalikan)');
         }
       }
@@ -3795,9 +4436,10 @@ if (bot) {
           const sender = plainTelegramName(targetUser);
           const avatarPng = await fetchTelegramAvatarPng(ctx, targetUser.id, 160);
           const webp = await createQcSticker(parsed.text, sender, parsed.colorKey, freshUser, avatarPng);
-          return ctx.replyWithSticker({ source: webp });
+          return await ctx.replyWithSticker({ source: webp, filename: 'qc.webp' });
         } catch (err) {
           addLimit(ctx.from.id, 1);
+          console.error(`[${formatWib()}] .qc error:`, err.message);
           return ctx.reply('Gagal membuat stiker qc. (Limit dikembalikan)');
         }
       }
@@ -3815,9 +4457,10 @@ if (bot) {
           const targetUser = replyMsg && replyMsg.from ? replyMsg.from : ctx.from;
           const sender = plainTelegramName(targetUser);
           const webp = await createIphoneTextSticker(targetText, sender, freshUser);
-          return ctx.replyWithSticker({ source: webp });
+          return await ctx.replyWithSticker({ source: webp, filename: 'stikerteksip.webp' });
         } catch (err) {
           addLimit(ctx.from.id, 1);
+          console.error(`[${formatWib()}] .stikerteksip error:`, err.message);
           return ctx.reply('Gagal membuat stikerteksip. (Limit dikembalikan)');
         }
       }
@@ -3835,9 +4478,10 @@ if (bot) {
           const targetUser = replyMsg && replyMsg.from ? replyMsg.from : ctx.from;
           const sender = plainTelegramName(targetUser);
           const webp = await createIphoneChatQuoteSticker(targetText, sender, freshUser);
-          return ctx.replyWithSticker({ source: webp });
+          return await ctx.replyWithSticker({ source: webp, filename: 'stikerteksip2.webp' });
         } catch (err) {
           addLimit(ctx.from.id, 1);
+          console.error(`[${formatWib()}] .stikerteksip2 error:`, err.message);
           return ctx.reply('Gagal membuat stikerteksip2. (Limit dikembalikan)');
         }
       }
@@ -3849,9 +4493,10 @@ if (bot) {
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         try {
           const webp = await createEmojiMixSticker(pair[0], pair[1], freshUser);
-          return ctx.replyWithSticker({ source: webp });
+          return await ctx.replyWithSticker({ source: webp, filename: 'emojimix.webp' });
         } catch (err) {
           addLimit(ctx.from.id, 1);
+          console.error(`[${formatWib()}] .emojimix error:`, err.message);
           return ctx.reply('Gagal membuat stiker emojimix. (Limit dikembalikan)');
         }
       }
@@ -4959,6 +5604,9 @@ if (!IS_VERCEL && require.main === module) {
       }
 
       startPollingWithRetry();
+      if (typeof checkActiveGiveawaysLoop === 'function') {
+        checkActiveGiveawaysLoop().catch(() => {});
+      }
 
       // Watchdog ensures polling self-heals if connection drops or stalls silently (never interrupts active external webhooks)
       setInterval(() => {

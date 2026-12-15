@@ -151,7 +151,8 @@ function initDb() {
       end_time_ts INTEGER DEFAULT 0,
       end_time_str TEXT DEFAULT '',
       pdn TEXT DEFAULT '',
-      has_pdn INTEGER DEFAULT 0
+      has_pdn INTEGER DEFAULT 0,
+      pdn_skipped INTEGER DEFAULT 0
     );
 
     CREATE TABLE IF NOT EXISTS giveaways (
@@ -168,15 +169,15 @@ function initDb() {
       end_time_ts INTEGER,
       end_time_str TEXT,
       pdn TEXT,
-      has_pdn INTEGER,
+      has_pdn INTEGER DEFAULT 0,
       status TEXT DEFAULT 'active',
       winners_text TEXT DEFAULT '',
       created_at INTEGER
     );
 
     CREATE TABLE IF NOT EXISTS giveaway_participants (
-      giveaway_id INTEGER,
-      user_id TEXT,
+      giveaway_id INTEGER NOT NULL,
+      user_id TEXT NOT NULL,
       user_name TEXT,
       username TEXT,
       joined_at INTEGER,
@@ -229,46 +230,6 @@ function initDb() {
       receipt_hash TEXT DEFAULT '',
       verified_by TEXT DEFAULT '',
       created_at INTEGER
-    );
-
-    CREATE TABLE IF NOT EXISTS giveaway_drafts (
-      user_id TEXT PRIMARY KEY,
-      items TEXT DEFAULT '[]',
-      winners_count INTEGER DEFAULT 1,
-      syarat TEXT DEFAULT '',
-      claim TEXT DEFAULT '',
-      time_text TEXT DEFAULT '',
-      end_timestamp INTEGER DEFAULT 0,
-      pdn TEXT DEFAULT '',
-      skip_pdn INTEGER DEFAULT 0,
-      updated_at INTEGER
-    );
-
-    CREATE TABLE IF NOT EXISTS giveaways (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      giveaway_number INTEGER NOT NULL,
-      creator_id TEXT NOT NULL,
-      chat_id TEXT NOT NULL,
-      message_id INTEGER DEFAULT 0,
-      items TEXT DEFAULT '[]',
-      syarat TEXT DEFAULT '',
-      claim TEXT DEFAULT '',
-      time_text TEXT DEFAULT '',
-      end_timestamp INTEGER DEFAULT 0,
-      pdn TEXT DEFAULT '',
-      skip_pdn INTEGER DEFAULT 0,
-      status TEXT DEFAULT 'active',
-      winner_text TEXT DEFAULT '',
-      created_at INTEGER
-    );
-
-    CREATE TABLE IF NOT EXISTS giveaway_participants (
-      giveaway_id INTEGER NOT NULL,
-      user_id TEXT NOT NULL,
-      name TEXT,
-      username TEXT,
-      joined_at INTEGER,
-      PRIMARY KEY (giveaway_id, user_id)
     );
   `);
 
@@ -830,7 +791,10 @@ function exportDbSnapshot() {
     absen_sessions: db.prepare('SELECT * FROM absen_sessions').all(),
     absen: db.prepare('SELECT * FROM absen').all(),
     game_sessions: db.prepare('SELECT * FROM game_sessions').all(),
-    anonymous_sessions: db.prepare('SELECT * FROM anonymous_sessions').all()
+    anonymous_sessions: db.prepare('SELECT * FROM anonymous_sessions').all(),
+    giveaway_drafts: db.prepare('SELECT * FROM giveaway_drafts').all(),
+    giveaways: db.prepare('SELECT * FROM giveaways').all(),
+    giveaway_participants: db.prepare('SELECT * FROM giveaway_participants').all()
   };
 }
 
@@ -1037,6 +1001,75 @@ function importDbSnapshot(snap) {
         });
       }
     }
+
+    if (Array.isArray(snap.giveaway_drafts)) {
+      const stmt = db.prepare(`
+        INSERT OR REPLACE INTO giveaway_drafts (user_id, hadiah, syarat, claim, duration_text, end_time_ts, end_time_str, pdn, has_pdn, pdn_skipped)
+        VALUES (@user_id, @hadiah, @syarat, @claim, @duration_text, @end_time_ts, @end_time_str, @pdn, @has_pdn, @pdn_skipped)
+      `);
+      for (const d of snap.giveaway_drafts) {
+        stmt.run({
+          user_id: String(d.user_id),
+          hadiah: d.hadiah || '[]',
+          syarat: d.syarat || '',
+          claim: d.claim || '',
+          duration_text: d.duration_text || '',
+          end_time_ts: Number(d.end_time_ts ?? 0),
+          end_time_str: d.end_time_str || '',
+          pdn: d.pdn || '',
+          has_pdn: Number(d.has_pdn ?? 0),
+          pdn_skipped: Number(d.pdn_skipped ?? 0)
+        });
+      }
+    }
+
+    if (Array.isArray(snap.giveaways)) {
+      const stmt = db.prepare(`
+        INSERT INTO giveaways (id, giveaway_num, creator_id, creator_name, chat_id, message_id, hadiah, syarat, claim, duration_text, end_time_ts, end_time_str, pdn, has_pdn, status, winners_text, created_at)
+        VALUES (@id, @giveaway_num, @creator_id, @creator_name, @chat_id, @message_id, @hadiah, @syarat, @claim, @duration_text, @end_time_ts, @end_time_str, @pdn, @has_pdn, @status, @winners_text, @created_at)
+        ON CONFLICT(id) DO UPDATE SET
+          message_id = COALESCE(NULLIF(excluded.message_id, 0), giveaways.message_id),
+          status = CASE WHEN giveaways.status = 'finished' THEN 'finished' ELSE excluded.status END,
+          winners_text = CASE WHEN giveaways.winners_text != '' THEN giveaways.winners_text ELSE excluded.winners_text END
+      `);
+      for (const gw of snap.giveaways) {
+        stmt.run({
+          id: Number(gw.id),
+          giveaway_num: Number(gw.giveaway_num ?? 1),
+          creator_id: String(gw.creator_id || ''),
+          creator_name: gw.creator_name || 'User',
+          chat_id: String(gw.chat_id || ''),
+          message_id: Number(gw.message_id ?? 0),
+          hadiah: gw.hadiah || '[]',
+          syarat: gw.syarat || '',
+          claim: gw.claim || '',
+          duration_text: gw.duration_text || '',
+          end_time_ts: Number(gw.end_time_ts ?? 0),
+          end_time_str: gw.end_time_str || '',
+          pdn: gw.pdn || '',
+          has_pdn: Number(gw.has_pdn ?? 0),
+          status: gw.status || 'active',
+          winners_text: gw.winners_text || '',
+          created_at: Number(gw.created_at ?? Date.now())
+        });
+      }
+    }
+
+    if (Array.isArray(snap.giveaway_participants)) {
+      const stmt = db.prepare(`
+        INSERT OR IGNORE INTO giveaway_participants (giveaway_id, user_id, user_name, username, joined_at)
+        VALUES (@giveaway_id, @user_id, @user_name, @username, @joined_at)
+      `);
+      for (const p of snap.giveaway_participants) {
+        stmt.run({
+          giveaway_id: Number(p.giveaway_id),
+          user_id: String(p.user_id),
+          user_name: p.user_name || 'User',
+          username: p.username || '',
+          joined_at: Number(p.joined_at ?? Date.now())
+        });
+      }
+    }
   });
   tx();
   return true;
@@ -1117,20 +1150,41 @@ function getGiveawayDraft(userId) {
   const uid = String(userId);
   let row = db.prepare('SELECT * FROM giveaway_drafts WHERE user_id = ?').get(uid);
   if (!row) {
-    db.prepare('INSERT INTO giveaway_drafts (user_id, hadiah, syarat, claim, duration_text, end_time_ts, end_time_str, pdn, has_pdn) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(uid, '[]', '', '', '', 0, '', '', 0);
+    db.prepare('INSERT INTO giveaway_drafts (user_id, hadiah, syarat, claim, duration_text, end_time_ts, end_time_str, pdn, has_pdn, pdn_skipped) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(uid, '[]', '', '', '', 0, '', '', 0, 0);
     row = db.prepare('SELECT * FROM giveaway_drafts WHERE user_id = ?').get(uid);
   }
+  let hadiah = [];
+  try { hadiah = JSON.parse(row.hadiah || '[]'); } catch (_) {}
   return {
     ...row,
-    hadiah: JSON.parse(row.hadiah || '[]')
+    hadiah: Array.isArray(hadiah) ? hadiah : []
   };
+}
+
+function resetGiveawayDraft(userId) {
+  const uid = String(userId);
+  db.prepare(`
+    INSERT INTO giveaway_drafts (user_id, hadiah, syarat, claim, duration_text, end_time_ts, end_time_str, pdn, has_pdn, pdn_skipped)
+    VALUES (?, '[]', '', '', '', 0, '', '', 0, 0)
+    ON CONFLICT(user_id) DO UPDATE SET
+      hadiah = '[]',
+      syarat = '',
+      claim = '',
+      duration_text = '',
+      end_time_ts = 0,
+      end_time_str = '',
+      pdn = '',
+      has_pdn = 0,
+      pdn_skipped = 0
+  `).run(uid);
+  return getGiveawayDraft(uid);
 }
 
 function saveGiveawayDraft(userId, draft) {
   const uid = String(userId);
   db.prepare(`
-    INSERT INTO giveaway_drafts (user_id, hadiah, syarat, claim, duration_text, end_time_ts, end_time_str, pdn, has_pdn)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO giveaway_drafts (user_id, hadiah, syarat, claim, duration_text, end_time_ts, end_time_str, pdn, has_pdn, pdn_skipped)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(user_id) DO UPDATE SET
       hadiah = excluded.hadiah,
       syarat = excluded.syarat,
@@ -1139,17 +1193,19 @@ function saveGiveawayDraft(userId, draft) {
       end_time_ts = excluded.end_time_ts,
       end_time_str = excluded.end_time_str,
       pdn = excluded.pdn,
-      has_pdn = excluded.has_pdn
+      has_pdn = excluded.has_pdn,
+      pdn_skipped = excluded.pdn_skipped
   `).run(
     uid,
     JSON.stringify(draft.hadiah || []),
     draft.syarat || '',
     draft.claim || '',
     draft.duration_text || '',
-    draft.end_time_ts || 0,
+    Number(draft.end_time_ts || 0),
     draft.end_time_str || '',
     draft.pdn || '',
-    draft.has_pdn ? 1 : 0
+    draft.has_pdn ? 1 : 0,
+    draft.pdn_skipped ? 1 : 0
   );
 }
 
@@ -1162,55 +1218,77 @@ function createGiveaway(creatorId, creatorName, chatId, messageId, draft, giveaw
     INSERT INTO giveaways (giveaway_num, creator_id, creator_name, chat_id, message_id, hadiah, syarat, claim, duration_text, end_time_ts, end_time_str, pdn, has_pdn, status, winners_text, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', '', ?)
   `).run(
-    giveawayNum,
+    Number(giveawayNum),
     String(creatorId),
-    creatorName,
+    creatorName || 'User',
     String(chatId),
-    messageId,
-    JSON.stringify(draft.hadiah),
-    draft.syarat,
-    draft.claim,
-    draft.duration_text,
-    draft.end_time_ts,
-    draft.end_time_str,
-    draft.pdn,
-    draft.has_pdn,
+    Number(messageId || 0),
+    JSON.stringify(draft.hadiah || []),
+    draft.syarat || '',
+    draft.claim || '',
+    draft.duration_text || '',
+    Number(draft.end_time_ts || 0),
+    draft.end_time_str || '',
+    draft.pdn || '',
+    draft.has_pdn ? 1 : 0,
     Date.now()
   );
-  return info.lastInsertRowid;
+  return Number(info.lastInsertRowid);
+}
+
+function updateGiveawayMessage(id, chatId, messageId) {
+  db.prepare('UPDATE giveaways SET chat_id = ?, message_id = ? WHERE id = ?').run(String(chatId), Number(messageId), Number(id));
+}
+
+function deleteGiveaway(id) {
+  db.prepare('DELETE FROM giveaway_participants WHERE giveaway_id = ?').run(Number(id));
+  db.prepare('DELETE FROM giveaways WHERE id = ?').run(Number(id));
 }
 
 function getActiveGiveaways() {
-  return db.prepare("SELECT * FROM giveaways WHERE status = 'active'").all();
+  const rows = db.prepare("SELECT * FROM giveaways WHERE status = 'active'").all();
+  return rows.map((row) => {
+    let hadiah = [];
+    try { hadiah = JSON.parse(row.hadiah || '[]'); } catch (_) {}
+    return { ...row, hadiah: Array.isArray(hadiah) ? hadiah : [] };
+  });
 }
 
 function getGiveaway(id) {
   const row = db.prepare('SELECT * FROM giveaways WHERE id = ?').get(Number(id));
   if (!row) return null;
-  return {
-    ...row,
-    hadiah: JSON.parse(row.hadiah || '[]')
-  };
+  let hadiah = [];
+  try { hadiah = JSON.parse(row.hadiah || '[]'); } catch (_) {}
+  return { ...row, hadiah: Array.isArray(hadiah) ? hadiah : [] };
 }
 
-function finishGiveaway(id, winnersText) {
-  db.prepare("UPDATE giveaways SET status = 'finished', winners_text = ? WHERE id = ?").run(winnersText, Number(id));
+function finishGiveawayAtomically(id, winnersText) {
+  const res = db.prepare("UPDATE giveaways SET status = 'finished', winners_text = ? WHERE id = ? AND status = 'active'").run(winnersText, Number(id));
+  return res.changes > 0;
 }
 
 function addGiveawayParticipant(giveawayId, user) {
   const uid = String(user.id);
-  const name = user.name || [user.first_name, user.last_name].filter(Boolean).join(' ') || user.username || 'User';
+  const name = [user.first_name, user.last_name].filter(Boolean).join(' ').trim() || user.name || user.username || 'User';
   const uname = user.username ? `@${String(user.username).replace(/^@+/, '')}` : '';
-  try {
-    db.prepare(`
-      INSERT INTO giveaway_participants (giveaway_id, user_id, user_name, username, joined_at)
+  const tx = db.transaction(() => {
+    const info = db.prepare(`
+      INSERT OR IGNORE INTO giveaway_participants (giveaway_id, user_id, user_name, username, joined_at)
       VALUES (?, ?, ?, ?, ?)
     `).run(Number(giveawayId), uid, name, uname, Date.now());
     const countRow = db.prepare('SELECT COUNT(*) as cnt FROM giveaway_participants WHERE giveaway_id = ?').get(Number(giveawayId));
-    return { success: true, count: countRow ? countRow.cnt : 1 };
-  } catch (_) {
-    return { success: false, alreadyJoined: true };
-  }
+    const count = countRow ? Number(countRow.cnt) : 0;
+    if (info.changes === 0) {
+      return { success: false, alreadyJoined: true, count };
+    }
+    return { success: true, alreadyJoined: false, count };
+  });
+  return tx();
+}
+
+function getGiveawayParticipantCount(giveawayId) {
+  const row = db.prepare('SELECT COUNT(*) as cnt FROM giveaway_participants WHERE giveaway_id = ?').get(Number(giveawayId));
+  return row ? Number(row.cnt) : 0;
 }
 
 function getGiveawayParticipants(giveawayId) {
@@ -1218,12 +1296,33 @@ function getGiveawayParticipants(giveawayId) {
 }
 
 function getUserGiveaways(userId) {
-  return db.prepare('SELECT * FROM giveaways WHERE creator_id = ? ORDER BY id DESC LIMIT 20').all(String(userId));
+  const rows = db.prepare('SELECT * FROM giveaways WHERE creator_id = ? ORDER BY id DESC LIMIT 20').all(String(userId));
+  return rows.map((r) => ({
+    ...r,
+    participant_count: getGiveawayParticipantCount(r.id)
+  }));
 }
 
 function getNextGiveawayNum(userId) {
   const row = db.prepare('SELECT COUNT(*) as cnt FROM giveaways WHERE creator_id = ?').get(String(userId));
-  return (row ? row.cnt : 0) + 1;
+  return (row ? Number(row.cnt) : 0) + 1;
+}
+
+function getGiveawayLeaderboard(limit = 20) {
+  return db.prepare(`
+    SELECT
+      g.creator_id,
+      COALESCE(NULLIF(u.name, ''), g.creator_name, 'User') AS creator_name,
+      COALESCE(u.push_name, '') AS username,
+      COUNT(DISTINCT g.id) AS total_giveaways,
+      COUNT(gp.user_id) AS total_participants
+    FROM giveaways g
+    LEFT JOIN users u ON u.id = g.creator_id
+    LEFT JOIN giveaway_participants gp ON gp.giveaway_id = g.id
+    GROUP BY g.creator_id
+    ORDER BY total_giveaways DESC, total_participants DESC
+    LIMIT ?
+  `).all(Number(limit));
 }
 
 module.exports = {
@@ -1277,14 +1376,19 @@ module.exports = {
   flushDbToRemote,
   scheduleRemoteSync,
   getGiveawayDraft,
+  resetGiveawayDraft,
   saveGiveawayDraft,
   clearGiveawayDraft,
   createGiveaway,
+  updateGiveawayMessage,
+  deleteGiveaway,
   getActiveGiveaways,
   getGiveaway,
-  finishGiveaway,
+  finishGiveawayAtomically,
   addGiveawayParticipant,
+  getGiveawayParticipantCount,
   getGiveawayParticipants,
   getUserGiveaways,
-  getNextGiveawayNum
+  getNextGiveawayNum,
+  getGiveawayLeaderboard
 };

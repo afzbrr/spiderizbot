@@ -180,7 +180,7 @@ Harga Limit / Coin (QRIS Otomatis):
 
 Cara pakai:
 • Ketik .buylimit 200 atau .buycoin 500 -> kirim bukti bayar QRIS untuk dicek otomatis!
-• Ketik .buatgiveaway (di chat pribadi) -> untuk membuat giveaway real-time dengan tombol ikuti!`;
+• Ketik .buatgiveaway di chat pribadi bot untuk bikin giveaway real-time!`;
 
 const MENU_AI = `MENU AI
 .ngobrolai
