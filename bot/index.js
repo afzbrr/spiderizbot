@@ -75,7 +75,18 @@ const {
   isRemoteStoreConfigured,
   hydrateDbFromRemote,
   flushDbToRemote,
-  scheduleRemoteSync
+  scheduleRemoteSync,
+  getGiveawayDraft,
+  saveGiveawayDraft,
+  clearGiveawayDraft,
+  createGiveaway,
+  getActiveGiveaways,
+  getGiveaway,
+  finishGiveaway,
+  addGiveawayParticipant,
+  getGiveawayParticipants,
+  getUserGiveaways,
+  getNextGiveawayNum
 } = require('./db');
 
 const {
@@ -2112,6 +2123,144 @@ if (bot) {
       );
     } catch (_) {}
   });
+
+  bot.action(/^gw_join:(\d+)$/, async (ctx) => {
+    try {
+      const gwId = parseInt(ctx.match[1], 10);
+      const gw = getGiveaway(gwId);
+      if (!gw || gw.status !== 'active') {
+        return ctx.answerCbQuery('Giveaway sudah berakhir atau tidak ditemukan!', { show_alert: true });
+      }
+
+      const participants = getGiveawayParticipants(gwId);
+      if (participants.some(p => String(p.user_id) === String(ctx.from.id))) {
+        return ctx.answerCbQuery(`Kamu sudah terdaftar! Total peserta: ${participants.length} orang`, { show_alert: false });
+      }
+
+      if (gw.syarat && gw.syarat.startsWith('@')) {
+        try {
+          const member = await ctx.telegram.getChatMember(gw.syarat, ctx.from.id);
+          const status = member && member.status;
+          if (['left', 'kicked', 'banned'].includes(status)) {
+            return ctx.answerCbQuery(`⚠️ Kamu wajib join ${gw.syarat} terlebih dahulu untuk mengikuti giveaway ini!`, { show_alert: true });
+          }
+        } catch (_) {}
+      }
+
+      const res = addGiveawayParticipant(gwId, ctx.from);
+      if (!res.success) {
+        return ctx.answerCbQuery('Kamu sudah terdaftar sebelumnya!', { show_alert: false });
+      }
+
+      const totalCount = res.count;
+      await ctx.answerCbQuery(`Kamu terdaftar! Peserta ke-${totalCount}`, { show_alert: false });
+
+      const nowTs = Date.now();
+      if (!global.__gwLastEdit) global.__gwLastEdit = new Map();
+      const lastEdit = global.__gwLastEdit.get(gwId) || 0;
+      if (nowTs - lastEdit > 2000) {
+        global.__gwLastEdit.set(gwId, nowTs);
+        try {
+          const hadiahList = gw.hadiah.map((h, i) => `${i + 1}. ${h.name} (${h.winners} pemenang)`).join('\n');
+          let updatedText = `🎉 GIVEAWAY #${gw.giveaway_num} MULAI\n\nHADIAH:\n${hadiahList}\n\nSYARAT MENGIKUTI:\nWajib join channel: ${gw.syarat}`;
+          if (gw.has_pdn && gw.pdn) {
+            updatedText += `\nWajib pakai PDN: ${gw.pdn}`;
+          }
+          updatedText += `\n\nDurasi: ${gw.duration_text}\nSelesai: ${gw.end_time_str}\n\nTotal Peserta: ${totalCount} orang`;
+
+          const kb = Markup.inlineKeyboard([
+            [Markup.button.callback('🎉 IKUTI GIVEAWAY', `gw_join:${gwId}`)]
+          ]);
+          await ctx.telegram.editMessageText(gw.chat_id, gw.message_id, undefined, updatedText, kb);
+        } catch (_) {}
+      }
+    } catch (err) {
+      console.error('Giveaway join error:', err);
+    }
+  });
+
+  async function checkActiveGiveawaysLoop() {
+    try {
+      const activeList = getActiveGiveaways();
+      const now = Date.now();
+      for (const gw of activeList) {
+        if (now >= gw.end_time_ts) {
+          await concludeGiveaway(gw);
+        }
+      }
+    } catch (err) {
+      console.error('Giveaway loop error:', err);
+    }
+  }
+
+  async function concludeGiveaway(gw) {
+    try {
+      const participants = getGiveawayParticipants(gw.id);
+      const winnersLines = [];
+      const summaryLines = [];
+      const shuffled = [...participants];
+      for (let i = shuffled.length - 1; i > 0; i--) {
+        const j = crypto.randomInt(0, i + 1);
+        [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+      }
+
+      let participantIdx = 0;
+      for (let i = 0; i < gw.hadiah.length; i++) {
+        const h = gw.hadiah[i];
+        const prizeName = h.name;
+        const needWinners = h.winners || 1;
+        const assignedWinners = [];
+
+        for (let w = 0; w < needWinners; w++) {
+          if (participantIdx < shuffled.length) {
+            assignedWinners.push(shuffled[participantIdx]);
+            participantIdx++;
+          }
+        }
+
+        if (assignedWinners.length > 0) {
+          const winnerTags = assignedWinners.map(p => (p.username ? p.username : p.user_name)).join(', ');
+          winnersLines.push(`${i + 1}. ${prizeName} → ${winnerTags}`);
+          summaryLines.push(`${i + 1}. ${prizeName} → ${winnerTags}`);
+        } else {
+          winnersLines.push(`${i + 1}. ${prizeName} → Belum ada pemenang (0 peserta)`);
+          summaryLines.push(`${i + 1}. ${prizeName} → Belum ada pemenang (0 peserta)`);
+        }
+      }
+
+      const finishText =
+        `🏁 GIVEAWAY #${gw.giveaway_num} SELESAI\n\n` +
+        `🎉 SELAMAT KEPADA PEMENANG 🎉\n\n` +
+        winnersLines.join('\n') +
+        `\n\nTERIMAKASI SUDAH IKUTAN GIVEAWAY\n\n` +
+        `CLAIM HADIAH: ${gw.claim}`;
+
+      finishGiveaway(gw.id, JSON.stringify(summaryLines));
+
+      let finishMsgId = null;
+      try {
+        const sentFinish = await bot.telegram.sendMessage(gw.chat_id, finishText);
+        finishMsgId = sentFinish.message_id;
+      } catch (_) {}
+
+      try {
+        if (gw.message_id) {
+          await bot.telegram.unpinChatMessage(gw.chat_id, gw.message_id);
+        }
+      } catch (_) {}
+
+      try {
+        if (finishMsgId) {
+          await bot.telegram.pinChatMessage(gw.chat_id, finishMsgId, { disable_notification: true });
+        }
+      } catch (_) {}
+
+    } catch (err) {
+      console.error('Conclude giveaway error:', err);
+    }
+  }
+
+  setInterval(checkActiveGiveawaysLoop, 10000);
 
   bot.on('new_chat_members', async (ctx) => {
     try {

@@ -142,6 +142,47 @@ function initDb() {
       UNIQUE(group_id, user_id)
     );
 
+    CREATE TABLE IF NOT EXISTS giveaway_drafts (
+      user_id TEXT PRIMARY KEY,
+      hadiah TEXT DEFAULT '[]',
+      syarat TEXT DEFAULT '',
+      claim TEXT DEFAULT '',
+      duration_text TEXT DEFAULT '',
+      end_time_ts INTEGER DEFAULT 0,
+      end_time_str TEXT DEFAULT '',
+      pdn TEXT DEFAULT '',
+      has_pdn INTEGER DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS giveaways (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      giveaway_num INTEGER,
+      creator_id TEXT,
+      creator_name TEXT,
+      chat_id TEXT,
+      message_id INTEGER,
+      hadiah TEXT,
+      syarat TEXT,
+      claim TEXT,
+      duration_text TEXT,
+      end_time_ts INTEGER,
+      end_time_str TEXT,
+      pdn TEXT,
+      has_pdn INTEGER,
+      status TEXT DEFAULT 'active',
+      winners_text TEXT DEFAULT '',
+      created_at INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS giveaway_participants (
+      giveaway_id INTEGER,
+      user_id TEXT,
+      user_name TEXT,
+      username TEXT,
+      joined_at INTEGER,
+      PRIMARY KEY (giveaway_id, user_id)
+    );
+
     CREATE TABLE IF NOT EXISTS gifts (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       sender_id TEXT NOT NULL,
@@ -1072,6 +1113,119 @@ function scheduleRemoteSync() {
   }, 8000);
 }
 
+function getGiveawayDraft(userId) {
+  const uid = String(userId);
+  let row = db.prepare('SELECT * FROM giveaway_drafts WHERE user_id = ?').get(uid);
+  if (!row) {
+    db.prepare('INSERT INTO giveaway_drafts (user_id, hadiah, syarat, claim, duration_text, end_time_ts, end_time_str, pdn, has_pdn) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(uid, '[]', '', '', '', 0, '', '', 0);
+    row = db.prepare('SELECT * FROM giveaway_drafts WHERE user_id = ?').get(uid);
+  }
+  return {
+    ...row,
+    hadiah: JSON.parse(row.hadiah || '[]')
+  };
+}
+
+function saveGiveawayDraft(userId, draft) {
+  const uid = String(userId);
+  db.prepare(`
+    INSERT INTO giveaway_drafts (user_id, hadiah, syarat, claim, duration_text, end_time_ts, end_time_str, pdn, has_pdn)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(user_id) DO UPDATE SET
+      hadiah = excluded.hadiah,
+      syarat = excluded.syarat,
+      claim = excluded.claim,
+      duration_text = excluded.duration_text,
+      end_time_ts = excluded.end_time_ts,
+      end_time_str = excluded.end_time_str,
+      pdn = excluded.pdn,
+      has_pdn = excluded.has_pdn
+  `).run(
+    uid,
+    JSON.stringify(draft.hadiah || []),
+    draft.syarat || '',
+    draft.claim || '',
+    draft.duration_text || '',
+    draft.end_time_ts || 0,
+    draft.end_time_str || '',
+    draft.pdn || '',
+    draft.has_pdn ? 1 : 0
+  );
+}
+
+function clearGiveawayDraft(userId) {
+  db.prepare('DELETE FROM giveaway_drafts WHERE user_id = ?').run(String(userId));
+}
+
+function createGiveaway(creatorId, creatorName, chatId, messageId, draft, giveawayNum) {
+  const info = db.prepare(`
+    INSERT INTO giveaways (giveaway_num, creator_id, creator_name, chat_id, message_id, hadiah, syarat, claim, duration_text, end_time_ts, end_time_str, pdn, has_pdn, status, winners_text, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', '', ?)
+  `).run(
+    giveawayNum,
+    String(creatorId),
+    creatorName,
+    String(chatId),
+    messageId,
+    JSON.stringify(draft.hadiah),
+    draft.syarat,
+    draft.claim,
+    draft.duration_text,
+    draft.end_time_ts,
+    draft.end_time_str,
+    draft.pdn,
+    draft.has_pdn,
+    Date.now()
+  );
+  return info.lastInsertRowid;
+}
+
+function getActiveGiveaways() {
+  return db.prepare("SELECT * FROM giveaways WHERE status = 'active'").all();
+}
+
+function getGiveaway(id) {
+  const row = db.prepare('SELECT * FROM giveaways WHERE id = ?').get(Number(id));
+  if (!row) return null;
+  return {
+    ...row,
+    hadiah: JSON.parse(row.hadiah || '[]')
+  };
+}
+
+function finishGiveaway(id, winnersText) {
+  db.prepare("UPDATE giveaways SET status = 'finished', winners_text = ? WHERE id = ?").run(winnersText, Number(id));
+}
+
+function addGiveawayParticipant(giveawayId, user) {
+  const uid = String(user.id);
+  const name = user.name || [user.first_name, user.last_name].filter(Boolean).join(' ') || user.username || 'User';
+  const uname = user.username ? `@${String(user.username).replace(/^@+/, '')}` : '';
+  try {
+    db.prepare(`
+      INSERT INTO giveaway_participants (giveaway_id, user_id, user_name, username, joined_at)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(Number(giveawayId), uid, name, uname, Date.now());
+    const countRow = db.prepare('SELECT COUNT(*) as cnt FROM giveaway_participants WHERE giveaway_id = ?').get(Number(giveawayId));
+    return { success: true, count: countRow ? countRow.cnt : 1 };
+  } catch (_) {
+    return { success: false, alreadyJoined: true };
+  }
+}
+
+function getGiveawayParticipants(giveawayId) {
+  return db.prepare('SELECT * FROM giveaway_participants WHERE giveaway_id = ? ORDER BY joined_at ASC').all(Number(giveawayId));
+}
+
+function getUserGiveaways(userId) {
+  return db.prepare('SELECT * FROM giveaways WHERE creator_id = ? ORDER BY id DESC LIMIT 20').all(String(userId));
+}
+
+function getNextGiveawayNum(userId) {
+  const row = db.prepare('SELECT COUNT(*) as cnt FROM giveaways WHERE creator_id = ?').get(String(userId));
+  return (row ? row.cnt : 0) + 1;
+}
+
 module.exports = {
   db,
   OWNER_ID,
@@ -1121,5 +1275,16 @@ module.exports = {
   isRemoteStoreConfigured,
   hydrateDbFromRemote,
   flushDbToRemote,
-  scheduleRemoteSync
+  scheduleRemoteSync,
+  getGiveawayDraft,
+  saveGiveawayDraft,
+  clearGiveawayDraft,
+  createGiveaway,
+  getActiveGiveaways,
+  getGiveaway,
+  finishGiveaway,
+  addGiveawayParticipant,
+  getGiveawayParticipants,
+  getUserGiveaways,
+  getNextGiveawayNum
 };
