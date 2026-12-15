@@ -189,6 +189,46 @@ function initDb() {
       verified_by TEXT DEFAULT '',
       created_at INTEGER
     );
+
+    CREATE TABLE IF NOT EXISTS giveaway_drafts (
+      user_id TEXT PRIMARY KEY,
+      items TEXT DEFAULT '[]',
+      winners_count INTEGER DEFAULT 1,
+      syarat TEXT DEFAULT '',
+      claim TEXT DEFAULT '',
+      time_text TEXT DEFAULT '',
+      end_timestamp INTEGER DEFAULT 0,
+      pdn TEXT DEFAULT '',
+      skip_pdn INTEGER DEFAULT 0,
+      updated_at INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS giveaways (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      giveaway_number INTEGER NOT NULL,
+      creator_id TEXT NOT NULL,
+      chat_id TEXT NOT NULL,
+      message_id INTEGER DEFAULT 0,
+      items TEXT DEFAULT '[]',
+      syarat TEXT DEFAULT '',
+      claim TEXT DEFAULT '',
+      time_text TEXT DEFAULT '',
+      end_timestamp INTEGER DEFAULT 0,
+      pdn TEXT DEFAULT '',
+      skip_pdn INTEGER DEFAULT 0,
+      status TEXT DEFAULT 'active',
+      winner_text TEXT DEFAULT '',
+      created_at INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS giveaway_participants (
+      giveaway_id INTEGER NOT NULL,
+      user_id TEXT NOT NULL,
+      name TEXT,
+      username TEXT,
+      joined_at INTEGER,
+      PRIMARY KEY (giveaway_id, user_id)
+    );
   `);
 
   const ensureColumn = (table, col, def) => {
