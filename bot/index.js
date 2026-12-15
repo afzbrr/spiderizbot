@@ -19,7 +19,7 @@ const FFMPEG_BIN = (() => {
   return 'ffmpeg';
 })();
 
-const { waitUntil: vercelWaitUntil } = (() => {
+const { waitUntil: vercelWaitUntil, getContext: vercelGetContext } = (() => {
   try {
     return require('@vercel/functions');
   } catch (_) {
@@ -379,6 +379,25 @@ async function applyStickerWatermark(webpBuffer, packName = DEFAULT_WM, authorNa
   }
 }
 
+async function sendStickerSafe(ctx, buffer, filename, fallbackFn = null) {
+  try {
+    return await ctx.replyWithSticker({ source: buffer, filename });
+  } catch (err) {
+    console.error(`[${formatWib()}] sendSticker primary failed (${filename}):`, err && (err.description || err.message || err));
+    if (typeof fallbackFn === 'function') {
+      const fb = await fallbackFn();
+      if (fb && fb.buffer) {
+        return await ctx.replyWithSticker({ source: fb.buffer, filename: fb.filename || 'sticker.webp' });
+      }
+    }
+    if (String(filename).endsWith('.webp')) {
+      const plainWebp = await sharp(buffer).webp({ quality: 90 }).toBuffer();
+      return await ctx.replyWithSticker({ source: plainWebp, filename: 'sticker.webp' });
+    }
+    throw err;
+  }
+}
+
 function wrapTextLines(text, maxChars = 18, maxLines = 8) {
   const words = String(text || '').trim().split(/\s+/);
   const lines = [];
@@ -470,10 +489,11 @@ async function encodeFramesToWebmSticker(frameEntries, transparent = false) {
         '-i', concatPath,
         '-c:v', 'libvpx-vp9',
         '-pix_fmt', transparent ? 'yuva420p' : 'yuv420p',
-        '-vf', 'scale=512:512,fps=30',
+        '-vf', 'scale=512:512,fps=15',
         '-b:v', bitrate,
         '-crf', crf,
-        '-deadline', 'good',
+        '-deadline', 'realtime',
+        '-cpu-used', '8',
         '-an',
         '-t', '2.9'
       ];
@@ -483,7 +503,7 @@ async function encodeFramesToWebmSticker(frameEntries, transparent = false) {
     };
 
     await new Promise((resolve, reject) => {
-      execFile(FFMPEG_BIN, buildArgs('260k', '24'), { timeout: 25000 }, (err) => {
+      execFile(FFMPEG_BIN, buildArgs('220k', '28'), { timeout: 20000 }, (err) => {
         if (err) reject(err);
         else resolve();
       });
@@ -494,17 +514,7 @@ async function encodeFramesToWebmSticker(frameEntries, transparent = false) {
       return webmBuf;
     }
     await new Promise((resolve, reject) => {
-      execFile(FFMPEG_BIN, buildArgs('140k', '34'), { timeout: 25000 }, (err) => {
-        if (err) reject(err);
-        else resolve();
-      });
-    });
-    const webmBuf2 = fs.readFileSync(outPath);
-    if (webmBuf2 && webmBuf2.length > 0 && webmBuf2.length <= 255 * 1024) {
-      return webmBuf2;
-    }
-    await new Promise((resolve, reject) => {
-      execFile(FFMPEG_BIN, buildArgs('85k', '40'), { timeout: 25000 }, (err) => {
+      execFile(FFMPEG_BIN, buildArgs('105k', '38'), { timeout: 20000 }, (err) => {
         if (err) reject(err);
         else resolve();
       });
@@ -526,18 +536,18 @@ async function convertVideoBufferToWebmSticker(rawBuffer) {
         FFMPEG_BIN,
         [
           '-y', '-i', inPath, '-t', '2.9',
-          '-vf', 'scale=512:512:force_original_aspect_ratio=decrease,fps=30,format=yuva420p',
+          '-vf', 'scale=512:512:force_original_aspect_ratio=decrease,fps=15,format=yuva420p',
           '-c:v', 'libvpx-vp9', '-b:v', bitrate, '-crf', crf,
-          '-deadline', 'good', '-an', '-auto-alt-ref', '0', outPath
+          '-deadline', 'realtime', '-cpu-used', '8', '-an', '-auto-alt-ref', '0', outPath
         ],
-        { timeout: 25000 },
+        { timeout: 20000 },
         (err) => (err ? reject(err) : resolve())
       );
     });
-    await runPass('220k', '28');
+    await runPass('200k', '28');
     let outBuf = fs.readFileSync(outPath);
     if (outBuf.length > 255 * 1024) {
-      await runPass('120k', '36');
+      await runPass('105k', '38');
       outBuf = fs.readFileSync(outPath);
     }
     return outBuf;
@@ -770,45 +780,52 @@ async function fetchTelegramAvatarPng(ctx, userId, sizePx = 160) {
   if (cached && cached.expiresAt > Date.now()) {
     return cached.buffer;
   }
-  try {
-    let fileId = null;
+  const fetchTask = (async () => {
     try {
-      const photos = await ctx.telegram.getUserProfilePhotos(Number(userId), 0, 1);
-      if (photos && photos.total_count > 0 && photos.photos[0] && photos.photos[0].length > 0) {
-        const list = photos.photos[0];
-        fileId = list[list.length - 1].file_id;
-      }
-    } catch (_) {}
-
-    if (!fileId) {
+      let fileId = null;
       try {
-        const chatInfo = await ctx.telegram.getChat(Number(userId));
-        if (chatInfo && chatInfo.photo) {
-          fileId = chatInfo.photo.big_file_id || chatInfo.photo.small_file_id || null;
+        const photos = await ctx.telegram.getUserProfilePhotos(Number(userId), 0, 1);
+        if (photos && photos.total_count > 0 && photos.photos[0] && photos.photos[0].length > 0) {
+          const list = photos.photos[0];
+          fileId = list[list.length - 1].file_id;
         }
       } catch (_) {}
-    }
 
-    if (!fileId) {
-      avatarPngCache.set(cacheKey, { buffer: null, expiresAt: Date.now() + 30000 });
+      if (!fileId) {
+        try {
+          const chatInfo = await ctx.telegram.getChat(Number(userId));
+          if (chatInfo && chatInfo.photo) {
+            fileId = chatInfo.photo.big_file_id || chatInfo.photo.small_file_id || null;
+          }
+        } catch (_) {}
+      }
+
+      if (!fileId) {
+        avatarPngCache.set(cacheKey, { buffer: null, expiresAt: Date.now() + 30000 });
+        return null;
+      }
+      const link = await ctx.telegram.getFileLink(fileId);
+      const res = await axios.get(link.href, { responseType: 'arraybuffer', timeout: 1800 });
+      const circleMask = Buffer.from(
+        `<svg width="${sizePx}" height="${sizePx}" xmlns="http://www.w3.org/2000/svg"><circle cx="${sizePx / 2}" cy="${sizePx / 2}" r="${sizePx / 2}" fill="#ffffff"/></svg>`
+      );
+      const pngBuf = await sharp(Buffer.from(res.data))
+        .resize(sizePx, sizePx, { fit: 'cover', kernel: 'lanczos3' })
+        .ensureAlpha()
+        .composite([{ input: circleMask, blend: 'dest-in' }])
+        .png()
+        .toBuffer();
+      avatarPngCache.set(cacheKey, { buffer: pngBuf, expiresAt: Date.now() + 5 * 60 * 1000 });
+      return pngBuf;
+    } catch (_) {
       return null;
     }
-    const link = await ctx.telegram.getFileLink(fileId);
-    const res = await axios.get(link.href, { responseType: 'arraybuffer', timeout: 4500 });
-    const circleMask = Buffer.from(
-      `<svg width="${sizePx}" height="${sizePx}" xmlns="http://www.w3.org/2000/svg"><circle cx="${sizePx / 2}" cy="${sizePx / 2}" r="${sizePx / 2}" fill="#ffffff"/></svg>`
-    );
-    const pngBuf = await sharp(Buffer.from(res.data))
-      .resize(sizePx, sizePx, { fit: 'cover', kernel: 'lanczos3' })
-      .ensureAlpha()
-      .composite([{ input: circleMask, blend: 'dest-in' }])
-      .png()
-      .toBuffer();
-    avatarPngCache.set(cacheKey, { buffer: pngBuf, expiresAt: Date.now() + 5 * 60 * 1000 });
-    return pngBuf;
-  } catch (_) {
-    return null;
-  }
+  })();
+
+  return Promise.race([
+    fetchTask,
+    new Promise((resolve) => setTimeout(() => resolve(null), 1800))
+  ]);
 }
 
 async function createQcSticker(text, senderName, colorKey, user, avatarPngBuffer = null) {
@@ -819,7 +836,7 @@ async function createQcSticker(text, senderName, colorKey, user, avatarPngBuffer
     time: 'rgba(248,250,252,0.65)'
   };
 
-  const scale = 2;
+  const scale = 1.5;
   const cleanText = String(text || '').trim();
   const lines = cleanText.length <= 20
     ? wrapTextLines(cleanText, 16, 6)
@@ -847,8 +864,8 @@ async function createQcSticker(text, senderName, colorKey, user, avatarPngBuffer
   const padY = 14;
   const finalW = 512;
   const finalH = Math.min(512, boxHeight + padY * 2);
-  const W = finalW * scale;
-  const H = finalH * scale;
+  const W = Math.round(finalW * scale);
+  const H = Math.round(finalH * scale);
 
   const boxY = Math.max(8, Math.floor((finalH - boxHeight) / 2));
   const avatarX = startX;
@@ -881,8 +898,9 @@ async function createQcSticker(text, senderName, colorKey, user, avatarPngBuffer
 
   let pipeline = sharp(Buffer.from(svg)).png();
   if (avatarPngBuffer) {
+    const avatarPx = Math.round(avatarDia * scale);
     const sizedAvatar = await sharp(avatarPngBuffer)
-      .resize(avatarDia * scale, avatarDia * scale, { fit: 'cover', kernel: 'lanczos3' })
+      .resize(avatarPx, avatarPx, { fit: 'cover', kernel: 'lanczos3' })
       .png()
       .toBuffer();
     const baseBuf = await pipeline.toBuffer();
@@ -894,13 +912,9 @@ async function createQcSticker(text, senderName, colorKey, user, avatarPngBuffer
   }
 
   const downscaled = sharp(await pipeline.png().toBuffer())
-    .resize(finalW, finalH, { fit: 'fill', kernel: 'lanczos3' })
-    .sharpen({ sigma: 0.4, m1: 0.3, m2: 1.1 });
+    .resize(finalW, finalH, { fit: 'fill', kernel: 'lanczos3' });
 
-  let rawWebp = await downscaled.clone().webp({ lossless: true }).toBuffer();
-  if (rawWebp.length > 495 * 1024) {
-    rawWebp = await downscaled.webp({ nearLossless: true, quality: 94 }).toBuffer();
-  }
+  const rawWebp = await downscaled.webp({ quality: 92 }).toBuffer();
   return applyStickerWatermark(rawWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
 }
 
@@ -939,11 +953,11 @@ async function createIphoneTextSticker(text, senderName, user) {
   return applyStickerWatermark(rawWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
 }
 
-// iPhone Long-Press Chat Quote Screenshot Sticker (.stikerteksip2 - 2x supersampled lossless WebP, crystal clear!)
+// iPhone Long-Press Chat Quote Screenshot Sticker (.stikerteksip2 - crisp supersampled WebP)
 async function createIphoneChatQuoteSticker(text, _senderName, user) {
-  const scale = 2;
-  const width = 312 * scale;   // 624 render -> 312 final
-  const height = 512 * scale;  // 1024 render -> 512 final
+  const scale = 1.5;
+  const width = Math.round(312 * scale);
+  const height = Math.round(512 * scale);
   const cleanText = String(text || '').trim();
   const lines = wrapTextLines(cleanText, 27, 6);
   const wib = getWibParts();
@@ -1040,7 +1054,7 @@ async function createIphoneChatQuoteSticker(text, _senderName, user) {
   const emojiDir = path.join(__dirname, 'assets', 'emoji');
   const useAppleEmojiAssets = emojiFiles.every(f => fs.existsSync(path.join(emojiDir, f)));
   if (useAppleEmojiAssets) {
-    const iconPx = 21 * scale;
+    const iconPx = Math.round(21 * scale);
     for (let idx = 0; idx < emojiFiles.length; idx++) {
       const iconBuf = await sharp(path.join(emojiDir, emojiFiles[idx]))
         .resize(iconPx, iconPx, { fit: 'contain', kernel: 'lanczos3' })
@@ -1132,15 +1146,10 @@ async function createIphoneChatQuoteSticker(text, _senderName, user) {
     ? await sharp(basePng).composite(emojiPngs).png().toBuffer()
     : basePng;
 
-  // Downscale 2x supersampled render cleanly + lossless WebP for ultra-crisp text & icons
   const crispDownscaled = sharp(compositedPng)
-    .resize(312, 512, { fit: 'fill', kernel: 'lanczos3' })
-    .sharpen({ sigma: 0.45, m1: 0.3, m2: 1.2 });
+    .resize(312, 512, { fit: 'fill', kernel: 'lanczos3' });
 
-  let rawWebp = await crispDownscaled.clone().webp({ lossless: true }).toBuffer();
-  if (rawWebp.length > 495 * 1024) {
-    rawWebp = await crispDownscaled.webp({ nearLossless: true, quality: 94 }).toBuffer();
-  }
+  const rawWebp = await crispDownscaled.webp({ quality: 92 }).toBuffer();
   return applyStickerWatermark(rawWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
 }
 
@@ -1183,7 +1192,7 @@ async function createEmojiMixSticker(e1, e2, user) {
   try {
     const kitchenBuf = await Promise.any(
       urls.map(async (url) => {
-        const res = await axios.get(url, { responseType: 'arraybuffer', timeout: 4500 });
+        const res = await axios.get(url, { responseType: 'arraybuffer', timeout: 2200 });
         if (res.status === 200 && res.data && Buffer.byteLength(res.data) > 256) {
           return Buffer.from(res.data);
         }
@@ -1203,15 +1212,19 @@ async function createEmojiMixSticker(e1, e2, user) {
       `https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/72x72/${hex}.png`,
       `https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/${hex}.png`
     ];
-    for (const u of twUrls) {
-      try {
-        const r = await axios.get(u, { responseType: 'arraybuffer', timeout: 4000 });
-        if (r.status === 200 && r.data && Buffer.byteLength(r.data) > 128) {
-          return await sharp(Buffer.from(r.data)).resize(210, 210, { fit: 'contain', kernel: 'lanczos3' }).png().toBuffer();
-        }
-      } catch (_) {}
+    try {
+      return await Promise.any(
+        twUrls.map(async (u) => {
+          const r = await axios.get(u, { responseType: 'arraybuffer', timeout: 2000 });
+          if (r.status === 200 && r.data && Buffer.byteLength(r.data) > 128) {
+            return await sharp(Buffer.from(r.data)).resize(210, 210, { fit: 'contain', kernel: 'lanczos3' }).png().toBuffer();
+          }
+          throw new Error('Not found');
+        })
+      );
+    } catch (_) {
+      return null;
     }
-    return null;
   };
 
   const [png1, png2] = await Promise.all([fetchTwemojiPng(c1), fetchTwemojiPng(c2)]);
@@ -1509,10 +1522,15 @@ async function handleTelegramWebhook(req, res) {
       console.error(`[${formatWib()}] Async webhook task error:`, err && err.message ? err.message : err);
     });
 
-    if (IS_VERCEL && typeof vercelWaitUntil === 'function') {
+    const hasActiveWaitUntil = IS_VERCEL &&
+      typeof vercelWaitUntil === 'function' &&
+      typeof vercelGetContext === 'function' &&
+      typeof vercelGetContext()?.waitUntil === 'function';
+
+    if (hasActiveWaitUntil) {
       const outcome = await Promise.race([
         workPromise.then(() => 'done'),
-        new Promise((resolve) => setTimeout(() => resolve('background'), 4500))
+        new Promise((resolve) => setTimeout(() => resolve('background'), 20000))
       ]);
       if (outcome === 'background') {
         vercelWaitUntil(workPromise);
@@ -1520,7 +1538,10 @@ async function handleTelegramWebhook(req, res) {
       return res.status(200).json({ ok: true });
     }
 
-    await workPromise;
+    await Promise.race([
+      workPromise,
+      new Promise((resolve) => setTimeout(resolve, 52000))
+    ]);
     return res.status(200).json({ ok: true });
   } catch (err) {
     console.error(`[${formatWib()}] Webhook error:`, err && err.message ? err.message : err);
@@ -1571,7 +1592,7 @@ app.get('*', (req, res, next) => {
 });
 
 // Telegram Bot Setup & TTL Caches (Prevents Telegram API rate limits during group spam)
-const bot = BOT_TOKEN ? new Telegraf(BOT_TOKEN, { handlerTimeout: IS_VERCEL ? 45000 : 90000 }) : null;
+const bot = BOT_TOKEN ? new Telegraf(BOT_TOKEN, { handlerTimeout: IS_VERCEL ? 55000 : 90000 }) : null;
 
 const userAdminCache = new Map();
 const botAdminCache = new Map();
@@ -2672,7 +2693,7 @@ if (bot) {
           return applyStickerWatermark(webp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
         });
         addCoin(ctx.from.id, 1);
-        return await ctx.replyWithSticker({ source: wmWebp, filename: 'stiker.webp' });
+        return await sendStickerSafe(ctx, wmWebp, 'stiker.webp');
       } catch (err) {
         console.error(`[${formatWib()}] photo .stiker error:`, err.message);
         addLimit(ctx.from.id, 1);
@@ -2838,7 +2859,7 @@ if (bot) {
             return convertVideoBufferToWebmSticker(Buffer.from(res.data));
           });
           addCoin(ctx.from.id, 1);
-          return await ctx.replyWithSticker({ source: webmBuf, filename: 'video_stiker.webm' });
+          return await sendStickerSafe(ctx, webmBuf, 'video_stiker.webm');
         } catch (err) {
           console.error(`[${formatWib()}] video .stiker error:`, err.message);
           addLimit(ctx.from.id, 1);
@@ -2903,7 +2924,7 @@ if (bot) {
             return convertVideoBufferToWebmSticker(Buffer.from(res.data));
           });
           addCoin(ctx.from.id, 1);
-          return await ctx.replyWithSticker({ source: webmBuf, filename: 'gif_stiker.webm' });
+          return await sendStickerSafe(ctx, webmBuf, 'gif_stiker.webm');
         } catch (err) {
           console.error(`[${formatWib()}] gif .stiker error:`, err.message);
           addLimit(ctx.from.id, 1);
@@ -2949,7 +2970,7 @@ if (bot) {
             return { buffer: await applyStickerWatermark(webp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina'), filename: 'stiker.webp' };
           });
           addCoin(ctx.from.id, 1);
-          return await ctx.replyWithSticker({ source: out.buffer, filename: out.filename });
+          return await sendStickerSafe(ctx, out.buffer, out.filename);
         } catch (err) {
           console.error(`[${formatWib()}] doc .stiker error:`, err.message);
           addLimit(ctx.from.id, 1);
@@ -2966,6 +2987,250 @@ if (bot) {
       console.error(`[${formatWib()}] document handler error:`, err.message);
     }
   });
+
+  const GIVEAWAY_FORMAT_TEXT =
+    `FORMAT GIVEAWAY\n` +
+    `Gunakan command:\n` +
+    `/addhadiah - untuk nama hadiah, contoh "daget 10k"\n` +
+    `/addpemenang - untuk jumlah pemenang\n` +
+    `/addsyarat - untuk channel/grup syarat giveaway\n` +
+    `/addclaim - untuk claim hadiah giveaway ke akun mana\n` +
+    `/addtime - untuk waktu giveaway, contoh "10.00 wib"\n` +
+    `/addpdn - untuk tambahkan pdn channel jika ada, kalo tidak ada /skip\n` +
+    `/data - untuk melihat format lengkap\n` +
+    `/post - untuk mulai giveaway\n` +
+    `/cancel - untuk cancel giveaway`;
+
+  function buildGiveawayPreviewSection(userId, draft) {
+    const nextNum = getNextGiveawayNum(userId);
+    const hadiahLines = draft.hadiah.length > 0
+      ? draft.hadiah.map((h, i) => `${i + 1}. ${h.name} (${h.winners} pemenang)`).join('\n')
+      : '1. (belum diisi — klik /addhadiah)';
+    let pdnLine = '';
+    if (draft.has_pdn && draft.pdn) {
+      pdnLine = `\nWajib pakai PDN: ${draft.pdn}`;
+    } else if (!draft.pdn_skipped) {
+      pdnLine = `\n(PDN opsional — klik /addpdn atau /skip)`;
+    }
+    return (
+      `📋 PREVIEW GIVEAWAY #${nextNum}:\n` +
+      `🎉 GIVEAWAY #${nextNum} MULAI\n\n` +
+      `HADIAH:\n${hadiahLines}\n\n` +
+      `SYARAT MENGIKUTI:\n` +
+      `Wajib join channel: ${draft.syarat || '(belum diisi — klik /addsyarat)'}` +
+      `${pdnLine}\n\n` +
+      `Durasi: ${draft.duration_text || '(belum diisi — klik /addtime)'}\n` +
+      `Selesai: ${draft.end_time_str || '-'}\n\n` +
+      `Total Peserta: 0 orang\n` +
+      `CLAIM HADIAH: ${draft.claim || '(belum diisi — klik /addclaim)'}`
+    );
+  }
+
+  function buildGiveawayBuilderMessage(userId, draft, statusHeader = '') {
+    const head = statusHeader ? `${statusHeader}\n\n` : '';
+    return `${head}${GIVEAWAY_FORMAT_TEXT}\n\n${buildGiveawayPreviewSection(userId, draft)}`;
+  }
+
+  function applyGiveawayStepInput(userId, step, rawInput) {
+    const draft = getGiveawayDraft(userId);
+    const value = String(rawInput || '').trim();
+
+    if (step === 'hadiah') {
+      if (!value) {
+        return { ok: false, message: 'Silahkan masukan hadiahnya ya\n(Contoh: daget 10k)' };
+      }
+      draft.hadiah.push({ name: value, winners: 1 });
+      draft.pending_step = '';
+      saveGiveawayDraft(userId, draft);
+      return {
+        ok: true,
+        message: buildGiveawayBuilderMessage(userId, draft, `✅ Hadiah #${draft.hadiah.length} ditambahkan: "${value}" (1 pemenang)`)
+      };
+    }
+
+    if (step === 'pemenang') {
+      if (draft.hadiah.length === 0) {
+        draft.pending_step = 'hadiah';
+        saveGiveawayDraft(userId, draft);
+        return { ok: false, message: 'Belum ada hadiah! Silahkan masukan hadiahnya dulu ya\n(Contoh: daget 10k)' };
+      }
+      const num = parseInt(value.split(/\s+/)[0] || '', 10);
+      if (!num || num < 1 || num > 100) {
+        return { ok: false, message: 'Masukkan angka jumlah pemenang yang valid (1 - 100) ya\n(Contoh: 2)' };
+      }
+      draft.hadiah[draft.hadiah.length - 1].winners = num;
+      draft.pending_step = '';
+      saveGiveawayDraft(userId, draft);
+      const lastPrize = draft.hadiah[draft.hadiah.length - 1];
+      return {
+        ok: true,
+        message: buildGiveawayBuilderMessage(userId, draft, `✅ Jumlah pemenang untuk "${lastPrize.name}" diset: ${num} pemenang`)
+      };
+    }
+
+    if (step === 'syarat') {
+      if (!value) {
+        return { ok: false, message: 'Silahkan masukan channel/grup syarat giveaway ya\n(Contoh: @channelsyarat)' };
+      }
+      let target = value.split(/\s+/)[0].trim();
+      if (target.startsWith('https://t.me/')) {
+        const slug = target.replace(/^https:\/\/t\.me\//i, '').split(/[/?#]/)[0];
+        if (slug && !slug.startsWith('+')) target = `@${slug}`;
+      }
+      if (!target.startsWith('@') && !/^-?\d+$/.test(target)) {
+        target = `@${target.replace(/^@+/, '')}`;
+      }
+      draft.syarat = target;
+      draft.pending_step = '';
+      saveGiveawayDraft(userId, draft);
+      return {
+        ok: true,
+        message: buildGiveawayBuilderMessage(userId, draft, `✅ Channel/Grup syarat diset: ${target} (pastikan bot sudah Admin di sana!)`)
+      };
+    }
+
+    if (step === 'claim') {
+      if (!value) {
+        return { ok: false, message: 'Silahkan masukan akun tujuan claim hadiahnya ya\n(Contoh: @afzbrr)' };
+      }
+      draft.claim = value;
+      draft.pending_step = '';
+      saveGiveawayDraft(userId, draft);
+      return {
+        ok: true,
+        message: buildGiveawayBuilderMessage(userId, draft, `✅ Akun claim hadiah diset: ${value}`)
+      };
+    }
+
+    if (step === 'time') {
+      if (!value) {
+        return { ok: false, message: 'Silahkan masukan waktu atau durasi giveawaynya ya\n(Contoh: 10.00 wib atau 5 menit)' };
+      }
+      const monthsId = [
+        'januari', 'februari', 'maret', 'april', 'mei', 'juni',
+        'juli', 'agustus', 'september', 'oktober', 'november', 'desember'
+      ];
+      const monthLookup = {
+        januari: 0, jan: 0, februari: 1, feb: 1, maret: 2, mar: 2,
+        april: 3, apr: 3, mei: 4, juni: 5, jun: 5, juli: 6, jul: 6,
+        agustus: 7, agu: 7, agt: 7, september: 8, sep: 8, sept: 8,
+        oktober: 9, okt: 9, november: 10, nov: 10, desember: 11, des: 11
+      };
+      const formatDurationId = (diffMs) => {
+        const totalSec = Math.max(1, Math.round(diffMs / 1000));
+        if (totalSec < 60) return `${totalSec} detik`;
+        const totalMin = Math.max(1, Math.round(diffMs / 60000));
+        const days = Math.floor(totalMin / 1440);
+        const hours = Math.floor((totalMin % 1440) / 60);
+        const mins = totalMin % 60;
+        const parts = [];
+        if (days > 0) parts.push(`${days} hari`);
+        if (hours > 0) parts.push(`${hours} jam`);
+        if (mins > 0) parts.push(`${mins} menit`);
+        return parts.join(' ') || '1 menit';
+      };
+      const formatWibDateTime = (ms) => {
+        const d = new Date(ms + 7 * 3600 * 1000);
+        const day = d.getUTCDate();
+        const month = monthsId[d.getUTCMonth()];
+        const hh = String(d.getUTCHours()).padStart(2, '0');
+        const mm = String(d.getUTCMinutes()).padStart(2, '0');
+        return `${day} ${month} ${hh}.${mm} wib`;
+      };
+
+      const raw = value.toLowerCase();
+      const nowMs = Date.now();
+      const wibNow = new Date(nowMs + 7 * 3600 * 1000);
+      let endTs = 0;
+      let durationText = '';
+
+      const clockMatch = raw.match(/^(\d{1,2})[.:](\d{2})(?:\s*wib)?$/i);
+      const dateClockMatch = raw.match(/^(\d{1,2})\s+([a-z]+)\s+(\d{1,2})[.:](\d{2})(?:\s*wib)?$/i);
+
+      if (clockMatch) {
+        const hh = parseInt(clockMatch[1], 10);
+        const mm = parseInt(clockMatch[2], 10);
+        if (hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+          return { ok: false, message: 'Jam tidak valid! Silahkan masukan ulang ya (Contoh: 10.00 wib atau 20.30 wib)' };
+        }
+        endTs = Date.UTC(wibNow.getUTCFullYear(), wibNow.getUTCMonth(), wibNow.getUTCDate(), hh, mm, 0) - 7 * 3600 * 1000;
+        if (endTs <= nowMs) {
+          endTs += 24 * 3600 * 1000;
+        }
+        durationText = formatDurationId(endTs - nowMs);
+      } else if (dateClockMatch && monthLookup[dateClockMatch[2]] !== undefined) {
+        const dd = parseInt(dateClockMatch[1], 10);
+        const mo = monthLookup[dateClockMatch[2]];
+        const hh = parseInt(dateClockMatch[3], 10);
+        const mm = parseInt(dateClockMatch[4], 10);
+        if (dd < 1 || dd > 31 || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+          return { ok: false, message: 'Tanggal/jam tidak valid! Contoh: 15 desember 10.00 wib' };
+        }
+        const yr = wibNow.getUTCFullYear();
+        endTs = Date.UTC(yr, mo, dd, hh, mm, 0) - 7 * 3600 * 1000;
+        if (endTs <= nowMs) {
+          endTs = Date.UTC(yr + 1, mo, dd, hh, mm, 0) - 7 * 3600 * 1000;
+        }
+        durationText = formatDurationId(endTs - nowMs);
+      } else {
+        const unitRegex = /(\d+)\s*(detik|dtk|sec|s|menit|mnt|min|m|jam|hr|j|h|hari|day|d)/gi;
+        let m;
+        let totalMs = 0;
+        const durLabels = [];
+        while ((m = unitRegex.exec(raw)) !== null) {
+          const val = parseInt(m[1], 10);
+          const unit = m[2].toLowerCase();
+          if (!val || val <= 0) continue;
+          if (/^(detik|dtk|sec|s)$/.test(unit)) {
+            totalMs += val * 1000;
+            durLabels.push(`${val} detik`);
+          } else if (/^(menit|mnt|min|m)$/.test(unit)) {
+            totalMs += val * 60 * 1000;
+            durLabels.push(`${val} menit`);
+          } else if (/^(jam|j|h)$/.test(unit)) {
+            totalMs += val * 3600 * 1000;
+            durLabels.push(`${val} jam`);
+          } else if (/^(hari|hr|day|d)$/.test(unit)) {
+            totalMs += val * 86400 * 1000;
+            durLabels.push(`${val} hari`);
+          }
+        }
+        if (totalMs < 10000) {
+          return { ok: false, message: 'Format waktu tidak dikenali (minimal 10 detik)!\nSilahkan ketik contoh: 10.00 wib atau 5 menit' };
+        }
+        endTs = nowMs + Math.min(totalMs, 30 * 86400 * 1000);
+        durationText = durLabels.join(' ');
+      }
+
+      const endStr = formatWibDateTime(endTs);
+      draft.duration_text = durationText;
+      draft.end_time_ts = endTs;
+      draft.end_time_str = endStr;
+      draft.pending_step = '';
+      saveGiveawayDraft(userId, draft);
+      return {
+        ok: true,
+        message: buildGiveawayBuilderMessage(userId, draft, `✅ Waktu giveaway diset! Durasi: ${durationText} | Selesai: ${endStr}`)
+      };
+    }
+
+    if (step === 'pdn') {
+      if (!value) {
+        return { ok: false, message: 'Silahkan masukan PDN channel ya (emoji/huruf/angka), atau klik /skip jika tidak ada' };
+      }
+      draft.pdn = value;
+      draft.has_pdn = 1;
+      draft.pdn_skipped = 0;
+      draft.pending_step = '';
+      saveGiveawayDraft(userId, draft);
+      return {
+        ok: true,
+        message: buildGiveawayBuilderMessage(userId, draft, `✅ Syarat PDN diset: ${value}`)
+      };
+    }
+
+    return { ok: false, message: GIVEAWAY_FORMAT_TEXT };
+  }
 
   bot.on('text', async (ctx) => {
     try {
@@ -3332,6 +3597,7 @@ if (bot) {
         'buatgiveaway', 'new', 'addhadiah', 'addpemenang', 'addsyarat',
         'addclaim', 'addtime', 'addwaktu', 'addpdn', 'skip', 'data', 'post', 'mygiveaway', 'cancel'
       ]);
+
       if (giveawayCmds.has(cmd)) {
         if (isGroupChat(ctx)) {
           if (cmd === 'buatgiveaway' || cmd === 'new') {
@@ -3340,26 +3606,14 @@ if (bot) {
           return ctx.reply('Command giveaway hanya bisa di chat pribadi ya!');
         }
 
-        const gwFormatText =
-          `FORMAT GIVEAWAY\n` +
-          `Gunakan command:\n` +
-          `/addhadiah - untuk nama hadiah, contoh "daget 10k"\n` +
-          `/addpemenang - untuk jumlah pemenang\n` +
-          `/addsyarat - untuk channel/grup syarat giveaway\n` +
-          `/addclaim - untuk claim hadiah giveaway ke akun mana\n` +
-          `/addtime - untuk waktu giveaway, contoh "10.00 wib"\n` +
-          `/addpdn - untuk tambahkan pdn channel jika ada, kalo tidak ada /skip\n` +
-          `/data - untuk melihat format lengkap\n` +
-          `/post - untuk mulai giveaway`;
-
         if (cmd === 'buatgiveaway' || cmd === 'new') {
           resetGiveawayDraft(ctx.from.id);
-          return ctx.reply(gwFormatText);
+          return ctx.reply(GIVEAWAY_FORMAT_TEXT);
         }
 
         if (cmd === 'cancel') {
           clearGiveawayDraft(ctx.from.id);
-          return ctx.reply('❌ Draft giveaway kamu berhasil dibatalkan dan dihapus.');
+          return ctx.reply('❌ Giveaway berhasil dibatalkan dan draft dihapus. Ketik .buatgiveaway jika ingin buat lagi.');
         }
 
         if (cmd === 'mygiveaway') {
@@ -3377,206 +3631,90 @@ if (bot) {
         const draft = getGiveawayDraft(ctx.from.id);
 
         if (cmd === 'addhadiah') {
-          if (!argsText) return ctx.reply('Contoh: /addhadiah daget 10k');
-          draft.hadiah.push({ name: argsText, winners: 1 });
-          saveGiveawayDraft(ctx.from.id, draft);
-          return ctx.reply(
-            `✅ Hadiah #${draft.hadiah.length} ditambahkan: "${argsText}" (1 pemenang)\n` +
-            `Ketik /addpemenang <angka> untuk ubah jumlah pemenang, atau /addhadiah lagi untuk tambah hadiah lain.`
-          );
+          if (!argsText) {
+            draft.pending_step = 'hadiah';
+            saveGiveawayDraft(ctx.from.id, draft);
+            return ctx.reply('Silahkan masukan hadiahnya ya\n(Contoh: daget 10k)');
+          }
+          return ctx.reply(applyGiveawayStepInput(ctx.from.id, 'hadiah', argsText).message);
         }
 
         if (cmd === 'addpemenang') {
           if (draft.hadiah.length === 0) {
-            return ctx.reply('Belum ada hadiah! Tambahkan hadiah dulu dengan /addhadiah <nama>');
+            draft.pending_step = 'hadiah';
+            saveGiveawayDraft(ctx.from.id, draft);
+            return ctx.reply('Belum ada hadiah! Silahkan masukan hadiahnya dulu ya\n(Contoh: daget 10k)');
           }
-          const num = parseInt(args[0] || '', 10);
-          if (!num || num < 1 || num > 100) {
-            return ctx.reply('Masukkan jumlah pemenang yang valid (1 - 100).\nContoh: /addpemenang 2');
+          if (!argsText) {
+            draft.pending_step = 'pemenang';
+            saveGiveawayDraft(ctx.from.id, draft);
+            const lastPrize = draft.hadiah[draft.hadiah.length - 1];
+            return ctx.reply(`Silahkan masukan jumlah pemenang untuk "${lastPrize.name}" ya\n(Contoh: 2)`);
           }
-          draft.hadiah[draft.hadiah.length - 1].winners = num;
-          saveGiveawayDraft(ctx.from.id, draft);
-          const lastPrize = draft.hadiah[draft.hadiah.length - 1];
-          return ctx.reply(`✅ Jumlah pemenang untuk "${lastPrize.name}" diubah menjadi ${num} pemenang.`);
+          return ctx.reply(applyGiveawayStepInput(ctx.from.id, 'pemenang', argsText).message);
         }
 
         if (cmd === 'addsyarat') {
-          if (!argsText) return ctx.reply('Contoh: /addsyarat @channelsyarat');
-          let target = argsText.split(/\s+/)[0].trim();
-          if (target.startsWith('https://t.me/')) {
-            const slug = target.replace(/^https:\/\/t\.me\//i, '').split(/[/?#]/)[0];
-            if (slug && !slug.startsWith('+')) target = `@${slug}`;
+          if (!argsText) {
+            draft.pending_step = 'syarat';
+            saveGiveawayDraft(ctx.from.id, draft);
+            return ctx.reply('Silahkan masukan channel/grup syarat giveaway ya\n(Contoh: @channelsyarat)');
           }
-          if (!target.startsWith('@') && !/^-?\d+$/.test(target)) {
-            target = `@${target.replace(/^@+/, '')}`;
-          }
-          draft.syarat = target;
-          saveGiveawayDraft(ctx.from.id, draft);
-          return ctx.reply(
-            `✅ Channel/Grup syarat & tempat post diset: ${target}\n` +
-            `⚠️ Pastikan bot sudah dijadikan Admin di ${target} dengan izin kirim & sematkan pesan!`
-          );
+          return ctx.reply(applyGiveawayStepInput(ctx.from.id, 'syarat', argsText).message);
         }
 
         if (cmd === 'addclaim') {
-          if (!argsText) return ctx.reply('Contoh: /addclaim @afzbrr');
-          draft.claim = argsText;
-          saveGiveawayDraft(ctx.from.id, draft);
-          return ctx.reply(`✅ Akun claim hadiah diset: ${argsText}`);
+          if (!argsText) {
+            draft.pending_step = 'claim';
+            saveGiveawayDraft(ctx.from.id, draft);
+            return ctx.reply('Silahkan masukan akun untuk claim hadiah giveaway ya\n(Contoh: @afzbrr)');
+          }
+          return ctx.reply(applyGiveawayStepInput(ctx.from.id, 'claim', argsText).message);
         }
 
         if (cmd === 'addtime' || cmd === 'addwaktu') {
           if (!argsText) {
-            return ctx.reply('Contoh:\n/addtime 10.00 wib\natau\n/addtime 5 menit');
+            draft.pending_step = 'time';
+            saveGiveawayDraft(ctx.from.id, draft);
+            return ctx.reply('Silahkan masukan waktu atau durasi giveawaynya ya\n(Contoh: 10.00 wib atau 5 menit)');
           }
-          const monthsId = [
-            'januari', 'februari', 'maret', 'april', 'mei', 'juni',
-            'juli', 'agustus', 'september', 'oktober', 'november', 'desember'
-          ];
-          const monthLookup = {
-            januari: 0, jan: 0, februari: 1, feb: 1, maret: 2, mar: 2,
-            april: 3, apr: 3, mei: 4, juni: 5, jun: 5, juli: 6, jul: 6,
-            agustus: 7, agu: 7, agt: 7, september: 8, sep: 8, sept: 8,
-            oktober: 9, okt: 9, november: 10, nov: 10, desember: 11, des: 11
-          };
-          const formatDurationId = (diffMs) => {
-            const totalSec = Math.max(1, Math.round(diffMs / 1000));
-            if (totalSec < 60) return `${totalSec} detik`;
-            const totalMin = Math.max(1, Math.round(diffMs / 60000));
-            const days = Math.floor(totalMin / 1440);
-            const hours = Math.floor((totalMin % 1440) / 60);
-            const mins = totalMin % 60;
-            const parts = [];
-            if (days > 0) parts.push(`${days} hari`);
-            if (hours > 0) parts.push(`${hours} jam`);
-            if (mins > 0) parts.push(`${mins} menit`);
-            return parts.join(' ') || '1 menit';
-          };
-          const formatWibDateTime = (ms) => {
-            const d = new Date(ms + 7 * 3600 * 1000);
-            const day = d.getUTCDate();
-            const month = monthsId[d.getUTCMonth()];
-            const hh = String(d.getUTCHours()).padStart(2, '0');
-            const mm = String(d.getUTCMinutes()).padStart(2, '0');
-            return `${day} ${month} ${hh}.${mm} wib`;
-          };
-
-          const raw = argsText.trim().toLowerCase();
-          const nowMs = Date.now();
-          const wibNow = new Date(nowMs + 7 * 3600 * 1000);
-          let endTs = 0;
-          let durationText = '';
-
-          const clockMatch = raw.match(/^(\d{1,2})[.:](\d{2})(?:\s*wib)?$/i);
-          const dateClockMatch = raw.match(/^(\d{1,2})\s+([a-z]+)\s+(\d{1,2})[.:](\d{2})(?:\s*wib)?$/i);
-
-          if (clockMatch) {
-            const hh = parseInt(clockMatch[1], 10);
-            const mm = parseInt(clockMatch[2], 10);
-            if (hh < 0 || hh > 23 || mm < 0 || mm > 59) {
-              return ctx.reply('Jam tidak valid! Contoh: /addtime 10.00 wib atau /addtime 20.30 wib');
-            }
-            endTs = Date.UTC(wibNow.getUTCFullYear(), wibNow.getUTCMonth(), wibNow.getUTCDate(), hh, mm, 0) - 7 * 3600 * 1000;
-            if (endTs <= nowMs) {
-              endTs += 24 * 3600 * 1000;
-            }
-            durationText = formatDurationId(endTs - nowMs);
-          } else if (dateClockMatch && monthLookup[dateClockMatch[2]] !== undefined) {
-            const dd = parseInt(dateClockMatch[1], 10);
-            const mo = monthLookup[dateClockMatch[2]];
-            const hh = parseInt(dateClockMatch[3], 10);
-            const mm = parseInt(dateClockMatch[4], 10);
-            if (dd < 1 || dd > 31 || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
-              return ctx.reply('Tanggal/jam tidak valid! Contoh: /addtime 15 desember 10.00 wib');
-            }
-            let yr = wibNow.getUTCFullYear();
-            endTs = Date.UTC(yr, mo, dd, hh, mm, 0) - 7 * 3600 * 1000;
-            if (endTs <= nowMs) {
-              endTs = Date.UTC(yr + 1, mo, dd, hh, mm, 0) - 7 * 3600 * 1000;
-            }
-            durationText = formatDurationId(endTs - nowMs);
-          } else {
-            const unitRegex = /(\d+)\s*(detik|dtk|sec|s|menit|mnt|min|m|jam|hr|j|h|hari|day|d)/gi;
-            let m;
-            let totalMs = 0;
-            const durLabels = [];
-            while ((m = unitRegex.exec(raw)) !== null) {
-              const val = parseInt(m[1], 10);
-              const unit = m[2].toLowerCase();
-              if (!val || val <= 0) continue;
-              if (/^(detik|dtk|sec|s)$/.test(unit)) {
-                totalMs += val * 1000;
-                durLabels.push(`${val} detik`);
-              } else if (/^(menit|mnt|min|m)$/.test(unit)) {
-                totalMs += val * 60 * 1000;
-                durLabels.push(`${val} menit`);
-              } else if (/^(jam|j|h)$/.test(unit)) {
-                totalMs += val * 3600 * 1000;
-                durLabels.push(`${val} jam`);
-              } else if (/^(hari|hr|day|d)$/.test(unit)) {
-                totalMs += val * 86400 * 1000;
-                durLabels.push(`${val} hari`);
-              }
-            }
-            if (totalMs < 10000) {
-              return ctx.reply('Format waktu tidak dikenali (minimal 10 detik)!\nContoh: /addtime 10.00 wib atau /addtime 5 menit');
-            }
-            endTs = nowMs + Math.min(totalMs, 30 * 86400 * 1000);
-            durationText = durLabels.join(' ');
-          }
-
-          const endStr = formatWibDateTime(endTs);
-          draft.duration_text = durationText;
-          draft.end_time_ts = endTs;
-          draft.end_time_str = endStr;
-          saveGiveawayDraft(ctx.from.id, draft);
-          return ctx.reply(`✅ Waktu giveaway diset!\nDurasi: ${durationText}\nSelesai: ${endStr}`);
+          return ctx.reply(applyGiveawayStepInput(ctx.from.id, 'time', argsText).message);
         }
 
         if (cmd === 'addpdn') {
-          if (!argsText) return ctx.reply('Contoh: /addpdn 🕷️ atau /addpdn FAIZ (atau ketik /skip jika tidak pakai PDN)');
-          draft.pdn = argsText;
-          draft.has_pdn = 1;
-          draft.pdn_skipped = 0;
-          saveGiveawayDraft(ctx.from.id, draft);
-          return ctx.reply(`✅ Syarat PDN diset: ${argsText}`);
+          if (!argsText) {
+            draft.pending_step = 'pdn';
+            saveGiveawayDraft(ctx.from.id, draft);
+            return ctx.reply('Silahkan masukan PDN channel ya (bisa emoji, huruf, atau angka), atau klik /skip jika tidak ada\n(Contoh: 🕷️ atau FAIZ)');
+          }
+          return ctx.reply(applyGiveawayStepInput(ctx.from.id, 'pdn', argsText).message);
         }
 
         if (cmd === 'skip') {
           draft.pdn = '';
           draft.has_pdn = 0;
           draft.pdn_skipped = 1;
+          draft.pending_step = '';
           saveGiveawayDraft(ctx.from.id, draft);
-          return ctx.reply('✅ PDN di-skip! Giveaway ini TIDAK memakai syarat PDN.');
+          return ctx.reply(buildGiveawayBuilderMessage(ctx.from.id, draft, '✅ PDN di-skip! Giveaway ini TIDAK memakai syarat PDN.'));
         }
 
         if (cmd === 'data') {
-          const nextNum = getNextGiveawayNum(ctx.from.id);
-          const hadiahLines = draft.hadiah.length > 0
-            ? draft.hadiah.map((h, i) => `${i + 1}. ${h.name} (${h.winners} pemenang)`).join('\n')
-            : '(belum diisi — ketik /addhadiah)';
-          const pdnLine = draft.has_pdn && draft.pdn ? `\nWajib pakai PDN: ${draft.pdn}` : '';
-          const preview =
-            `📋 PREVIEW GIVEAWAY #${nextNum}\n\n` +
-            `HADIAH:\n${hadiahLines}\n\n` +
-            `SYARAT MENGIKUTI:\n` +
-            `Wajib join channel: ${draft.syarat || '(belum diisi — ketik /addsyarat)'}` +
-            `${pdnLine}\n\n` +
-            `Durasi: ${draft.duration_text || '(belum diisi — ketik /addtime)'}\n` +
-            `Selesai: ${draft.end_time_str || '-'}\n` +
-            `Claim Hadiah: ${draft.claim || '(belum diisi — ketik /addclaim)'}\n\n` +
-            `Ketik /post jika semua data sudah lengkap!`;
-          return ctx.reply(preview);
+          draft.pending_step = '';
+          saveGiveawayDraft(ctx.from.id, draft);
+          return ctx.reply(buildGiveawayBuilderMessage(ctx.from.id, draft));
         }
 
         if (cmd === 'post') {
+          draft.pending_step = '';
+          saveGiveawayDraft(ctx.from.id, draft);
           const missing = [];
           if (!draft.hadiah || draft.hadiah.length === 0) missing.push('/addhadiah');
           if (!draft.syarat) missing.push('/addsyarat');
           if (!draft.claim) missing.push('/addclaim');
           if (!draft.end_time_ts) missing.push('/addtime');
           if (missing.length > 0) {
-            return ctx.reply(`⚠️ Data giveaway belum lengkap! Lengkapi dulu:\n${missing.join(', ')}`);
+            return ctx.reply(`⚠️ Data giveaway belum lengkap! Lengkapi dulu:\n${missing.join(', ')}\n\n${buildGiveawayPreviewSection(ctx.from.id, draft)}`);
           }
           if (Date.now() >= Number(draft.end_time_ts)) {
             return ctx.reply('⚠️ Waktu giveaway sudah terlewat! Silakan atur ulang dengan /addtime');
@@ -4313,7 +4451,7 @@ if (bot) {
               filename: 'stiker.webp'
             };
           });
-          return await ctx.replyWithSticker({ source: out.buffer, filename: out.filename });
+          return await sendStickerSafe(ctx, out.buffer, out.filename);
         } catch (err) {
           console.error(`[${formatWib()}] .stiker error:`, err.message);
           addLimit(ctx.from.id, 1);
@@ -4370,7 +4508,7 @@ if (bot) {
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         try {
           const webp = await createBratSticker(argsText, freshUser);
-          return await ctx.replyWithSticker({ source: webp, filename: 'brat.webp' });
+          return await sendStickerSafe(ctx, webp, 'brat.webp');
         } catch (err) {
           addLimit(ctx.from.id, 1);
           console.error(`[${formatWib()}] .brat error:`, err.message);
@@ -4384,7 +4522,10 @@ if (bot) {
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         try {
           const res = await withHeavyLock(() => createBratVidSticker(argsText, freshUser));
-          return await ctx.replyWithSticker({ source: res.buffer, filename: res.filename });
+          return await sendStickerSafe(ctx, res.buffer, res.filename, async () => ({
+            buffer: await createBratSticker(argsText, freshUser),
+            filename: 'brat.webp'
+          }));
         } catch (err) {
           addLimit(ctx.from.id, 1);
           console.error(`[${formatWib()}] .bratvid error:`, err.message);
@@ -4398,7 +4539,7 @@ if (bot) {
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         try {
           const res = await createTtpSticker(argsText, freshUser, false);
-          return await ctx.replyWithSticker({ source: res.buffer, filename: res.filename });
+          return await sendStickerSafe(ctx, res.buffer, res.filename);
         } catch (err) {
           addLimit(ctx.from.id, 1);
           console.error(`[${formatWib()}] .ttp error:`, err.message);
@@ -4412,7 +4553,7 @@ if (bot) {
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         try {
           const res = await withHeavyLock(() => createTtpSticker(argsText, freshUser, true));
-          return await ctx.replyWithSticker({ source: res.buffer, filename: res.filename });
+          return await sendStickerSafe(ctx, res.buffer, res.filename, () => createTtpSticker(argsText, freshUser, false));
         } catch (err) {
           addLimit(ctx.from.id, 1);
           console.error(`[${formatWib()}] .attp error:`, err.message);
@@ -4436,7 +4577,7 @@ if (bot) {
           const sender = plainTelegramName(targetUser);
           const avatarPng = await fetchTelegramAvatarPng(ctx, targetUser.id, 160);
           const webp = await createQcSticker(parsed.text, sender, parsed.colorKey, freshUser, avatarPng);
-          return await ctx.replyWithSticker({ source: webp, filename: 'qc.webp' });
+          return await sendStickerSafe(ctx, webp, 'qc.webp');
         } catch (err) {
           addLimit(ctx.from.id, 1);
           console.error(`[${formatWib()}] .qc error:`, err.message);
@@ -4457,7 +4598,7 @@ if (bot) {
           const targetUser = replyMsg && replyMsg.from ? replyMsg.from : ctx.from;
           const sender = plainTelegramName(targetUser);
           const webp = await createIphoneTextSticker(targetText, sender, freshUser);
-          return await ctx.replyWithSticker({ source: webp, filename: 'stikerteksip.webp' });
+          return await sendStickerSafe(ctx, webp, 'stikerteksip.webp');
         } catch (err) {
           addLimit(ctx.from.id, 1);
           console.error(`[${formatWib()}] .stikerteksip error:`, err.message);
@@ -4478,7 +4619,7 @@ if (bot) {
           const targetUser = replyMsg && replyMsg.from ? replyMsg.from : ctx.from;
           const sender = plainTelegramName(targetUser);
           const webp = await createIphoneChatQuoteSticker(targetText, sender, freshUser);
-          return await ctx.replyWithSticker({ source: webp, filename: 'stikerteksip2.webp' });
+          return await sendStickerSafe(ctx, webp, 'stikerteksip2.webp');
         } catch (err) {
           addLimit(ctx.from.id, 1);
           console.error(`[${formatWib()}] .stikerteksip2 error:`, err.message);
@@ -4493,7 +4634,7 @@ if (bot) {
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         try {
           const webp = await createEmojiMixSticker(pair[0], pair[1], freshUser);
-          return await ctx.replyWithSticker({ source: webp, filename: 'emojimix.webp' });
+          return await sendStickerSafe(ctx, webp, 'emojimix.webp');
         } catch (err) {
           addLimit(ctx.from.id, 1);
           console.error(`[${formatWib()}] .emojimix error:`, err.message);
@@ -5356,7 +5497,16 @@ if (bot) {
       return;
     }
 
-    // 4. Non-command text: Check active Game Session first (works in both group & private!)
+    // 4. Non-command text in Private: Check pending Interactive Giveaway Builder input first
+    if (!isGroupChat(ctx) && typeof applyGiveawayStepInput === 'function') {
+      const gwDraft = getGiveawayDraft(ctx.from.id);
+      if (gwDraft && gwDraft.pending_step) {
+        const res = applyGiveawayStepInput(ctx.from.id, gwDraft.pending_step, rawText);
+        return ctx.reply(res.message);
+      }
+    }
+
+    // 5. Non-command text: Check active Game Session first (works in both group & private!)
     const activeGame = getActiveGame(ctx.chat.id);
     if (activeGame) {
       const evalRes = evaluateGameInput(activeGame, text);
@@ -5426,6 +5576,12 @@ if (bot) {
       return ctx.reply(WELCOME_TEXT);
     } catch (err) {
       console.error(`[${formatWib()}] bot.on(text) error:`, err && err.stack ? err.stack : err);
+      try {
+        const rawT = String((ctx.message && ctx.message.text) || '').trim();
+        if (rawT.startsWith('.') || rawT.startsWith('/')) {
+          await ctx.reply('⚠️ Terjadi gangguan saat memproses perintah. Silakan coba lagi.');
+        }
+      } catch (_) {}
     }
   });
 
