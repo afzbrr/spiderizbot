@@ -6,14 +6,14 @@ const os = require('os');
 const crypto = require('crypto');
 const { execFile } = require('child_process');
 
-// Ensure SVG text rendering (librsvg via sharp) always finds real TTF fonts on serverless/Vercel Linux
+// Ensure fontconfig & bundled NotoSans fonts work cleanly across local & serverless Linux
 (function ensureFontconfigReady() {
   try {
     const fontsDir = path.join(__dirname, 'assets', 'fonts');
     const regularFont = path.join(fontsDir, 'NotoSans-Regular.ttf');
     const hasBundledFonts = fs.existsSync(regularFont);
     const missingSysFonts = !fs.existsSync('/etc/fonts/fonts.conf') || Boolean(process.env.VERCEL);
-    if (hasBundledFonts && !process.env.FONTCONFIG_FILE && missingSysFonts) {
+    if (hasBundledFonts && (Boolean(process.env.VERCEL) || (!process.env.FONTCONFIG_FILE && missingSysFonts))) {
       const confPath = path.join(os.tmpdir(), 'spideriz_fonts.conf');
       const cacheDir = path.join(os.tmpdir(), 'spideriz_fc_cache');
       const extraSysDir = fs.existsSync('/usr/share/fonts') ? '  <dir>/usr/share/fonts</dir>\n' : '';
@@ -43,14 +43,123 @@ const { execFile } = require('child_process');
 const express = require('express');
 const axios = require('axios');
 const sharp = require('sharp');
+const opentype = require('opentype.js');
 const { Telegraf, Markup } = require('telegraf');
 const { GoogleGenAI, Type } = require('@google/genai');
+
+// Pure-JS TTF font outlines (100% immune to missing OS fonts / fontconfig on Vercel Lambda)
+const NOTO_REGULAR_PATH = path.join(__dirname, 'assets', 'fonts', 'NotoSans-Regular.ttf');
+const NOTO_BOLD_PATH = path.join(__dirname, 'assets', 'fonts', 'NotoSans-Bold.ttf');
+const BUNDLED_FONT_REGULAR = (() => {
+  try {
+    return fs.existsSync(NOTO_REGULAR_PATH) ? opentype.parse(fs.readFileSync(NOTO_REGULAR_PATH).buffer) : null;
+  } catch (err) {
+    console.error('[Fonts] Failed to load NotoSans-Regular.ttf:', err.message);
+    return null;
+  }
+})();
+const BUNDLED_FONT_BOLD = (() => {
+  try {
+    return fs.existsSync(NOTO_BOLD_PATH) ? opentype.parse(fs.readFileSync(NOTO_BOLD_PATH).buffer) : null;
+  } catch (err) {
+    console.error('[Fonts] Failed to load NotoSans-Bold.ttf:', err.message);
+    return null;
+  }
+})();
+
+function renderSvgTextPaths({
+  text,
+  x = 0,
+  y = 0,
+  fontSize = 24,
+  fill = '#000000',
+  bold = false,
+  anchor = 'start',
+  baseline = 'alphabetic',
+  letterSpacing = 0,
+  stroke = '',
+  strokeWidth = 0
+}) {
+  const font = (bold ? BUNDLED_FONT_BOLD : BUNDLED_FONT_REGULAR) || BUNDLED_FONT_REGULAR || BUNDLED_FONT_BOLD;
+  const rawStr = String(text ?? '');
+  if (!rawStr) return '';
+  if (!font) {
+    const strokeAttrs = stroke && strokeWidth > 0
+      ? ` stroke="${stroke}" stroke-width="${strokeWidth}" stroke-linejoin="round" paint-order="stroke"`
+      : '';
+    return `<text x="${x}" y="${y}" text-anchor="${anchor}" dominant-baseline="${baseline === 'middle' ? 'middle' : 'auto'}" font-family="Noto Sans, sans-serif" font-weight="${bold ? 700 : 400}" font-size="${fontSize}" fill="${fill}"${strokeAttrs}>${escapeXml(rawStr)}</text>`;
+  }
+
+  const scale = fontSize / font.unitsPerEm;
+  const chars = Array.from(rawStr);
+  const glyphs = [];
+  for (const ch of chars) {
+    const glyphIndex = font.charToGlyphIndex(ch);
+    if (glyphIndex === 0) continue; // skip missing glyphs (e.g. emojis) so no tofu boxes render
+    const glyph = font.glyphs.get(glyphIndex);
+    if (glyph) glyphs.push(glyph);
+  }
+  if (glyphs.length === 0) return '';
+
+  let totalWidth = 0;
+  for (let i = 0; i < glyphs.length; i++) {
+    const g = glyphs[i];
+    const kern = i > 0 ? font.getKerningValue(glyphs[i - 1], g) * scale : 0;
+    totalWidth += kern + (g.advanceWidth || 0) * scale;
+    if (i < glyphs.length - 1 && letterSpacing) {
+      totalWidth += letterSpacing;
+    }
+  }
+
+  let cursorX = Number(x);
+  if (anchor === 'middle') cursorX -= totalWidth / 2;
+  else if (anchor === 'end') cursorX -= totalWidth;
+
+  let baselineY = Number(y);
+  if (baseline === 'middle') {
+    const capHeight = (font.tables && font.tables.os2 && font.tables.os2.sCapHeight) || 714;
+    baselineY += (capHeight / 2) * scale;
+  }
+
+  const combinedPath = new opentype.Path();
+  for (let i = 0; i < glyphs.length; i++) {
+    const g = glyphs[i];
+    if (i > 0) {
+      cursorX += font.getKerningValue(glyphs[i - 1], g) * scale;
+    }
+    const gp = g.getPath(cursorX, baselineY, fontSize);
+    if (gp && Array.isArray(gp.commands) && gp.commands.length > 0) {
+      combinedPath.extend(gp);
+    }
+    cursorX += (g.advanceWidth || 0) * scale + letterSpacing;
+  }
+
+  const d = combinedPath.toPathData(2);
+  if (!d) return '';
+  if (stroke && strokeWidth > 0) {
+    return `<g><path d="${d}" fill="none" stroke="${stroke}" stroke-width="${strokeWidth}" stroke-linejoin="round" stroke-linecap="round"/><path d="${d}" fill="${fill}"/></g>`;
+  }
+  return `<path d="${d}" fill="${fill}"/>`;
+}
 
 const FFMPEG_BIN = (() => {
   try {
     const bin = require('ffmpeg-static');
     if (bin && fs.existsSync(bin)) {
-      try { fs.chmodSync(bin, 0o755); } catch (_) {}
+      try {
+        fs.accessSync(bin, fs.constants.X_OK);
+        return bin;
+      } catch (_) {
+        try { fs.chmodSync(bin, 0o755); return bin; } catch (_2) {}
+        try {
+          const tmpBin = path.join(os.tmpdir(), 'spideriz_ffmpeg');
+          if (!fs.existsSync(tmpBin) || fs.statSync(tmpBin).size !== fs.statSync(bin).size) {
+            fs.copyFileSync(bin, tmpBin);
+          }
+          fs.chmodSync(tmpBin, 0o755);
+          return tmpBin;
+        } catch (_3) {}
+      }
       return bin;
     }
   } catch (_) {}
@@ -130,7 +239,10 @@ const {
   getGiveawayParticipants,
   getUserGiveaways,
   getNextGiveawayNum,
-  getGiveawayLeaderboard
+  getGiveawayLeaderboard,
+  setGiveawayFinishMessageId,
+  getFinishedPinnedGiveaways,
+  clearGiveawayFinishMessageId
 } = require('./db');
 
 const {
@@ -488,13 +600,25 @@ function buildBratSvg(text, layoutOverride = null, linesOverride = null) {
   const layout = layoutOverride || buildBratLayout(text);
   const lines = linesOverride || layout.lines;
 
-  const tspans = lines
-    .map((line, i) => `<text x="34" y="${layout.startY + i * layout.lineHeight}" text-anchor="start" font-family="Liberation Sans, Arial, Noto Sans, sans-serif" font-weight="400" letter-spacing="-0.6" font-size="${layout.fontSize}" fill="#000000">${escapeXml(line)}</text>`)
+  const linePaths = lines
+    .map((line, i) =>
+      renderSvgTextPaths({
+        text: line,
+        x: 34,
+        y: layout.startY + i * layout.lineHeight,
+        fontSize: layout.fontSize,
+        fill: '#000000',
+        bold: false,
+        anchor: 'start',
+        baseline: 'alphabetic',
+        letterSpacing: -0.6
+      })
+    )
     .join('');
 
   return `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">
     <rect width="512" height="512" fill="#ffffff"/>
-    ${tspans}
+    ${linePaths}
   </svg>`;
 }
 
@@ -546,7 +670,7 @@ async function encodeFramesToWebmSticker(frameEntries, transparent = false) {
     };
 
     await new Promise((resolve, reject) => {
-      execFile(FFMPEG_BIN, buildArgs('220k', '28'), { timeout: 20000 }, (err) => {
+      execFile(FFMPEG_BIN, buildArgs('165k', '32'), { timeout: 18000 }, (err) => {
         if (err) reject(err);
         else resolve();
       });
@@ -557,7 +681,7 @@ async function encodeFramesToWebmSticker(frameEntries, transparent = false) {
       return webmBuf;
     }
     await new Promise((resolve, reject) => {
-      execFile(FFMPEG_BIN, buildArgs('105k', '38'), { timeout: 20000 }, (err) => {
+      execFile(FFMPEG_BIN, buildArgs('95k', '39'), { timeout: 18000 }, (err) => {
         if (err) reject(err);
         else resolve();
       });
@@ -668,10 +792,23 @@ async function createTtpSticker(text, user, animated = false) {
     try {
       const colorPngs = [];
       for (const color of palette) {
-        const tspans = lines
-          .map((line, idx) => `<text x="256" y="${startY + idx * lineHeight}" text-anchor="middle" dominant-baseline="middle" font-family="Impact, Arial Black, Noto Sans, Liberation Sans, Arial, sans-serif" font-weight="900" font-size="${fontSize}" stroke="#000000" stroke-width="10" stroke-linejoin="round" paint-order="stroke" fill="${color}">${escapeXml(line)}</text>`)
+        const linePaths = lines
+          .map((line, idx) =>
+            renderSvgTextPaths({
+              text: line,
+              x: 256,
+              y: startY + idx * lineHeight,
+              fontSize,
+              fill: color,
+              bold: true,
+              anchor: 'middle',
+              baseline: 'middle',
+              stroke: '#000000',
+              strokeWidth: 10
+            })
+          )
           .join('');
-        const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">${tspans}</svg>`;
+        const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">${linePaths}</svg>`;
         colorPngs.push(await sharp(Buffer.from(svg)).png().toBuffer());
       }
       const frames = [...colorPngs, ...colorPngs].map(buf => ({ buffer: buf, duration: 0.17 }));
@@ -682,10 +819,23 @@ async function createTtpSticker(text, user, animated = false) {
     }
   }
 
-  const tspans = lines
-    .map((line, idx) => `<text x="256" y="${startY + idx * lineHeight}" text-anchor="middle" dominant-baseline="middle" font-family="Impact, Arial Black, Noto Sans, Liberation Sans, Arial, sans-serif" font-weight="900" font-size="${fontSize}" stroke="#000000" stroke-width="10" stroke-linejoin="round" paint-order="stroke" fill="#ffffff">${escapeXml(line)}</text>`)
+  const linePaths = lines
+    .map((line, idx) =>
+      renderSvgTextPaths({
+        text: line,
+        x: 256,
+        y: startY + idx * lineHeight,
+        fontSize,
+        fill: '#ffffff',
+        bold: true,
+        anchor: 'middle',
+        baseline: 'middle',
+        stroke: '#000000',
+        strokeWidth: 10
+      })
+    )
     .join('');
-  const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">${tspans}</svg>`;
+  const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">${linePaths}</svg>`;
   const rawWebp = await sharp(Buffer.from(svg)).webp({ quality: 92 }).toBuffer();
   const wmWebp = await applyStickerWatermark(rawWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
   return { buffer: wmWebp, filename: 'ttp.webp' };
@@ -915,13 +1065,55 @@ async function createQcSticker(text, senderName, colorKey, user, avatarPngBuffer
   const avatarY = boxY;
 
   const textTags = lines
-    .map((line, i) => `<text x="${(boxX + 22) * scale}" y="${(boxY + 78 + i * lineStep) * scale}" font-family="Noto Sans, Liberation Sans, Helvetica Neue, Arial, sans-serif" font-size="${fontSize * scale}" fill="${palette.text}">${escapeXml(line)}</text>`)
+    .map((line, i) =>
+      renderSvgTextPaths({
+        text: line,
+        x: (boxX + 22) * scale,
+        y: (boxY + 78 + i * lineStep) * scale,
+        fontSize: fontSize * scale,
+        fill: palette.text,
+        bold: false,
+        anchor: 'start',
+        baseline: 'alphabetic'
+      })
+    )
     .join('');
 
   const fallbackAvatarSvg = avatarPngBuffer
     ? ''
     : `<circle cx="${(avatarX + avatarDia / 2) * scale}" cy="${(avatarY + avatarDia / 2) * scale}" r="${(avatarDia / 2) * scale}" fill="#0ea5e9"/>
-       <text x="${(avatarX + avatarDia / 2) * scale}" y="${(avatarY + avatarDia / 2 + 12) * scale}" text-anchor="middle" font-family="Noto Sans, Liberation Sans, Arial, sans-serif" font-weight="700" font-size="${36 * scale}" fill="#ffffff">${escapeXml(initial)}</text>`;
+       ${renderSvgTextPaths({
+         text: initial,
+         x: (avatarX + avatarDia / 2) * scale,
+         y: (avatarY + avatarDia / 2) * scale,
+         fontSize: 36 * scale,
+         fill: '#ffffff',
+         bold: true,
+         anchor: 'middle',
+         baseline: 'middle'
+       })}`;
+
+  const senderPath = renderSvgTextPaths({
+    text: cleanSender,
+    x: (boxX + 22) * scale,
+    y: (boxY + 40) * scale,
+    fontSize: nameSize * scale,
+    fill: palette.name,
+    bold: true,
+    anchor: 'start',
+    baseline: 'alphabetic'
+  });
+
+  const timePath = renderSvgTextPaths({
+    text: timeText,
+    x: (boxX + boxWidth - 18) * scale,
+    y: (boxY + boxHeight - 13) * scale,
+    fontSize: 16 * scale,
+    fill: palette.time,
+    bold: false,
+    anchor: 'end',
+    baseline: 'alphabetic'
+  });
 
   const svg = `<svg width="${W}" height="${H}" xmlns="http://www.w3.org/2000/svg">
     <defs>
@@ -934,9 +1126,9 @@ async function createQcSticker(text, senderName, colorKey, user, avatarPngBuffer
       <polygon points="${(boxX - 13) * scale},${(boxY + 14) * scale} ${(boxX + 6) * scale},${(boxY + 14) * scale} ${(boxX + 6) * scale},${(boxY + 36) * scale}" fill="${palette.bg}"/>
       <rect x="${boxX * scale}" y="${boxY * scale}" width="${boxWidth * scale}" height="${boxHeight * scale}" rx="${22 * scale}" fill="${palette.bg}"/>
     </g>
-    <text x="${(boxX + 22) * scale}" y="${(boxY + 40) * scale}" font-family="Noto Sans, Liberation Sans, Helvetica Neue, Arial, sans-serif" font-weight="700" font-size="${nameSize * scale}" fill="${palette.name}">${escapeXml(cleanSender)}</text>
+    ${senderPath}
     ${textTags}
-    <text x="${(boxX + boxWidth - 18) * scale}" y="${(boxY + boxHeight - 13) * scale}" text-anchor="end" font-family="Noto Sans, Liberation Sans, Helvetica Neue, Arial, sans-serif" font-size="${16 * scale}" fill="${palette.time}">${escapeXml(timeText)}</text>
+    ${timePath}
   </svg>`;
 
   let pipeline = sharp(Buffer.from(svg)).png();
@@ -974,8 +1166,51 @@ async function createIphoneTextSticker(text, senderName, user) {
   const cardY = Math.max(36, Math.floor((512 - cardHeight) / 2));
 
   const msgLines = lines
-    .map((line, i) => `<text x="${cardX + 22}" y="${cardY + 86 + i * 26}" font-family="Noto Sans, -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="20" fill="#1c1c1e">${escapeXml(line)}</text>`)
+    .map((line, i) =>
+      renderSvgTextPaths({
+        text: line,
+        x: cardX + 22,
+        y: cardY + 86 + i * 26,
+        fontSize: 20,
+        fill: '#1c1c1e',
+        bold: false,
+        anchor: 'start',
+        baseline: 'alphabetic'
+      })
+    )
     .join('');
+
+  const pesanLabelPath = renderSvgTextPaths({
+    text: 'PESAN',
+    x: cardX + 50,
+    y: cardY + 33,
+    fontSize: 13,
+    fill: '#636366',
+    bold: true,
+    anchor: 'start',
+    baseline: 'alphabetic',
+    letterSpacing: 0.4
+  });
+  const timePath = renderSvgTextPaths({
+    text: timeText,
+    x: cardX + cardWidth - 20,
+    y: cardY + 33,
+    fontSize: 13,
+    fill: '#8e8e93',
+    bold: false,
+    anchor: 'end',
+    baseline: 'alphabetic'
+  });
+  const senderPath = renderSvgTextPaths({
+    text: cleanSender,
+    x: cardX + 22,
+    y: cardY + 60,
+    fontSize: 18,
+    fill: '#000000',
+    bold: true,
+    anchor: 'start',
+    baseline: 'alphabetic'
+  });
 
   const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">
     <defs>
@@ -986,9 +1221,9 @@ async function createIphoneTextSticker(text, senderName, user) {
     <rect x="${cardX}" y="${cardY}" width="${cardWidth}" height="${cardHeight}" rx="26" fill="#f2f2f7" fill-opacity="0.97" stroke="rgba(255,255,255,0.85)" stroke-width="1.5" filter="url(#iosShadow)"/>
     <rect x="${cardX + 18}" y="${cardY + 16}" width="24" height="24" rx="6" fill="#34c759"/>
     <path d="M${cardX + 24} ${cardY + 26} a6 5 0 1 1 12 0 a6 5 0 0 1 -6 5 l-4 3 l1 -4 a5 4 0 0 1 -3 -4 z" fill="#ffffff"/>
-    <text x="${cardX + 50}" y="${cardY + 33}" font-family="Noto Sans, -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="13" font-weight="600" fill="#636366" letter-spacing="0.4">PESAN</text>
-    <text x="${cardX + cardWidth - 20}" y="${cardY + 33}" text-anchor="end" font-family="Noto Sans, -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="13" fill="#8e8e93">${escapeXml(timeText)}</text>
-    <text x="${cardX + 22}" y="${cardY + 60}" font-family="Noto Sans, -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="18" font-weight="700" fill="#000000">${escapeXml(cleanSender)}</text>
+    ${pesanLabelPath}
+    ${timePath}
+    ${senderPath}
     ${msgLines}
   </svg>`;
 
@@ -1075,9 +1310,29 @@ async function createIphoneChatQuoteSticker(text, _senderName, user) {
   const menuY = bubbleY + bubbleH + 8 * scale;
 
   const msgLines = isSingleShort
-    ? `<text x="${bubbleX + 13 * scale}" y="${bubbleY + 22 * scale}" font-family="Noto Sans, Liberation Sans, Arial, sans-serif" font-size="${13.5 * scale}" font-weight="400" fill="#ffffff">${escapeXml(lines[0])}</text>`
+    ? renderSvgTextPaths({
+        text: lines[0],
+        x: bubbleX + 13 * scale,
+        y: bubbleY + 22 * scale,
+        fontSize: 13.5 * scale,
+        fill: '#ffffff',
+        bold: false,
+        anchor: 'start',
+        baseline: 'alphabetic'
+      })
     : lines
-        .map((line, i) => `<text x="${bubbleX + 13 * scale}" y="${bubbleY + (23 + i * 18) * scale}" font-family="Noto Sans, Liberation Sans, Arial, sans-serif" font-size="${13.5 * scale}" font-weight="400" fill="#ffffff">${escapeXml(line)}</text>`)
+        .map((line, i) =>
+          renderSvgTextPaths({
+            text: line,
+            x: bubbleX + 13 * scale,
+            y: bubbleY + (23 + i * 18) * scale,
+            fontSize: 13.5 * scale,
+            fill: '#ffffff',
+            bold: false,
+            anchor: 'start',
+            baseline: 'alphabetic'
+          })
+        )
         .join('');
 
   const timeY = isSingleShort ? bubbleY + 22.5 * scale : bubbleY + bubbleH - 9 * scale;
@@ -1086,8 +1341,18 @@ async function createIphoneChatQuoteSticker(text, _senderName, user) {
     .map((r, i) => {
       const y = menuY + i * rowH;
       const divider = i > 0 ? `<line x1="${menuX}" y1="${y}" x2="${menuX + menuW}" y2="${y}" stroke="rgba(255,255,255,0.14)" stroke-width="${1.2}"/>` : '';
+      const labelPath = renderSvgTextPaths({
+        text: r.label,
+        x: menuX + 14 * scale,
+        y: y + 19 * scale,
+        fontSize: 12.5 * scale,
+        fill: r.color,
+        bold: false,
+        anchor: 'start',
+        baseline: 'alphabetic'
+      });
       return `${divider}
-        <text x="${menuX + 14 * scale}" y="${y + 19 * scale}" font-family="Noto Sans, Liberation Sans, Arial, sans-serif" font-size="${12.5 * scale}" font-weight="500" fill="${r.color}">${escapeXml(r.label)}</text>
+        ${labelPath}
         <g transform="translate(${menuX + menuW - 28 * scale}, ${y + 6 * scale}) scale(${0.72 * scale})">${r.iconPath}</g>`;
     })
     .join('');
@@ -1111,11 +1376,48 @@ async function createIphoneChatQuoteSticker(text, _senderName, user) {
     }
   }
 
-  const emojiFallbackSvg = useAppleEmojiAssets
-    ? ''
-    : ['👍', '❤️', '😂', '😮', '😢', '🙏']
-        .map((em, idx) => `<text x="${reactionX + (25 + idx * 30) * scale}" y="${reactionY + 25 * scale}" text-anchor="middle" font-family="Noto Color Emoji, Noto Sans, sans-serif" font-size="${17 * scale}">${em}</text>`)
-        .join('');
+  const emojiFallbackSvg = '';
+  const statusCarrierPath = renderSvgTextPaths({
+    text: 'INDOSAT',
+    x: 12 * scale,
+    y: 16 * scale,
+    fontSize: 9.5 * scale,
+    fill: '#f5f5f7',
+    bold: true,
+    anchor: 'start',
+    baseline: 'alphabetic',
+    letterSpacing: 0.2
+  });
+  const statusTimePath = renderSvgTextPaths({
+    text: timeText,
+    x: width / 2,
+    y: 16 * scale,
+    fontSize: 10.5 * scale,
+    fill: '#f5f5f7',
+    bold: true,
+    anchor: 'middle',
+    baseline: 'alphabetic'
+  });
+  const statusBattPath = renderSvgTextPaths({
+    text: '64%',
+    x: 272 * scale,
+    y: 16 * scale,
+    fontSize: 9.5 * scale,
+    fill: '#f5f5f7',
+    bold: true,
+    anchor: 'end',
+    baseline: 'alphabetic'
+  });
+  const bubbleTimePath = renderSvgTextPaths({
+    text: timeText,
+    x: bubbleX + bubbleW - 10 * scale,
+    y: timeY,
+    fontSize: 9.5 * scale,
+    fill: '#a1a1aa',
+    bold: false,
+    anchor: 'end',
+    baseline: 'alphabetic'
+  });
 
   const svg = `<svg width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg">
     <defs>
@@ -1155,13 +1457,13 @@ async function createIphoneChatQuoteSticker(text, _senderName, user) {
     <rect width="${width}" height="${height}" fill="#070a09" fill-opacity="0.32"/>
 
     <!-- iPhone Top Status Bar -->
-    <text x="${12 * scale}" y="${16 * scale}" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="${9.5 * scale}" font-weight="700" letter-spacing="0.2" fill="#f5f5f7">INDOSAT</text>
+    ${statusCarrierPath}
     <rect x="${60 * scale}" y="${13 * scale}" width="${2 * scale}" height="${3.2 * scale}" rx="${0.6 * scale}" fill="#f5f5f7"/>
     <rect x="${63.5 * scale}" y="${11.5 * scale}" width="${2 * scale}" height="${4.7 * scale}" rx="${0.6 * scale}" fill="#f5f5f7"/>
     <rect x="${67 * scale}" y="${10 * scale}" width="${2 * scale}" height="${6.2 * scale}" rx="${0.6 * scale}" fill="#f5f5f7"/>
     <rect x="${70.5 * scale}" y="${8.5 * scale}" width="${2 * scale}" height="${7.7 * scale}" rx="${0.6 * scale}" fill="rgba(245,245,247,0.4)"/>
-    <text x="${width / 2}" y="${16 * scale}" text-anchor="middle" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="${10.5 * scale}" font-weight="700" fill="#f5f5f7">${escapeXml(timeText)}</text>
-    <text x="${272 * scale}" y="${16 * scale}" text-anchor="end" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="${9.5 * scale}" font-weight="700" fill="#f5f5f7">64%</text>
+    ${statusTimePath}
+    ${statusBattPath}
     <rect x="${276 * scale}" y="${8 * scale}" width="${19 * scale}" height="${9.5 * scale}" rx="${2.4 * scale}" fill="none" stroke="rgba(255,255,255,0.7)" stroke-width="${1.2}"/>
     <rect x="${277.6 * scale}" y="${9.6 * scale}" width="${12 * scale}" height="${6.3 * scale}" rx="${1.2 * scale}" fill="#30d158"/>
     <rect x="${296 * scale}" y="${10.5 * scale}" width="${1.8 * scale}" height="${4.5 * scale}" rx="${0.7 * scale}" fill="rgba(255,255,255,0.7)"/>
@@ -1177,7 +1479,7 @@ async function createIphoneChatQuoteSticker(text, _senderName, user) {
     <polygon points="${bubbleX - 4 * scale},${bubbleY + 2 * scale} ${bubbleX + 8 * scale},${bubbleY + 2 * scale} ${bubbleX + 2 * scale},${bubbleY + 12 * scale}" fill="#28292b"/>
     <rect x="${bubbleX}" y="${bubbleY}" width="${bubbleW}" height="${bubbleH}" rx="${13 * scale}" fill="#28292b" filter="url(#iosCardShadow)"/>
     ${msgLines}
-    <text x="${bubbleX + bubbleW - 10 * scale}" y="${timeY}" text-anchor="end" font-family="Noto Sans, Liberation Sans, sans-serif" font-size="${9.5 * scale}" font-weight="500" fill="#a1a1aa">${escapeXml(timeText)}</text>
+    ${bubbleTimePath}
 
     <!-- Floating iOS Context Menu -->
     <rect x="${menuX}" y="${menuY}" width="${menuW}" height="${menuH}" rx="${13 * scale}" fill="#232426" fill-opacity="0.97" stroke="rgba(255,255,255,0.12)" stroke-width="${1.2}" filter="url(#iosCardShadow)"/>
@@ -1249,16 +1551,19 @@ async function createEmojiMixSticker(e1, e2, user) {
     return applyStickerWatermark(webp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
   } catch (_) {}
 
-  // Crisp Twemoji PNG composite fallback (never renders blank boxes on Linux/Vercel)
+  // Crisp Twemoji / Google Noto Emoji PNG composite fallback (never renders blank boxes on Linux/Vercel)
   const fetchTwemojiPng = async (hex) => {
+    const cleanHex = String(hex || '').trim().toLowerCase();
+    const underHex = cleanHex.replace(/-/g, '_');
     const twUrls = [
-      `https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/72x72/${hex}.png`,
-      `https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/${hex}.png`
+      `https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/72x72/${cleanHex}.png`,
+      `https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/${cleanHex}.png`,
+      `https://raw.githubusercontent.com/googlefonts/noto-emoji/main/png/128/emoji_u${underHex}.png`
     ];
     try {
       return await Promise.any(
         twUrls.map(async (u) => {
-          const r = await axios.get(u, { responseType: 'arraybuffer', timeout: 2000 });
+          const r = await axios.get(u, { responseType: 'arraybuffer', timeout: 2200 });
           if (r.status === 200 && r.data && Buffer.byteLength(r.data) > 128) {
             return await sharp(Buffer.from(r.data)).resize(210, 210, { fit: 'contain', kernel: 'lanczos3' }).png().toBuffer();
           }
@@ -1283,10 +1588,12 @@ async function createEmojiMixSticker(e1, e2, user) {
     return applyStickerWatermark(composited, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
   }
 
+  const fallbackPath1 = renderSvgTextPaths({ text: e1, x: 176, y: 256, fontSize: 150, fill: '#ffffff', bold: true, anchor: 'middle', baseline: 'middle' });
+  const fallbackPath2 = renderSvgTextPaths({ text: e2, x: 336, y: 256, fontSize: 150, fill: '#ffffff', bold: true, anchor: 'middle', baseline: 'middle' });
   const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">
     <rect width="512" height="512" rx="64" fill="rgba(15,23,42,0.85)"/>
-    <text x="195" y="275" text-anchor="middle" dominant-baseline="middle" font-size="185">${escapeXml(e1)}</text>
-    <text x="325" y="275" text-anchor="middle" dominant-baseline="middle" font-size="185">${escapeXml(e2)}</text>
+    ${fallbackPath1}
+    ${fallbackPath2}
   </svg>`;
   const fallbackWebp = await sharp(Buffer.from(svg)).webp({ quality: 90 }).toBuffer();
   return applyStickerWatermark(fallbackWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
@@ -2481,6 +2788,7 @@ if (bot) {
       try {
         const sentFinish = await bot.telegram.sendMessage(fresh.chat_id, finishText);
         finishMsgId = sentFinish.message_id;
+        setGiveawayFinishMessageId(fresh.id, finishMsgId);
       } catch (err) {
         console.error(`[${formatWib()}] Gagal kirim pengumuman giveaway #${fresh.id}:`, err.message);
       }
@@ -2733,6 +3041,7 @@ if (bot) {
           const fileLink = await ctx.telegram.getFileLink(largest.file_id);
           const imgRes = await axios.get(fileLink.href, { responseType: 'arraybuffer', timeout: 15000 });
           const webp = await sharp(Buffer.from(imgRes.data))
+            .rotate()
             .resize(512, 512, { fit: 'inside' })
             .webp({ quality: 90 })
             .toBuffer();
@@ -3012,7 +3321,7 @@ if (bot) {
             if (mime.startsWith('video/')) {
               return { buffer: await convertVideoBufferToWebmSticker(buf), filename: 'doc_stiker.webm' };
             }
-            const webp = await sharp(buf).resize(512, 512, { fit: 'inside' }).webp({ quality: 90 }).toBuffer();
+            const webp = await sharp(buf).rotate().resize(512, 512, { fit: 'inside' }).webp({ quality: 90 }).toBuffer();
             return { buffer: await applyStickerWatermark(webp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina'), filename: 'stiker.webp' };
           });
           addCoin(ctx.from.id, 1);
@@ -3043,7 +3352,7 @@ if (bot) {
     `/addclaim - akun untuk claim hadiah\n` +
     `/addtime - waktu giveaway, contoh "10.00 wib" atau "5 menit"\n` +
     `/addpdn - tambah pdn channel jika ada, kalo tidak ada /skip\n` +
-    `/data - lihat preview format lengkap (1x)\n` +
+    `/data - refresh preview format lengkap\n` +
     `/post - untuk mulai giveaway\n` +
     `/cancel - untuk cancel giveaway`;
 
@@ -3075,6 +3384,46 @@ if (bot) {
   function buildGiveawayBuilderMessage(userId, draft, statusHeader = '') {
     const head = statusHeader ? `${statusHeader}\n\n` : '';
     return `${head}${GIVEAWAY_FORMAT_TEXT}\n\n${buildGiveawayPreviewSection(userId, draft)}`;
+  }
+
+  async function deleteGiveawayMsgSafe(chatId, msgId) {
+    if (!chatId || !msgId || Number(msgId) <= 0) return;
+    try {
+      await bot.telegram.deleteMessage(chatId, Number(msgId));
+    } catch (_) {}
+  }
+
+  async function cleanGiveawayChatter(ctx, draft, deleteUserMsg = true) {
+    const chatId = (draft && draft.builder_chat_id) || (ctx && ctx.chat && String(ctx.chat.id)) || '';
+    if (draft && Number(draft.prompt_msg_id) > 0) {
+      await deleteGiveawayMsgSafe(chatId, draft.prompt_msg_id);
+      draft.prompt_msg_id = 0;
+    }
+    if (deleteUserMsg && ctx && ctx.message && ctx.message.message_id && Number(ctx.message.message_id) !== Number((draft && draft.builder_msg_id) || 0)) {
+      await deleteGiveawayMsgSafe(ctx.chat.id, ctx.message.message_id);
+    }
+  }
+
+  async function upsertGiveawayBuilderMsg(ctx, userId, draft, statusBanner = '') {
+    const chatId = draft.builder_chat_id || String(ctx.chat.id);
+    const fullText = buildGiveawayBuilderMessage(userId, draft, statusBanner);
+    if (Number(draft.builder_msg_id) > 0) {
+      try {
+        await ctx.telegram.editMessageText(chatId, Number(draft.builder_msg_id), undefined, fullText);
+        saveGiveawayDraft(userId, draft);
+        return;
+      } catch (err) {
+        const msg = String((err && (err.description || err.message)) || '');
+        if (/message is not modified/i.test(msg)) {
+          saveGiveawayDraft(userId, draft);
+          return;
+        }
+      }
+    }
+    const sent = await ctx.reply(fullText);
+    draft.builder_chat_id = String(ctx.chat.id);
+    draft.builder_msg_id = sent.message_id;
+    saveGiveawayDraft(userId, draft);
   }
 
   function buildGiveawayStepStatus(draft, statusLine) {
@@ -3738,13 +4087,33 @@ if (bot) {
         }
 
         if (cmd === 'buatgiveaway' || cmd === 'new') {
-          resetGiveawayDraft(ctx.from.id);
-          return ctx.reply(GIVEAWAY_FORMAT_TEXT);
+          const prevDraft = getGiveawayDraft(ctx.from.id);
+          await cleanGiveawayChatter(ctx, prevDraft, false);
+          if (prevDraft && Number(prevDraft.builder_msg_id) > 0) {
+            await deleteGiveawayMsgSafe(prevDraft.builder_chat_id || ctx.chat.id, prevDraft.builder_msg_id);
+          }
+          const freshDraft = resetGiveawayDraft(ctx.from.id);
+          const sent = await ctx.reply(buildGiveawayBuilderMessage(ctx.from.id, freshDraft));
+          freshDraft.builder_chat_id = String(ctx.chat.id);
+          freshDraft.builder_msg_id = sent.message_id;
+          freshDraft.prompt_msg_id = 0;
+          saveGiveawayDraft(ctx.from.id, freshDraft);
+          return;
         }
 
         if (cmd === 'cancel') {
+          const prevDraft = getGiveawayDraft(ctx.from.id);
+          await cleanGiveawayChatter(ctx, prevDraft, true);
+          const cancelMsg = '❌ Giveaway berhasil dibatalkan dan draft dihapus. Ketik .buatgiveaway jika ingin buat lagi.';
+          if (prevDraft && Number(prevDraft.builder_msg_id) > 0) {
+            try {
+              await ctx.telegram.editMessageText(prevDraft.builder_chat_id || ctx.chat.id, Number(prevDraft.builder_msg_id), undefined, cancelMsg);
+              clearGiveawayDraft(ctx.from.id);
+              return;
+            } catch (_) {}
+          }
           clearGiveawayDraft(ctx.from.id);
-          return ctx.reply('❌ Giveaway berhasil dibatalkan dan draft dihapus. Ketik .buatgiveaway jika ingin buat lagi.');
+          return ctx.reply(cancelMsg);
         }
 
         if (cmd === 'mygiveaway') {
@@ -3761,94 +4130,115 @@ if (bot) {
 
         const draft = getGiveawayDraft(ctx.from.id);
 
+        const sendStepPrompt = async (stepName, promptText) => {
+          await cleanGiveawayChatter(ctx, draft, true);
+          draft.pending_step = stepName;
+          const sentPrompt = await ctx.reply(promptText);
+          draft.builder_chat_id = draft.builder_chat_id || String(ctx.chat.id);
+          draft.prompt_msg_id = sentPrompt.message_id;
+          saveGiveawayDraft(ctx.from.id, draft);
+        };
+
+        const applyInlineAndRefresh = async (stepName, inputVal) => {
+          await cleanGiveawayChatter(ctx, draft, true);
+          saveGiveawayDraft(ctx.from.id, draft);
+          const res = applyGiveawayStepInput(ctx.from.id, stepName, inputVal);
+          const updated = getGiveawayDraft(ctx.from.id);
+          if (res.ok) {
+            await upsertGiveawayBuilderMsg(ctx, ctx.from.id, updated);
+            return;
+          }
+          const errPrompt = await ctx.reply(res.message);
+          updated.builder_chat_id = updated.builder_chat_id || String(ctx.chat.id);
+          updated.prompt_msg_id = errPrompt.message_id;
+          saveGiveawayDraft(ctx.from.id, updated);
+        };
+
         if (cmd === 'addhadiah') {
           if (!argsText) {
-            draft.pending_step = 'hadiah';
-            saveGiveawayDraft(ctx.from.id, draft);
-            return ctx.reply('Silahkan masukan hadiahnya ya (bisa sekalian jumlah pemenangnya)\nContoh: daget 10k (2) atau banyak: daget 10k (2), pulsa 5k (3)');
+            return sendStepPrompt('hadiah', 'Silahkan masukan hadiahnya ya (bisa sekalian jumlah pemenangnya)\nContoh: daget 10k (2) atau banyak: daget 10k (2), pulsa 5k (3)');
           }
-          return ctx.reply(applyGiveawayStepInput(ctx.from.id, 'hadiah', argsText).message);
+          return applyInlineAndRefresh('hadiah', argsText);
         }
 
         if (cmd === 'addpemenang') {
           if (draft.hadiah.length === 0) {
-            draft.pending_step = 'hadiah';
-            saveGiveawayDraft(ctx.from.id, draft);
-            return ctx.reply('Belum ada hadiah! Silahkan masukan hadiahnya dulu ya\n(Contoh: daget 10k (2))');
+            return sendStepPrompt('hadiah', 'Belum ada hadiah! Silahkan masukan hadiahnya dulu ya\n(Contoh: daget 10k (2))');
           }
           if (!argsText) {
-            draft.pending_step = 'pemenang';
-            saveGiveawayDraft(ctx.from.id, draft);
             const lastPrize = draft.hadiah[draft.hadiah.length - 1];
-            return ctx.reply(`Silahkan masukan jumlah pemenang untuk "${lastPrize.name}" ya\n(Contoh: 2, atau "1:2, 2:3" jika banyak hadiah)`);
+            return sendStepPrompt('pemenang', `Silahkan masukan jumlah pemenang untuk "${lastPrize.name}" ya\n(Contoh: 2, atau "1:2, 2:3" jika banyak hadiah)`);
           }
-          return ctx.reply(applyGiveawayStepInput(ctx.from.id, 'pemenang', argsText).message);
+          return applyInlineAndRefresh('pemenang', argsText);
         }
 
         if (cmd === 'addsyarat') {
           if (!argsText) {
-            draft.pending_step = 'syarat';
-            saveGiveawayDraft(ctx.from.id, draft);
-            return ctx.reply('Silahkan masukan channel/grup syarat giveaway ya\n(Contoh: @channelsyarat)');
+            return sendStepPrompt('syarat', 'Silahkan masukan channel/grup syarat giveaway ya\n(Contoh: @channelsyarat)');
           }
-          return ctx.reply(applyGiveawayStepInput(ctx.from.id, 'syarat', argsText).message);
+          return applyInlineAndRefresh('syarat', argsText);
         }
 
         if (cmd === 'addclaim') {
           if (!argsText) {
-            draft.pending_step = 'claim';
-            saveGiveawayDraft(ctx.from.id, draft);
-            return ctx.reply('Silahkan masukan akun untuk claim hadiah giveaway ya\n(Contoh: @afzbrr)');
+            return sendStepPrompt('claim', 'Silahkan masukan akun untuk claim hadiah giveaway ya\n(Contoh: @afzbrr)');
           }
-          return ctx.reply(applyGiveawayStepInput(ctx.from.id, 'claim', argsText).message);
+          return applyInlineAndRefresh('claim', argsText);
         }
 
         if (cmd === 'addtime' || cmd === 'addwaktu') {
           if (!argsText) {
-            draft.pending_step = 'time';
-            saveGiveawayDraft(ctx.from.id, draft);
-            return ctx.reply('Silahkan masukan waktu atau durasi giveawaynya ya\n(Contoh: 10.00 wib atau 5 menit)');
+            return sendStepPrompt('time', 'Silahkan masukan waktu atau durasi giveawaynya ya\n(Contoh: 10.00 wib atau 5 menit)');
           }
-          return ctx.reply(applyGiveawayStepInput(ctx.from.id, 'time', argsText).message);
+          return applyInlineAndRefresh('time', argsText);
         }
 
         if (cmd === 'addpdn') {
           if (!argsText) {
-            draft.pending_step = 'pdn';
-            saveGiveawayDraft(ctx.from.id, draft);
-            return ctx.reply('Silahkan masukan PDN channel ya (bisa emoji, huruf, atau angka), atau klik /skip jika tidak ada\n(Contoh: 🕷️ atau FAIZ)');
+            return sendStepPrompt('pdn', 'Silahkan masukan PDN channel ya (bisa emoji, huruf, atau angka), atau klik /skip jika tidak ada\n(Contoh: 🕷️ atau FAIZ)');
           }
-          return ctx.reply(applyGiveawayStepInput(ctx.from.id, 'pdn', argsText).message);
+          return applyInlineAndRefresh('pdn', argsText);
         }
 
         if (cmd === 'skip') {
+          await cleanGiveawayChatter(ctx, draft, true);
           draft.pdn = '';
           draft.has_pdn = 0;
           draft.pdn_skipped = 1;
           draft.pending_step = '';
-          saveGiveawayDraft(ctx.from.id, draft);
-          return ctx.reply(buildGiveawayStepStatus(draft, '✅ PDN di-skip! Giveaway ini TIDAK memakai syarat PDN.'));
+          await upsertGiveawayBuilderMsg(ctx, ctx.from.id, draft);
+          return;
         }
 
         if (cmd === 'data') {
+          await cleanGiveawayChatter(ctx, draft, true);
           draft.pending_step = '';
-          saveGiveawayDraft(ctx.from.id, draft);
-          return ctx.reply(buildGiveawayBuilderMessage(ctx.from.id, draft));
+          await upsertGiveawayBuilderMsg(ctx, ctx.from.id, draft);
+          return;
         }
 
         if (cmd === 'post') {
+          await cleanGiveawayChatter(ctx, draft, true);
           draft.pending_step = '';
           saveGiveawayDraft(ctx.from.id, draft);
+
+          const sendPostWarn = async (warnText) => {
+            const sentWarn = await ctx.reply(warnText);
+            draft.builder_chat_id = draft.builder_chat_id || String(ctx.chat.id);
+            draft.prompt_msg_id = sentWarn.message_id;
+            saveGiveawayDraft(ctx.from.id, draft);
+          };
+
           const missing = [];
           if (!draft.hadiah || draft.hadiah.length === 0) missing.push('/addhadiah');
           if (!draft.syarat) missing.push('/addsyarat');
           if (!draft.claim) missing.push('/addclaim');
           if (!draft.end_time_ts) missing.push('/addtime');
           if (missing.length > 0) {
-            return ctx.reply(`⚠️ Data giveaway belum lengkap! Lengkapi dulu:\n${missing.join(', ')}\n\nKlik /data untuk melihat preview.`);
+            return sendPostWarn(`⚠️ Data giveaway belum lengkap! Lengkapi dulu:\n${missing.join(', ')}`);
           }
           if (Date.now() >= Number(draft.end_time_ts)) {
-            return ctx.reply('⚠️ Waktu giveaway sudah terlewat! Silakan atur ulang dengan /addtime');
+            return sendPostWarn('⚠️ Waktu giveaway sudah terlewat! Silakan atur ulang dengan /addtime');
           }
 
           let targetChatId = draft.syarat;
@@ -3858,7 +4248,7 @@ if (bot) {
               targetChatId = String(chatInfo.id);
             }
           } catch (err) {
-            return ctx.reply(
+            return sendPostWarn(
               `❌ Bot tidak bisa mengakses ${draft.syarat}!\n` +
               `Pastikan username channel/grup benar dan bot sudah ditambahkan sebagai Admin di sana.`
             );
@@ -3875,7 +4265,7 @@ if (bot) {
             sentMsg = await bot.telegram.sendMessage(targetChatId, startText, buildGiveawayKeyboard(gwId));
           } catch (err) {
             deleteGiveaway(gwId);
-            return ctx.reply(
+            return sendPostWarn(
               `❌ Gagal memposting giveaway ke ${draft.syarat}: ${err.description || err.message}\n` +
               `Pastikan bot sudah menjadi Admin di channel/grup tersebut dengan izin kirim pesan.`
             );
@@ -3884,11 +4274,26 @@ if (bot) {
           updateGiveawayMessage(gwId, targetChatId, sentMsg.message_id);
           const finalGw = getGiveaway(gwId);
 
+          // Automatically unpin any previously pinned finished giveaway announcements in this chat/channel
+          try {
+            const prevFinished = getFinishedPinnedGiveaways(targetChatId);
+            for (const oldGw of prevFinished) {
+              if (oldGw.finish_message_id) {
+                try {
+                  await bot.telegram.unpinChatMessage(targetChatId, Number(oldGw.finish_message_id));
+                } catch (_) {}
+                clearGiveawayFinishMessageId(oldGw.id);
+              }
+            }
+          } catch (_) {}
+
           try {
             await bot.telegram.pinChatMessage(targetChatId, sentMsg.message_id, { disable_notification: true });
           } catch (_) {}
 
           scheduleGiveawayTimer(finalGw);
+          const prevBuilderChatId = draft.builder_chat_id || String(ctx.chat.id);
+          const prevBuilderMsgId = Number(draft.builder_msg_id || 0);
           clearGiveawayDraft(ctx.from.id);
           if (isRemoteStoreConfigured()) {
             await flushDbToRemote().catch(() => {});
@@ -3917,11 +4322,18 @@ if (bot) {
             } catch (_) {}
           }
 
-          return ctx.reply(
+          const successMsg =
             `✅ GIVEAWAY #${gwNum} BERHASIL DIPOSTING ke ${draft.syarat}!\n` +
             `Selesai: ${finalGw.end_time_str}\n` +
-            `Pengumuman pemenang akan dikirim & disematkan otomatis tepat waktu.`
-          );
+            `Pengumuman pemenang akan dikirim & disematkan otomatis tepat waktu.`;
+
+          if (prevBuilderMsgId > 0) {
+            try {
+              await ctx.telegram.editMessageText(prevBuilderChatId, prevBuilderMsgId, undefined, successMsg);
+              return;
+            } catch (_) {}
+          }
+          return ctx.reply(successMsg);
         }
       }
 
@@ -4607,6 +5019,7 @@ if (bot) {
               return { buffer: await convertVideoBufferToWebmSticker(rawBuf), filename: 'stiker.webm' };
             }
             const webp = await sharp(rawBuf)
+              .rotate()
               .resize(512, 512, { fit: 'inside' })
               .webp({ quality: 90 })
               .toBuffer();
@@ -5665,8 +6078,19 @@ if (bot) {
     if (!isGroupChat(ctx) && typeof applyGiveawayStepInput === 'function') {
       const gwDraft = getGiveawayDraft(ctx.from.id);
       if (gwDraft && gwDraft.pending_step) {
+        await cleanGiveawayChatter(ctx, gwDraft, true);
+        saveGiveawayDraft(ctx.from.id, gwDraft);
         const res = applyGiveawayStepInput(ctx.from.id, gwDraft.pending_step, rawText);
-        return ctx.reply(res.message);
+        const updatedDraft = getGiveawayDraft(ctx.from.id);
+        if (res.ok) {
+          await upsertGiveawayBuilderMsg(ctx, ctx.from.id, updatedDraft);
+          return;
+        }
+        const errPrompt = await ctx.reply(res.message);
+        updatedDraft.builder_chat_id = updatedDraft.builder_chat_id || String(ctx.chat.id);
+        updatedDraft.prompt_msg_id = errPrompt.message_id;
+        saveGiveawayDraft(ctx.from.id, updatedDraft);
+        return;
       }
     }
 
