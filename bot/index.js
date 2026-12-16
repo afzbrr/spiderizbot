@@ -2667,14 +2667,12 @@ if (bot) {
     const hadiahList = (gw.hadiah || []).map((h, i) => `${i + 1}. ${h.name} (${h.winners} pemenang)`).join('\n');
     let text =
       `🎉 GIVEAWAY #${gw.giveaway_num} MULAI\n\n` +
-      `HADIAH:\n${hadiahList}\n\n` +
-      `SYARAT MENGIKUTI:\n` +
-      `Wajib join channel: ${gw.syarat}`;
-    if (Number(gw.has_pdn) === 1 && gw.pdn) {
-      text += `\nWajib pakai PDN: ${gw.pdn}`;
+      `HADIAH:\n${hadiahList}\n\n`;
+    if (gw.syarat) {
+      text += `SYARAT MENGIKUTI:\nWajib join channel: ${gw.syarat}\n\n`;
     }
     text +=
-      `\n\nDurasi: ${gw.duration_text}\n` +
+      `Durasi: ${gw.duration_text}\n` +
       `Selesai: ${gw.end_time_str}\n\n` +
       `Total Peserta: ${participantCount} orang`;
     return text;
@@ -2886,8 +2884,8 @@ if (bot) {
           return { already: true, count: existingParticipants.length };
         }
 
-        // Check required channel/group membership
-        const checkTarget = latestGw.syarat && latestGw.syarat.startsWith('@') ? latestGw.syarat : latestGw.chat_id;
+        // Check required channel/group membership ONLY if syarat is configured
+        const checkTarget = latestGw.syarat && String(latestGw.syarat).trim();
         if (checkTarget) {
           try {
             const member = await ctx.telegram.getChatMember(checkTarget, ctx.from.id);
@@ -2898,7 +2896,7 @@ if (bot) {
           } catch (_) {}
         }
 
-        // Check PDN ONLY if PDN is configured (if /skip was used, has_pdn === 0 -> never check PDN!)
+        // Check PDN ONLY if PDN is configured (legacy giveaways)
         if (Number(latestGw.has_pdn) === 1 && latestGw.pdn) {
           const pdnNeedle = String(latestGw.pdn).trim();
           const fullName = [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(' ');
@@ -2945,6 +2943,35 @@ if (bot) {
     } catch (err) {
       console.error(`[${formatWib()}] gw_join error:`, err.message);
       try { await ctx.answerCbQuery('Sedang memproses, coba klik lagi sebentar.', { show_alert: false }); } catch (_) {}
+    }
+  });
+
+  bot.action(/^gw_manual_win:(\d+)$/, async (ctx) => {
+    try {
+      const gwId = parseInt(ctx.match[1], 10);
+      const gw = getGiveaway(gwId);
+      if (!gw) {
+        return ctx.answerCbQuery('Giveaway tidak ditemukan!', { show_alert: true });
+      }
+      if (gw.status !== 'active') {
+        return ctx.answerCbQuery('Giveaway ini sudah selesai diumumkan!', { show_alert: true });
+      }
+      const allowed = String(gw.creator_id) === String(ctx.from.id) || isOwner(ctx);
+      if (!allowed) {
+        return ctx.answerCbQuery('Hanya pembuat giveaway atau Owner yang bisa mengumumkan manual!', { show_alert: true });
+      }
+      await ctx.answerCbQuery(`Mengumumkan pemenang Giveaway #${gw.giveaway_num}...`);
+      await concludeGiveaway(gw);
+      const after = getGiveaway(gwId);
+      const targetLabel = after.post_channel || after.syarat || after.chat_id;
+      try {
+        await ctx.editMessageText(
+          `✅ GIVEAWAY #${after.giveaway_num} berhasil diumumkan secara manual ke ${targetLabel}!`
+        );
+      } catch (_) {}
+    } catch (err) {
+      console.error(`[${formatWib()}] gw_manual_win error:`, err.message);
+      try { await ctx.answerCbQuery('Gagal mengumumkan pemenang.', { show_alert: true }); } catch (_) {}
     }
   });
 
@@ -3344,46 +3371,58 @@ if (bot) {
   });
 
   const GIVEAWAY_FORMAT_TEXT =
-    `FORMAT GIVEAWAY\n` +
-    `Gunakan command:\n` +
-    `/addhadiah - nama hadiah (bisa sekalian pemenang, contoh "daget 10k (2)")\n` +
-    `/addpemenang - ubah jumlah pemenang (opsional)\n` +
-    `/addsyarat - channel/grup syarat giveaway\n` +
-    `/addclaim - akun untuk claim hadiah\n` +
-    `/addtime - waktu giveaway, contoh "10.00 wib" atau "5 menit"\n` +
-    `/addpdn - tambah pdn channel jika ada, kalo tidak ada /skip\n` +
-    `/data - refresh preview format lengkap\n` +
-    `/post - untuk mulai giveaway\n` +
-    `/cancel - untuk cancel giveaway`;
+    `Gunakan Command:\n` +
+    `/addhadiah - Tambah hadiah & jumlah winner\n` +
+    `/delhadiah - Hapus hadiah\n` +
+    `/addsyarat - Tambah channel/grup syarat join\n` +
+    `/channelbuat - Tambah channel/grup tujuan post\n` +
+    `/addclaim - Akun untuk claim hadiah\n` +
+    `/addtime - Atur waktu / durasi giveaway\n` +
+    `/data - Refresh preview format lengkap\n` +
+    `/post - Posting giveaway\n` +
+    `/manualinfowin - Umumkan pemenang manual\n` +
+    `/cancel - Batalkan giveaway`;
+
+  function buildGiveawayFormHeader(userId, draft) {
+    const nextNum = getNextGiveawayNum(userId);
+    const totalWinner = (draft.hadiah || []).reduce((sum, h) => sum + Math.max(1, Number(h.winners || 1)), 0);
+    const hadiahLines = draft.hadiah.length > 0
+      ? draft.hadiah.map((h, i) => `${i + 1}. ${h.name} – ${h.winners} winner`).join('\n')
+      : 'kosong';
+    return (
+      `📝 Form Giveaway #${nextNum}\n\n` +
+      `🎁 Hadiah:\n${hadiahLines}\n\n` +
+      `📢 Channel Syarat: ${draft.syarat || 'kosong'}\n` +
+      `📣 Post Channel: ${draft.post_channel || 'kosong'}\n` +
+      `🎯 Claim Hadiah: ${draft.claim || 'kosong'}\n\n` +
+      `👑 Total Winner: ${totalWinner}\n` +
+      `⏳ Durasi: ${draft.duration_text || 'kosong'}\n` +
+      `🏁 Selesai: ${draft.end_time_str || '-'}`
+    );
+  }
 
   function buildGiveawayPreviewSection(userId, draft) {
     const nextNum = getNextGiveawayNum(userId);
     const hadiahLines = draft.hadiah.length > 0
       ? draft.hadiah.map((h, i) => `${i + 1}. ${h.name} (${h.winners} pemenang)`).join('\n')
       : '1. (belum diisi — klik /addhadiah)';
-    let pdnLine = '';
-    if (draft.has_pdn && draft.pdn) {
-      pdnLine = `\nWajib pakai PDN: ${draft.pdn}`;
-    } else if (!draft.pdn_skipped) {
-      pdnLine = `\n(PDN opsional — klik /addpdn atau /skip)`;
-    }
+    const syaratBlock = draft.syarat
+      ? `SYARAT MENGIKUTI:\nWajib join channel: ${draft.syarat}\n\n`
+      : '';
     return (
       `📋 PREVIEW GIVEAWAY #${nextNum}:\n` +
       `🎉 GIVEAWAY #${nextNum} MULAI\n\n` +
       `HADIAH:\n${hadiahLines}\n\n` +
-      `SYARAT MENGIKUTI:\n` +
-      `Wajib join channel: ${draft.syarat || '(belum diisi — klik /addsyarat)'}` +
-      `${pdnLine}\n\n` +
+      `${syaratBlock}` +
       `Durasi: ${draft.duration_text || '(belum diisi — klik /addtime)'}\n` +
       `Selesai: ${draft.end_time_str || '-'}\n\n` +
-      `Total Peserta: 0 orang\n` +
-      `CLAIM HADIAH: ${draft.claim || '(belum diisi — klik /addclaim)'}`
+      `Total Peserta: 0 orang`
     );
   }
 
   function buildGiveawayBuilderMessage(userId, draft, statusHeader = '') {
     const head = statusHeader ? `${statusHeader}\n\n` : '';
-    return `${head}${GIVEAWAY_FORMAT_TEXT}\n\n${buildGiveawayPreviewSection(userId, draft)}`;
+    return `${head}${buildGiveawayFormHeader(userId, draft)}\n\n${GIVEAWAY_FORMAT_TEXT}\n\n${buildGiveawayPreviewSection(userId, draft)}`;
   }
 
   async function deleteGiveawayMsgSafe(chatId, msgId) {
@@ -3393,23 +3432,35 @@ if (bot) {
     } catch (_) {}
   }
 
-  async function cleanGiveawayChatter(ctx, draft, deleteUserMsg = true) {
+  function collectGiveawayChatterTasks(ctx, draft, deleteUserMsg = true) {
     const chatId = (draft && draft.builder_chat_id) || (ctx && ctx.chat && String(ctx.chat.id)) || '';
+    const tasks = [];
     if (draft && Number(draft.prompt_msg_id) > 0) {
-      await deleteGiveawayMsgSafe(chatId, draft.prompt_msg_id);
+      tasks.push(deleteGiveawayMsgSafe(chatId, draft.prompt_msg_id));
       draft.prompt_msg_id = 0;
     }
     if (deleteUserMsg && ctx && ctx.message && ctx.message.message_id && Number(ctx.message.message_id) !== Number((draft && draft.builder_msg_id) || 0)) {
-      await deleteGiveawayMsgSafe(ctx.chat.id, ctx.message.message_id);
+      tasks.push(deleteGiveawayMsgSafe(ctx.chat.id, ctx.message.message_id));
+    }
+    return tasks;
+  }
+
+  async function cleanGiveawayChatter(ctx, draft, deleteUserMsg = true) {
+    const tasks = collectGiveawayChatterTasks(ctx, draft, deleteUserMsg);
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
     }
   }
 
-  async function upsertGiveawayBuilderMsg(ctx, userId, draft, statusBanner = '') {
+  async function upsertGiveawayBuilderMsg(ctx, userId, draft, statusBanner = '', extraTasks = []) {
     const chatId = draft.builder_chat_id || String(ctx.chat.id);
     const fullText = buildGiveawayBuilderMessage(userId, draft, statusBanner);
     if (Number(draft.builder_msg_id) > 0) {
       try {
-        await ctx.telegram.editMessageText(chatId, Number(draft.builder_msg_id), undefined, fullText);
+        await Promise.all([
+          ...extraTasks,
+          ctx.telegram.editMessageText(chatId, Number(draft.builder_msg_id), undefined, fullText)
+        ]);
         saveGiveawayDraft(userId, draft);
         return;
       } catch (err) {
@@ -3420,6 +3471,9 @@ if (bot) {
         }
       }
     }
+    if (extraTasks.length > 0) {
+      await Promise.all(extraTasks);
+    }
     const sent = await ctx.reply(fullText);
     draft.builder_chat_id = String(ctx.chat.id);
     draft.builder_msg_id = sent.message_id;
@@ -3429,162 +3483,165 @@ if (bot) {
   function buildGiveawayStepStatus(draft, statusLine) {
     const missing = [];
     if (!draft.hadiah || draft.hadiah.length === 0) missing.push('/addhadiah');
-    if (!draft.syarat) missing.push('/addsyarat');
+    if (!draft.post_channel) missing.push('/channelbuat');
     if (!draft.claim) missing.push('/addclaim');
     if (!draft.end_time_ts) missing.push('/addtime');
-    const pdnHint = (!draft.has_pdn && !draft.pdn_skipped) ? '\nOpsional: /addpdn atau /skip' : '';
     const nextHint = missing.length > 0
-      ? `Lanjut isi: ${missing.join(', ')}${pdnHint}`
-      : `Semua data wajib sudah lengkap! Klik /data untuk lihat preview atau /post untuk mulai.`;
-    return `${statusLine}\n${nextHint}\n(Klik /data untuk lihat preview atau /cancel untuk batal)`;
+      ? `Lanjut isi: ${missing.join(', ')}`
+      : `Semua data wajib sudah lengkap! Klik /post untuk mulai.`;
+    return `${statusLine}\n${nextHint}`;
   }
 
-  function parseHadiahEntries(rawInput) {
-    const chunks = String(rawInput || '')
-      .split(/\r?\n|,/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const items = [];
-    for (const seg of chunks) {
-      let name = seg;
-      let winners = 1;
-      const mParen = seg.match(/^(.+?)\s*\((\d{1,3})\s*(?:pemenang|org|orang|winner|winners)?\)\s*$/i);
-      const mPipeDash = !mParen && seg.match(/^(.+?)\s*(?:\||-)\s*(\d{1,3})\s*(?:pemenang|org|orang|winner|winners)?\s*$/i);
-      const mMul = !mParen && !mPipeDash && seg.match(/^(.+?)\s+[xX×*]\s*(\d{1,3})\s*$/);
-      const mWord = !mParen && !mPipeDash && !mMul && seg.match(/^(.+?)\s+(\d{1,3})\s+(?:pemenang|org|orang|winner|winners)\s*$/i);
-      const match = mParen || mPipeDash || mMul || mWord;
-      if (match) {
-        name = match[1].trim();
-        winners = Math.max(1, Math.min(100, parseInt(match[2], 10) || 1));
-      }
-      if (name) {
-        items.push({ name, winners });
-      }
+  function normalizeGiveawayChatTarget(rawInput) {
+    let target = String(rawInput || '').trim().split(/\s+/)[0].trim();
+    if (!target) return '';
+    if (/^https?:\/\/t\.me\//i.test(target)) {
+      const slug = target.replace(/^https?:\/\/t\.me\//i, '').split(/[/?#]/)[0];
+      if (slug && !slug.startsWith('+')) target = `@${slug}`;
     }
-    return items;
+    if (!target.startsWith('@') && !/^-?\d+$/.test(target)) {
+      target = `@${target.replace(/^@+/, '')}`;
+    }
+    return target;
   }
 
   function applyGiveawayStepInput(userId, step, rawInput) {
     const draft = getGiveawayDraft(userId);
     const value = String(rawInput || '').trim();
 
-    if (step === 'hadiah') {
+    if (step === 'hadiah_name') {
       if (!value) {
         return {
           ok: false,
-          message: 'Silahkan masukan hadiahnya ya\nContoh: daget 10k (2) atau banyak sekaligus: daget 10k (2), pulsa 5k (3)'
+          message:
+            `🎁 Kirim nama hadiah (1 hadiah per pesan)\n` +
+            `Contoh: daget 10k\n\n` +
+            `⚠️ Jangan kirim banyak hadiah sekaligus. Ulangi /addhadiah untuk hadiah berikutnya.`
         };
       }
-      const parsedItems = parseHadiahEntries(value);
-      if (parsedItems.length === 0) {
-        return { ok: false, message: 'Hadiah tidak boleh kosong!\nContoh: daget 10k (2)' };
+      const explicitParen = value.match(/^(.+?)\s*\((\d{1,3})\s*(?:pemenang|org|orang|winner|winners)?\)\s*$/i);
+      if (explicitParen) {
+        const prizeName = explicitParen[1].trim();
+        const winners = Math.max(1, Math.min(100, parseInt(explicitParen[2], 10) || 1));
+        draft.hadiah.push({ name: prizeName, winners });
+        draft.pending_hadiah_name = '';
+        draft.pending_step = '';
+        saveGiveawayDraft(userId, draft);
+        return { ok: true };
       }
-      for (const item of parsedItems) {
-        draft.hadiah.push(item);
-      }
-      draft.pending_step = '';
+      draft.pending_hadiah_name = value;
+      draft.pending_step = 'hadiah_winner';
       saveGiveawayDraft(userId, draft);
-      const addedDesc = parsedItems.map((it) => `"${it.name}" (${it.winners} pemenang)`).join(', ');
       return {
         ok: true,
-        message: buildGiveawayStepStatus(draft, `✅ ${parsedItems.length > 1 ? `${parsedItems.length} hadiah` : `Hadiah #${draft.hadiah.length}`} ditambahkan: ${addedDesc}`)
+        promptNext:
+          `🎁 Hadiah: ${value}\n` +
+          `Kirim jumlah winner (angka)\n` +
+          `Contoh: 2`
       };
     }
 
-    if (step === 'pemenang') {
-      if (draft.hadiah.length === 0) {
-        draft.pending_step = 'hadiah';
-        saveGiveawayDraft(userId, draft);
-        return { ok: false, message: 'Belum ada hadiah! Silahkan masukan hadiahnya dulu ya\n(Contoh: daget 10k (2))' };
-      }
-      // Support "1:2, 2:3", "2 3", or single number "2"
-      const pairMatches = [...value.matchAll(/(\d+)\s*[:=]\s*(\d+)/g)];
-      if (pairMatches.length > 0) {
-        const updated = [];
-        for (const pm of pairMatches) {
-          const idx = parseInt(pm[1], 10) - 1;
-          const cnt = parseInt(pm[2], 10);
-          if (idx >= 0 && idx < draft.hadiah.length && cnt >= 1 && cnt <= 100) {
-            draft.hadiah[idx].winners = cnt;
-            updated.push(`#${idx + 1} (${cnt} pemenang)`);
-          }
-        }
-        if (updated.length === 0) {
-          return { ok: false, message: `Nomor hadiah atau jumlah pemenang tidak valid! Total hadiah saat ini: ${draft.hadiah.length}.` };
-        }
-        draft.pending_step = '';
+    if (step === 'hadiah_winner') {
+      if (!draft.pending_hadiah_name) {
+        draft.pending_step = 'hadiah_name';
         saveGiveawayDraft(userId, draft);
         return {
-          ok: true,
-          message: buildGiveawayStepStatus(draft, `✅ Jumlah pemenang diupdate: ${updated.join(', ')}`)
+          ok: false,
+          message:
+            `🎁 Kirim nama hadiah (1 hadiah per pesan)\n` +
+            `Contoh: daget 10k`
         };
       }
-
-      const nums = value.split(/[\s,]+/).filter(Boolean).map((n) => parseInt(n, 10));
-      if (nums.length > 1 && nums.every((n) => n >= 1 && n <= 100)) {
-        const countToApply = Math.min(nums.length, draft.hadiah.length);
-        for (let i = 0; i < countToApply; i++) {
-          draft.hadiah[i].winners = nums[i];
-        }
-        draft.pending_step = '';
-        saveGiveawayDraft(userId, draft);
-        return {
-          ok: true,
-          message: buildGiveawayStepStatus(draft, `✅ Jumlah pemenang untuk ${countToApply} hadiah berhasil diperbarui!`)
-        };
-      }
-
-      const num = nums[0];
+      const m = value.match(/^(\d{1,3})(?:\s*(?:winner|winners|pemenang|orang|org))?$/i);
+      const num = m ? parseInt(m[1], 10) : 0;
       if (!num || num < 1 || num > 100) {
-        return { ok: false, message: 'Masukkan angka jumlah pemenang yang valid (1 - 100) ya\nContoh: 2 (atau "1:2, 2:3" untuk banyak hadiah)' };
+        return {
+          ok: false,
+          message:
+            `🎁 Hadiah: ${draft.pending_hadiah_name}\n` +
+            `Kirim jumlah winner berupa angka (1 - 100)\n` +
+            `Contoh: 2`
+        };
       }
-      draft.hadiah[draft.hadiah.length - 1].winners = num;
+      draft.hadiah.push({ name: draft.pending_hadiah_name, winners: num });
+      draft.pending_hadiah_name = '';
       draft.pending_step = '';
       saveGiveawayDraft(userId, draft);
-      const lastPrize = draft.hadiah[draft.hadiah.length - 1];
-      return {
-        ok: true,
-        message: buildGiveawayStepStatus(draft, `✅ Jumlah pemenang untuk "${lastPrize.name}" diset: ${num} pemenang`)
-      };
+      return { ok: true };
+    }
+
+    if (step === 'delhadiah') {
+      if (draft.hadiah.length === 0) {
+        draft.pending_step = '';
+        saveGiveawayDraft(userId, draft);
+        return { ok: true };
+      }
+      if (/^(all|semua)$/i.test(value)) {
+        draft.hadiah = [];
+        draft.pending_step = '';
+        saveGiveawayDraft(userId, draft);
+        return { ok: true };
+      }
+      const idx = parseInt(value.replace(/[^\d]/g, ''), 10) - 1;
+      if (Number.isNaN(idx) || idx < 0 || idx >= draft.hadiah.length) {
+        return {
+          ok: false,
+          message: `Nomor hadiah tidak valid! Kirim angka 1 - ${draft.hadiah.length} atau "semua".`
+        };
+      }
+      draft.hadiah.splice(idx, 1);
+      draft.pending_step = '';
+      saveGiveawayDraft(userId, draft);
+      return { ok: true };
     }
 
     if (step === 'syarat') {
       if (!value) {
-        return { ok: false, message: 'Silahkan masukan channel/grup syarat giveaway ya\n(Contoh: @channelsyarat)' };
+        return {
+          ok: false,
+          message: '📢 Kirim username/ID channel atau grup syarat join\n(Contoh: @channelsyarat, atau ketik "kosong" untuk menghapus syarat)'
+        };
       }
-      let target = value.split(/\s+/)[0].trim();
-      if (target.startsWith('https://t.me/')) {
-        const slug = target.replace(/^https:\/\/t\.me\//i, '').split(/[/?#]/)[0];
-        if (slug && !slug.startsWith('+')) target = `@${slug}`;
+      if (/^(kosong|hapus|none|-)$/i.test(value)) {
+        draft.syarat = '';
+        draft.pending_step = '';
+        saveGiveawayDraft(userId, draft);
+        return { ok: true };
       }
-      if (!target.startsWith('@') && !/^-?\d+$/.test(target)) {
-        target = `@${target.replace(/^@+/, '')}`;
-      }
+      const target = normalizeGiveawayChatTarget(value);
       draft.syarat = target;
       draft.pending_step = '';
       saveGiveawayDraft(userId, draft);
-      return {
-        ok: true,
-        message: buildGiveawayStepStatus(draft, `✅ Channel/Grup syarat diset: ${target} (pastikan bot sudah Admin di sana!)`)
-      };
+      return { ok: true };
+    }
+
+    if (step === 'post_channel') {
+      if (!value) {
+        return {
+          ok: false,
+          message: '📣 Kirim username/ID channel atau grup tujuan post giveaway\n(Contoh: @channelpost)'
+        };
+      }
+      const target = normalizeGiveawayChatTarget(value);
+      draft.post_channel = target;
+      draft.pending_step = '';
+      saveGiveawayDraft(userId, draft);
+      return { ok: true };
     }
 
     if (step === 'claim') {
       if (!value) {
-        return { ok: false, message: 'Silahkan masukan akun tujuan claim hadiahnya ya\n(Contoh: @afzbrr)' };
+        return { ok: false, message: '🎯 Kirim akun tujuan claim hadiahnya ya\n(Contoh: @afzbrr)' };
       }
       draft.claim = value;
       draft.pending_step = '';
       saveGiveawayDraft(userId, draft);
-      return {
-        ok: true,
-        message: buildGiveawayStepStatus(draft, `✅ Akun claim hadiah diset: ${value}`)
-      };
+      return { ok: true };
     }
 
     if (step === 'time') {
       if (!value) {
-        return { ok: false, message: 'Silahkan masukan waktu atau durasi giveawaynya ya\n(Contoh: 10.00 wib atau 5 menit)' };
+        return { ok: false, message: '⏳ Kirim waktu atau durasi giveawaynya ya\n(Contoh: 10.00 wib atau 60 menit)' };
       }
       const monthsId = [
         'januari', 'februari', 'maret', 'april', 'mei', 'juni',
@@ -3631,7 +3688,7 @@ if (bot) {
         const hh = parseInt(clockMatch[1], 10);
         const mm = parseInt(clockMatch[2], 10);
         if (hh < 0 || hh > 23 || mm < 0 || mm > 59) {
-          return { ok: false, message: 'Jam tidak valid! Silahkan masukan ulang ya (Contoh: 10.00 wib atau 20.30 wib)' };
+          return { ok: false, message: 'Jam tidak valid! Kirim ulang ya (Contoh: 10.00 wib atau 20.30 wib)' };
         }
         endTs = Date.UTC(wibNow.getUTCFullYear(), wibNow.getUTCMonth(), wibNow.getUTCDate(), hh, mm, 0) - 7 * 3600 * 1000;
         if (endTs <= nowMs) {
@@ -3651,6 +3708,13 @@ if (bot) {
         if (endTs <= nowMs) {
           endTs = Date.UTC(yr + 1, mo, dd, hh, mm, 0) - 7 * 3600 * 1000;
         }
+        durationText = formatDurationId(endTs - nowMs);
+      } else if (/^\d+$/.test(raw)) {
+        const mins = parseInt(raw, 10);
+        if (!mins || mins < 1) {
+          return { ok: false, message: 'Masukkan angka menit minimal 1 (Contoh: 60 atau 5 menit)' };
+        }
+        endTs = nowMs + Math.min(mins * 60000, 30 * 86400 * 1000);
         durationText = formatDurationId(endTs - nowMs);
       } else {
         const unitRegex = /(\d+)\s*(detik|dtk|sec|s|menit|mnt|min|m|jam|hr|j|h|hari|day|d)/gi;
@@ -3676,7 +3740,7 @@ if (bot) {
           }
         }
         if (totalMs < 10000) {
-          return { ok: false, message: 'Format waktu tidak dikenali (minimal 10 detik)!\nSilahkan ketik contoh: 10.00 wib atau 5 menit' };
+          return { ok: false, message: 'Format waktu tidak dikenali (minimal 10 detik)!\nContoh: 10.00 wib atau 60 menit' };
         }
         endTs = nowMs + Math.min(totalMs, 30 * 86400 * 1000);
         durationText = durLabels.join(' ');
@@ -3688,25 +3752,7 @@ if (bot) {
       draft.end_time_str = endStr;
       draft.pending_step = '';
       saveGiveawayDraft(userId, draft);
-      return {
-        ok: true,
-        message: buildGiveawayStepStatus(draft, `✅ Waktu giveaway diset! Durasi: ${durationText} | Selesai: ${endStr}`)
-      };
-    }
-
-    if (step === 'pdn') {
-      if (!value) {
-        return { ok: false, message: 'Silahkan masukan PDN channel ya (emoji/huruf/angka), atau klik /skip jika tidak ada' };
-      }
-      draft.pdn = value;
-      draft.has_pdn = 1;
-      draft.pdn_skipped = 0;
-      draft.pending_step = '';
-      saveGiveawayDraft(userId, draft);
-      return {
-        ok: true,
-        message: buildGiveawayStepStatus(draft, `✅ Syarat PDN diset: ${value}`)
-      };
+      return { ok: true };
     }
 
     return { ok: false, message: GIVEAWAY_FORMAT_TEXT };
@@ -3723,17 +3769,21 @@ if (bot) {
         'menu', 'me', 'help', 'pasangantoday', 'jadian', 'couplegc', 'lagu',
         'menustiker', 'stiker', 'sticker', 's', 'brat', 'bratvid', 'ttp', 'attp',
         'qc', 'stikerteksip', 'stikerteksip2', 'emojimix', 'toimage', 'toimg', 'wm',
-        'buatgiveaway', 'new', 'addhadiah', 'addpemenang', 'addsyarat', 'addclaim',
-        'addtime', 'addwaktu', 'addpdn', 'skip', 'data', 'post', 'mygiveaway', 'cancel',
-        'menurandom'
+        'buatgiveaway', 'new', 'addhadiah', 'delhadiah', 'addsyarat', 'delsyarat',
+        'channelbuat', 'addpost', 'addclaim', 'addtime', 'addwaktu', 'data', 'post',
+        'mygiveaway', 'cancel', 'manualinfowin', 'menurandom'
       ]);
       let text = rawText;
       if (rawText.startsWith('/')) {
         const slashMatch = rawText.match(/^\/([a-z0-9_]+)(?:@([a-z0-9_]+))?(?:\s+([\s\S]*))?$/i);
         if (slashMatch) {
-          const sCmd = slashMatch[1].toLowerCase();
+          let sCmd = slashMatch[1].toLowerCase();
           const sTarget = (slashMatch[2] || '').toLowerCase();
-          const sRest = slashMatch[3] || '';
+          let sRest = slashMatch[3] || '';
+          if (sCmd === 'add' && /^claim(?:\s|$)/i.test(sRest)) {
+            sCmd = 'addclaim';
+            sRest = sRest.replace(/^claim\s*/i, '').trim();
+          }
           if ((sTarget && sTarget === cleanBotUname) || (!sTarget && (!isGroupChat(ctx) || slashAllowedCmds.has(sCmd)))) {
             if (sCmd !== 'start') {
               text = `.${sCmd === 'help' ? 'menu' : sCmd}${sRest ? ` ${sRest}` : ''}`;
@@ -3868,6 +3918,10 @@ if (bot) {
         args = argsText ? argsText.split(/\s+/) : [];
       } else if (cmd === 'anon' || cmd === 'anonymous') {
         cmd = 'menuanonymous';
+      } else if (cmd === 'add' && /^claim(?:\s|$)/i.test(argsText)) {
+        cmd = 'addclaim';
+        argsText = argsText.replace(/^claim\s*/i, '').trim();
+        args = argsText ? argsText.split(/\s+/) : [];
       }
 
       // Group guard: pending/rejected groups require Owner ACC; only admin-moderation commands strictly require bot admin status
@@ -4072,10 +4126,54 @@ if (bot) {
         );
       }
 
+      // --- MANUAL GIVEAWAY WINNER ANNOUNCEMENT (PRIVATE & GROUP) ---
+      if (cmd === 'manualinfowin') {
+        const allActive = getActiveGiveaways();
+        let candidates = [];
+        if (isGroupChat(ctx)) {
+          const chatGws = allActive.filter((g) => String(g.chat_id) === String(ctx.chat.id));
+          const adminOk = isOwner(ctx) || (await isGroupAdmin(ctx));
+          candidates = chatGws.filter((g) => String(g.creator_id) === String(ctx.from.id) || adminOk);
+        } else {
+          const ownActive = allActive.filter((g) => String(g.creator_id) === String(ctx.from.id));
+          candidates = ownActive.length > 0 ? ownActive : (isOwner(ctx) ? allActive : []);
+        }
+
+        if (candidates.length === 0) {
+          return ctx.reply('ℹ️ Tidak ada giveaway aktif yang bisa diumumkan saat ini.');
+        }
+
+        let targetGw = null;
+        const numArg = parseInt(String(args[0] || '').replace(/^#/, ''), 10);
+        if (numArg > 0) {
+          targetGw = candidates.find((g) => Number(g.giveaway_num) === numArg || Number(g.id) === numArg) || null;
+          if (!targetGw) {
+            return ctx.reply(`❌ Giveaway aktif #${numArg} tidak ditemukan.`);
+          }
+        } else if (candidates.length === 1) {
+          targetGw = candidates[0];
+        }
+
+        if (targetGw) {
+          await concludeGiveaway(targetGw);
+          const label = targetGw.post_channel || targetGw.syarat || targetGw.chat_id;
+          return ctx.reply(`✅ GIVEAWAY #${targetGw.giveaway_num} berhasil diumumkan secara manual ke ${label}!`);
+        }
+
+        const buttons = candidates.slice(0, 10).map((g) => {
+          const label = g.post_channel || g.syarat || g.chat_id;
+          return [Markup.button.callback(`🏁 Umumkan Giveaway #${g.giveaway_num} (${label})`, `gw_manual_win:${g.id}`)];
+        });
+        return ctx.reply(
+          'Pilih giveaway aktif yang ingin diumumkan pemenangnya secara manual:',
+          Markup.inlineKeyboard(buttons)
+        );
+      }
+
       // --- GIVEAWAY BUILDER COMMANDS (PRIVATE CHAT ONLY) ---
       const giveawayCmds = new Set([
-        'buatgiveaway', 'new', 'addhadiah', 'addpemenang', 'addsyarat',
-        'addclaim', 'addtime', 'addwaktu', 'addpdn', 'skip', 'data', 'post', 'mygiveaway', 'cancel'
+        'buatgiveaway', 'new', 'addhadiah', 'delhadiah', 'addsyarat', 'delsyarat',
+        'channelbuat', 'addpost', 'addclaim', 'addtime', 'addwaktu', 'data', 'post', 'mygiveaway', 'cancel'
       ]);
 
       if (giveawayCmds.has(cmd)) {
@@ -4088,12 +4186,15 @@ if (bot) {
 
         if (cmd === 'buatgiveaway' || cmd === 'new') {
           const prevDraft = getGiveawayDraft(ctx.from.id);
-          await cleanGiveawayChatter(ctx, prevDraft, false);
+          const delTasks = collectGiveawayChatterTasks(ctx, prevDraft, false);
           if (prevDraft && Number(prevDraft.builder_msg_id) > 0) {
-            await deleteGiveawayMsgSafe(prevDraft.builder_chat_id || ctx.chat.id, prevDraft.builder_msg_id);
+            delTasks.push(deleteGiveawayMsgSafe(prevDraft.builder_chat_id || ctx.chat.id, prevDraft.builder_msg_id));
           }
           const freshDraft = resetGiveawayDraft(ctx.from.id);
-          const sent = await ctx.reply(buildGiveawayBuilderMessage(ctx.from.id, freshDraft));
+          const [, sent] = await Promise.all([
+            delTasks.length > 0 ? Promise.all(delTasks) : Promise.resolve(),
+            ctx.reply(buildGiveawayBuilderMessage(ctx.from.id, freshDraft))
+          ]);
           freshDraft.builder_chat_id = String(ctx.chat.id);
           freshDraft.builder_msg_id = sent.message_id;
           freshDraft.prompt_msg_id = 0;
@@ -4103,15 +4204,19 @@ if (bot) {
 
         if (cmd === 'cancel') {
           const prevDraft = getGiveawayDraft(ctx.from.id);
-          await cleanGiveawayChatter(ctx, prevDraft, true);
+          const delTasks = collectGiveawayChatterTasks(ctx, prevDraft, true);
           const cancelMsg = '❌ Giveaway berhasil dibatalkan dan draft dihapus. Ketik .buatgiveaway jika ingin buat lagi.';
           if (prevDraft && Number(prevDraft.builder_msg_id) > 0) {
             try {
-              await ctx.telegram.editMessageText(prevDraft.builder_chat_id || ctx.chat.id, Number(prevDraft.builder_msg_id), undefined, cancelMsg);
+              await Promise.all([
+                ...delTasks,
+                ctx.telegram.editMessageText(prevDraft.builder_chat_id || ctx.chat.id, Number(prevDraft.builder_msg_id), undefined, cancelMsg)
+              ]);
               clearGiveawayDraft(ctx.from.id);
               return;
             } catch (_) {}
           }
+          if (delTasks.length > 0) await Promise.all(delTasks);
           clearGiveawayDraft(ctx.from.id);
           return ctx.reply(cancelMsg);
         }
@@ -4123,32 +4228,49 @@ if (bot) {
           }
           const lines = list.map((g) => {
             const st = g.status === 'active' ? '🟢 AKTIF' : '🏁 SELESAI';
-            return `#${g.giveaway_num} | ${st} | ${g.syarat || g.chat_id}\n   Peserta: ${g.participant_count} orang | Selesai: ${g.end_time_str}`;
+            return `#${g.giveaway_num} | ${st} | ${g.post_channel || g.syarat || g.chat_id}\n   Peserta: ${g.participant_count} orang | Selesai: ${g.end_time_str}`;
           });
           return ctx.reply(`🎉 DAFTAR GIVEAWAY KAMU\n\n${lines.join('\n\n')}`);
         }
 
         const draft = getGiveawayDraft(ctx.from.id);
 
-        const sendStepPrompt = async (stepName, promptText) => {
-          await cleanGiveawayChatter(ctx, draft, true);
+        const sendStepPrompt = async (stepName, promptText, extraMutator = null) => {
+          const delTasks = collectGiveawayChatterTasks(ctx, draft, true);
           draft.pending_step = stepName;
-          const sentPrompt = await ctx.reply(promptText);
+          if (typeof extraMutator === 'function') extraMutator(draft);
+          const [, sentPrompt] = await Promise.all([
+            delTasks.length > 0 ? Promise.all(delTasks) : Promise.resolve(),
+            ctx.reply(promptText)
+          ]);
           draft.builder_chat_id = draft.builder_chat_id || String(ctx.chat.id);
           draft.prompt_msg_id = sentPrompt.message_id;
           saveGiveawayDraft(ctx.from.id, draft);
         };
 
         const applyInlineAndRefresh = async (stepName, inputVal) => {
-          await cleanGiveawayChatter(ctx, draft, true);
+          const delTasks = collectGiveawayChatterTasks(ctx, draft, true);
           saveGiveawayDraft(ctx.from.id, draft);
           const res = applyGiveawayStepInput(ctx.from.id, stepName, inputVal);
           const updated = getGiveawayDraft(ctx.from.id);
-          if (res.ok) {
-            await upsertGiveawayBuilderMsg(ctx, ctx.from.id, updated);
+          if (res.promptNext) {
+            const [, sentNext] = await Promise.all([
+              delTasks.length > 0 ? Promise.all(delTasks) : Promise.resolve(),
+              ctx.reply(res.promptNext)
+            ]);
+            updated.builder_chat_id = updated.builder_chat_id || String(ctx.chat.id);
+            updated.prompt_msg_id = sentNext.message_id;
+            saveGiveawayDraft(ctx.from.id, updated);
             return;
           }
-          const errPrompt = await ctx.reply(res.message);
+          if (res.ok) {
+            await upsertGiveawayBuilderMsg(ctx, ctx.from.id, updated, '', delTasks);
+            return;
+          }
+          const [, errPrompt] = await Promise.all([
+            delTasks.length > 0 ? Promise.all(delTasks) : Promise.resolve(),
+            ctx.reply(res.message)
+          ]);
           updated.builder_chat_id = updated.builder_chat_id || String(ctx.chat.id);
           updated.prompt_msg_id = errPrompt.message_id;
           saveGiveawayDraft(ctx.from.id, updated);
@@ -4156,70 +4278,74 @@ if (bot) {
 
         if (cmd === 'addhadiah') {
           if (!argsText) {
-            return sendStepPrompt('hadiah', 'Silahkan masukan hadiahnya ya (bisa sekalian jumlah pemenangnya)\nContoh: daget 10k (2) atau banyak: daget 10k (2), pulsa 5k (3)');
+            return sendStepPrompt(
+              'hadiah_name',
+              `🎁 Kirim nama hadiah (1 hadiah per pesan)\nContoh: daget 10k\n\n⚠️ Jangan kirim banyak hadiah sekaligus. Ulangi /addhadiah untuk hadiah berikutnya.`,
+              (d) => { d.pending_hadiah_name = ''; }
+            );
           }
-          return applyInlineAndRefresh('hadiah', argsText);
+          return applyInlineAndRefresh('hadiah_name', argsText);
         }
 
-        if (cmd === 'addpemenang') {
+        if (cmd === 'delhadiah') {
           if (draft.hadiah.length === 0) {
-            return sendStepPrompt('hadiah', 'Belum ada hadiah! Silahkan masukan hadiahnya dulu ya\n(Contoh: daget 10k (2))');
+            return sendStepPrompt('', '⚠️ Belum ada hadiah untuk dihapus. Klik /addhadiah untuk menambah hadiah.', (d) => { d.pending_step = ''; });
           }
           if (!argsText) {
-            const lastPrize = draft.hadiah[draft.hadiah.length - 1];
-            return sendStepPrompt('pemenang', `Silahkan masukan jumlah pemenang untuk "${lastPrize.name}" ya\n(Contoh: 2, atau "1:2, 2:3" jika banyak hadiah)`);
+            const list = draft.hadiah.map((h, i) => `${i + 1}. ${h.name} – ${h.winners} winner`).join('\n');
+            return sendStepPrompt('delhadiah', `🗑️ Kirim nomor hadiah yang ingin dihapus (atau ketik "semua"):\n${list}`);
           }
-          return applyInlineAndRefresh('pemenang', argsText);
+          return applyInlineAndRefresh('delhadiah', argsText);
         }
 
         if (cmd === 'addsyarat') {
           if (!argsText) {
-            return sendStepPrompt('syarat', 'Silahkan masukan channel/grup syarat giveaway ya\n(Contoh: @channelsyarat)');
+            return sendStepPrompt('syarat', '📢 Kirim username/ID channel atau grup syarat join ya\nContoh: @channelsyarat (atau ketik "kosong" untuk hapus syarat)');
           }
           return applyInlineAndRefresh('syarat', argsText);
         }
 
+        if (cmd === 'delsyarat') {
+          const delTasks = collectGiveawayChatterTasks(ctx, draft, true);
+          draft.syarat = '';
+          draft.pending_step = '';
+          await upsertGiveawayBuilderMsg(ctx, ctx.from.id, draft, '', delTasks);
+          return;
+        }
+
+        if (cmd === 'channelbuat' || cmd === 'addpost') {
+          if (!argsText) {
+            return sendStepPrompt('post_channel', '📣 Kirim username/ID channel atau grup tujuan post giveaway ya\nContoh: @channelpost');
+          }
+          return applyInlineAndRefresh('post_channel', argsText);
+        }
+
         if (cmd === 'addclaim') {
           if (!argsText) {
-            return sendStepPrompt('claim', 'Silahkan masukan akun untuk claim hadiah giveaway ya\n(Contoh: @afzbrr)');
+            return sendStepPrompt('claim', '🎯 Kirim akun untuk claim hadiah giveaway ya\nContoh: @afzbrr');
           }
           return applyInlineAndRefresh('claim', argsText);
         }
 
         if (cmd === 'addtime' || cmd === 'addwaktu') {
           if (!argsText) {
-            return sendStepPrompt('time', 'Silahkan masukan waktu atau durasi giveawaynya ya\n(Contoh: 10.00 wib atau 5 menit)');
+            return sendStepPrompt('time', '⏳ Kirim waktu atau durasi giveawaynya ya\nContoh: 10.00 wib atau 60 menit');
           }
           return applyInlineAndRefresh('time', argsText);
         }
 
-        if (cmd === 'addpdn') {
-          if (!argsText) {
-            return sendStepPrompt('pdn', 'Silahkan masukan PDN channel ya (bisa emoji, huruf, atau angka), atau klik /skip jika tidak ada\n(Contoh: 🕷️ atau FAIZ)');
-          }
-          return applyInlineAndRefresh('pdn', argsText);
-        }
-
-        if (cmd === 'skip') {
-          await cleanGiveawayChatter(ctx, draft, true);
-          draft.pdn = '';
-          draft.has_pdn = 0;
-          draft.pdn_skipped = 1;
-          draft.pending_step = '';
-          await upsertGiveawayBuilderMsg(ctx, ctx.from.id, draft);
-          return;
-        }
-
         if (cmd === 'data') {
-          await cleanGiveawayChatter(ctx, draft, true);
+          const delTasks = collectGiveawayChatterTasks(ctx, draft, true);
           draft.pending_step = '';
-          await upsertGiveawayBuilderMsg(ctx, ctx.from.id, draft);
+          draft.pending_hadiah_name = '';
+          await upsertGiveawayBuilderMsg(ctx, ctx.from.id, draft, '', delTasks);
           return;
         }
 
         if (cmd === 'post') {
           await cleanGiveawayChatter(ctx, draft, true);
           draft.pending_step = '';
+          draft.pending_hadiah_name = '';
           saveGiveawayDraft(ctx.from.id, draft);
 
           const sendPostWarn = async (warnText) => {
@@ -4231,7 +4357,7 @@ if (bot) {
 
           const missing = [];
           if (!draft.hadiah || draft.hadiah.length === 0) missing.push('/addhadiah');
-          if (!draft.syarat) missing.push('/addsyarat');
+          if (!draft.post_channel) missing.push('/channelbuat');
           if (!draft.claim) missing.push('/addclaim');
           if (!draft.end_time_ts) missing.push('/addtime');
           if (missing.length > 0) {
@@ -4241,15 +4367,15 @@ if (bot) {
             return sendPostWarn('⚠️ Waktu giveaway sudah terlewat! Silakan atur ulang dengan /addtime');
           }
 
-          let targetChatId = draft.syarat;
+          let targetChatId = draft.post_channel;
           try {
-            const chatInfo = await ctx.telegram.getChat(draft.syarat);
+            const chatInfo = await ctx.telegram.getChat(draft.post_channel);
             if (chatInfo && chatInfo.id) {
               targetChatId = String(chatInfo.id);
             }
           } catch (err) {
             return sendPostWarn(
-              `❌ Bot tidak bisa mengakses ${draft.syarat}!\n` +
+              `❌ Bot tidak bisa mengakses ${draft.post_channel}!\n` +
               `Pastikan username channel/grup benar dan bot sudah ditambahkan sebagai Admin di sana.`
             );
           }
@@ -4266,7 +4392,7 @@ if (bot) {
           } catch (err) {
             deleteGiveaway(gwId);
             return sendPostWarn(
-              `❌ Gagal memposting giveaway ke ${draft.syarat}: ${err.description || err.message}\n` +
+              `❌ Gagal memposting giveaway ke ${draft.post_channel}: ${err.description || err.message}\n` +
               `Pastikan bot sudah menjadi Admin di channel/grup tersebut dengan izin kirim pesan.`
             );
           }
@@ -4294,6 +4420,7 @@ if (bot) {
           scheduleGiveawayTimer(finalGw);
           const prevBuilderChatId = draft.builder_chat_id || String(ctx.chat.id);
           const prevBuilderMsgId = Number(draft.builder_msg_id || 0);
+          const postedTargetLabel = draft.post_channel;
           clearGiveawayDraft(ctx.from.id);
           if (isRemoteStoreConfigured()) {
             await flushDbToRemote().catch(() => {});
@@ -4323,9 +4450,10 @@ if (bot) {
           }
 
           const successMsg =
-            `✅ GIVEAWAY #${gwNum} BERHASIL DIPOSTING ke ${draft.syarat}!\n` +
+            `✅ GIVEAWAY #${gwNum} BERHASIL DIPOSTING ke ${postedTargetLabel}!\n` +
             `Selesai: ${finalGw.end_time_str}\n` +
-            `Pengumuman pemenang akan dikirim & disematkan otomatis tepat waktu.`;
+            `Pengumuman pemenang akan dikirim & disematkan otomatis tepat waktu.\n` +
+            `(Jika ingin umumkan manual lebih cepat/saat delay, ketik /manualinfowin)`;
 
           if (prevBuilderMsgId > 0) {
             try {
@@ -6078,15 +6206,28 @@ if (bot) {
     if (!isGroupChat(ctx) && typeof applyGiveawayStepInput === 'function') {
       const gwDraft = getGiveawayDraft(ctx.from.id);
       if (gwDraft && gwDraft.pending_step) {
-        await cleanGiveawayChatter(ctx, gwDraft, true);
+        const delTasks = collectGiveawayChatterTasks(ctx, gwDraft, true);
         saveGiveawayDraft(ctx.from.id, gwDraft);
         const res = applyGiveawayStepInput(ctx.from.id, gwDraft.pending_step, rawText);
         const updatedDraft = getGiveawayDraft(ctx.from.id);
-        if (res.ok) {
-          await upsertGiveawayBuilderMsg(ctx, ctx.from.id, updatedDraft);
+        if (res.promptNext) {
+          const [, sentNext] = await Promise.all([
+            delTasks.length > 0 ? Promise.all(delTasks) : Promise.resolve(),
+            ctx.reply(res.promptNext)
+          ]);
+          updatedDraft.builder_chat_id = updatedDraft.builder_chat_id || String(ctx.chat.id);
+          updatedDraft.prompt_msg_id = sentNext.message_id;
+          saveGiveawayDraft(ctx.from.id, updatedDraft);
           return;
         }
-        const errPrompt = await ctx.reply(res.message);
+        if (res.ok) {
+          await upsertGiveawayBuilderMsg(ctx, ctx.from.id, updatedDraft, '', delTasks);
+          return;
+        }
+        const [, errPrompt] = await Promise.all([
+          delTasks.length > 0 ? Promise.all(delTasks) : Promise.resolve(),
+          ctx.reply(res.message)
+        ]);
         updatedDraft.builder_chat_id = updatedDraft.builder_chat_id || String(ctx.chat.id);
         updatedDraft.prompt_msg_id = errPrompt.message_id;
         saveGiveawayDraft(ctx.from.id, updatedDraft);
