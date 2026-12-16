@@ -5,6 +5,41 @@ const fs = require('fs');
 const os = require('os');
 const crypto = require('crypto');
 const { execFile } = require('child_process');
+
+// Ensure SVG text rendering (librsvg via sharp) always finds real TTF fonts on serverless/Vercel Linux
+(function ensureFontconfigReady() {
+  try {
+    const fontsDir = path.join(__dirname, 'assets', 'fonts');
+    const regularFont = path.join(fontsDir, 'NotoSans-Regular.ttf');
+    const hasBundledFonts = fs.existsSync(regularFont);
+    const missingSysFonts = !fs.existsSync('/etc/fonts/fonts.conf') || Boolean(process.env.VERCEL);
+    if (hasBundledFonts && !process.env.FONTCONFIG_FILE && missingSysFonts) {
+      const confPath = path.join(os.tmpdir(), 'spideriz_fonts.conf');
+      const cacheDir = path.join(os.tmpdir(), 'spideriz_fc_cache');
+      const extraSysDir = fs.existsSync('/usr/share/fonts') ? '  <dir>/usr/share/fonts</dir>\n' : '';
+      const confXml =
+        '<?xml version="1.0"?>\n' +
+        '<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">\n' +
+        '<fontconfig>\n' +
+        `  <dir>${fontsDir}</dir>\n` +
+        extraSysDir +
+        `  <cachedir>${cacheDir}</cachedir>\n` +
+        '  <alias><family>sans-serif</family><prefer><family>Noto Sans</family></prefer></alias>\n' +
+        '  <alias><family>Liberation Sans</family><prefer><family>Noto Sans</family></prefer></alias>\n' +
+        '  <alias><family>Arial</family><prefer><family>Noto Sans</family></prefer></alias>\n' +
+        '  <alias><family>Impact</family><prefer><family>Noto Sans</family></prefer></alias>\n' +
+        '  <alias><family>Arial Black</family><prefer><family>Noto Sans</family></prefer></alias>\n' +
+        '  <alias><family>Helvetica Neue</family><prefer><family>Noto Sans</family></prefer></alias>\n' +
+        '  <alias><family>-apple-system</family><prefer><family>Noto Sans</family></prefer></alias>\n' +
+        '  <alias><family>BlinkMacSystemFont</family><prefer><family>Noto Sans</family></prefer></alias>\n' +
+        '</fontconfig>\n';
+      try { fs.mkdirSync(cacheDir, { recursive: true }); } catch (_) {}
+      fs.writeFileSync(confPath, confXml);
+      process.env.FONTCONFIG_FILE = confPath;
+    }
+  } catch (_) {}
+})();
+
 const express = require('express');
 const axios = require('axios');
 const sharp = require('sharp');
@@ -14,7 +49,10 @@ const { GoogleGenAI, Type } = require('@google/genai');
 const FFMPEG_BIN = (() => {
   try {
     const bin = require('ffmpeg-static');
-    if (bin && fs.existsSync(bin)) return bin;
+    if (bin && fs.existsSync(bin)) {
+      try { fs.chmodSync(bin, 0o755); } catch (_) {}
+      return bin;
+    }
   } catch (_) {}
   return 'ffmpeg';
 })();
@@ -76,6 +114,7 @@ const {
   hydrateDbFromRemote,
   flushDbToRemote,
   scheduleRemoteSync,
+  acquireRemoteLock,
   getGiveawayDraft,
   resetGiveawayDraft,
   saveGiveawayDraft,
@@ -385,9 +424,13 @@ async function sendStickerSafe(ctx, buffer, filename, fallbackFn = null) {
   } catch (err) {
     console.error(`[${formatWib()}] sendSticker primary failed (${filename}):`, err && (err.description || err.message || err));
     if (typeof fallbackFn === 'function') {
-      const fb = await fallbackFn();
-      if (fb && fb.buffer) {
-        return await ctx.replyWithSticker({ source: fb.buffer, filename: fb.filename || 'sticker.webp' });
+      try {
+        const fb = await fallbackFn();
+        if (fb && fb.buffer) {
+          return await ctx.replyWithSticker({ source: fb.buffer, filename: fb.filename || 'sticker.webp' });
+        }
+      } catch (fbErr) {
+        console.error(`[${formatWib()}] sendSticker fallback failed:`, fbErr && (fbErr.description || fbErr.message || fbErr));
       }
     }
     if (String(filename).endsWith('.webp')) {
@@ -626,7 +669,7 @@ async function createTtpSticker(text, user, animated = false) {
       const colorPngs = [];
       for (const color of palette) {
         const tspans = lines
-          .map((line, idx) => `<text x="256" y="${startY + idx * lineHeight}" text-anchor="middle" dominant-baseline="middle" font-family="Impact, Arial Black, Helvetica Neue, Arial, sans-serif" font-weight="900" font-size="${fontSize}" stroke="#000000" stroke-width="10" stroke-linejoin="round" paint-order="stroke" fill="${color}">${escapeXml(line)}</text>`)
+          .map((line, idx) => `<text x="256" y="${startY + idx * lineHeight}" text-anchor="middle" dominant-baseline="middle" font-family="Impact, Arial Black, Noto Sans, Liberation Sans, Arial, sans-serif" font-weight="900" font-size="${fontSize}" stroke="#000000" stroke-width="10" stroke-linejoin="round" paint-order="stroke" fill="${color}">${escapeXml(line)}</text>`)
           .join('');
         const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">${tspans}</svg>`;
         colorPngs.push(await sharp(Buffer.from(svg)).png().toBuffer());
@@ -640,7 +683,7 @@ async function createTtpSticker(text, user, animated = false) {
   }
 
   const tspans = lines
-    .map((line, idx) => `<text x="256" y="${startY + idx * lineHeight}" text-anchor="middle" dominant-baseline="middle" font-family="Impact, Arial Black, Helvetica Neue, Arial, sans-serif" font-weight="900" font-size="${fontSize}" stroke="#000000" stroke-width="10" stroke-linejoin="round" paint-order="stroke" fill="#ffffff">${escapeXml(line)}</text>`)
+    .map((line, idx) => `<text x="256" y="${startY + idx * lineHeight}" text-anchor="middle" dominant-baseline="middle" font-family="Impact, Arial Black, Noto Sans, Liberation Sans, Arial, sans-serif" font-weight="900" font-size="${fontSize}" stroke="#000000" stroke-width="10" stroke-linejoin="round" paint-order="stroke" fill="#ffffff">${escapeXml(line)}</text>`)
     .join('');
   const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">${tspans}</svg>`;
   const rawWebp = await sharp(Buffer.from(svg)).webp({ quality: 92 }).toBuffer();
@@ -931,7 +974,7 @@ async function createIphoneTextSticker(text, senderName, user) {
   const cardY = Math.max(36, Math.floor((512 - cardHeight) / 2));
 
   const msgLines = lines
-    .map((line, i) => `<text x="${cardX + 22}" y="${cardY + 86 + i * 26}" font-family="-apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="20" fill="#1c1c1e">${escapeXml(line)}</text>`)
+    .map((line, i) => `<text x="${cardX + 22}" y="${cardY + 86 + i * 26}" font-family="Noto Sans, -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="20" fill="#1c1c1e">${escapeXml(line)}</text>`)
     .join('');
 
   const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">
@@ -943,9 +986,9 @@ async function createIphoneTextSticker(text, senderName, user) {
     <rect x="${cardX}" y="${cardY}" width="${cardWidth}" height="${cardHeight}" rx="26" fill="#f2f2f7" fill-opacity="0.97" stroke="rgba(255,255,255,0.85)" stroke-width="1.5" filter="url(#iosShadow)"/>
     <rect x="${cardX + 18}" y="${cardY + 16}" width="24" height="24" rx="6" fill="#34c759"/>
     <path d="M${cardX + 24} ${cardY + 26} a6 5 0 1 1 12 0 a6 5 0 0 1 -6 5 l-4 3 l1 -4 a5 4 0 0 1 -3 -4 z" fill="#ffffff"/>
-    <text x="${cardX + 50}" y="${cardY + 33}" font-family="-apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="13" font-weight="600" fill="#636366" letter-spacing="0.4">PESAN</text>
-    <text x="${cardX + cardWidth - 20}" y="${cardY + 33}" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="13" fill="#8e8e93">${escapeXml(timeText)}</text>
-    <text x="${cardX + 22}" y="${cardY + 60}" font-family="-apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="18" font-weight="700" fill="#000000">${escapeXml(cleanSender)}</text>
+    <text x="${cardX + 50}" y="${cardY + 33}" font-family="Noto Sans, -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="13" font-weight="600" fill="#636366" letter-spacing="0.4">PESAN</text>
+    <text x="${cardX + cardWidth - 20}" y="${cardY + 33}" text-anchor="end" font-family="Noto Sans, -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="13" fill="#8e8e93">${escapeXml(timeText)}</text>
+    <text x="${cardX + 22}" y="${cardY + 60}" font-family="Noto Sans, -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="18" font-weight="700" fill="#000000">${escapeXml(cleanSender)}</text>
     ${msgLines}
   </svg>`;
 
@@ -1386,6 +1429,9 @@ async function ensureWebhookIfNeeded(req = null) {
         });
       }
       liveWebhookUrl = targetUrl;
+      if (getSetting('vercel_webhook_url', '') !== targetUrl) {
+        setSetting('vercel_webhook_url', targetUrl);
+      }
       botOnline = true;
       webhookEnsured = true;
       return targetUrl;
@@ -1408,7 +1454,10 @@ app.get('/api/health', (req, res) => {
   if (IS_VERCEL && BOT_TOKEN && !webhookEnsured) {
     ensureWebhookIfNeeded(req).catch(() => {});
   }
-  const activeHook = liveWebhookUrl || normalizeWebhookUrl(process.env.WEBHOOK_URL || '');
+  if (typeof checkActiveGiveawaysLoop === 'function') {
+    checkActiveGiveawaysLoop().catch(() => {});
+  }
+  const activeHook = liveWebhookUrl || getSetting('vercel_webhook_url', '') || normalizeWebhookUrl(process.env.WEBHOOK_URL || '');
   res.json({
     ok: true,
     botOnline: IS_VERCEL ? Boolean(BOT_TOKEN) : (botOnline || Boolean(liveWebhookUrl)),
@@ -1428,6 +1477,9 @@ app.get('/api/status', async (req, res) => {
   if (IS_VERCEL && BOT_TOKEN && !webhookEnsured) {
     ensureWebhookIfNeeded(req).catch(() => {});
   }
+  if (typeof checkActiveGiveawaysLoop === 'function') {
+    await checkActiveGiveawaysLoop().catch(() => {});
+  }
   const stats = getStats();
   const ownerRow = getUser(OWNER_ID);
   res.json({
@@ -1435,7 +1487,7 @@ app.get('/api/status', async (req, res) => {
     tokenConfigured: Boolean(BOT_TOKEN),
     remoteStoreConfigured: isRemoteStoreConfigured(),
     mode: IS_VERCEL ? 'webhook' : (liveWebhookUrl ? 'webhook-external' : 'polling'),
-    webhookUrl: liveWebhookUrl || normalizeWebhookUrl(process.env.WEBHOOK_URL || '') || null,
+    webhookUrl: liveWebhookUrl || getSetting('vercel_webhook_url', '') || normalizeWebhookUrl(process.env.WEBHOOK_URL || '') || null,
     botName: 'SPIDERIZ BOT',
     botUsername,
     owner: {
@@ -1483,6 +1535,31 @@ app.get('/api/leaderboard', async (req, res) => {
 });
 
 let checkActiveGiveawaysLoop = null;
+let lastRemoteGiveawayHydrateAt = 0;
+
+app.all('/api/cron/giveaways', async (_req, res) => {
+  try {
+    if (isRemoteStoreConfigured()) {
+      await hydrateDbFromRemote(true).catch(() => {});
+    } else {
+      await ensureRemoteReady();
+    }
+    if (typeof checkActiveGiveawaysLoop === 'function') {
+      await checkActiveGiveawaysLoop();
+    }
+    if (isRemoteStoreConfigured()) {
+      await flushDbToRemote().catch(() => {});
+    }
+    return res.json({
+      ok: true,
+      activeCount: getActiveGiveaways().length,
+      wibTime: formatWib()
+    });
+  } catch (err) {
+    console.error(`[${formatWib()}] /api/cron/giveaways error:`, err && err.message ? err.message : err);
+    return res.status(500).json({ ok: false, error: err && err.message ? err.message : 'error' });
+  }
+});
 
 async function handleTelegramWebhook(req, res) {
   try {
@@ -1500,6 +1577,9 @@ async function handleTelegramWebhook(req, res) {
     }
     if (IS_VERCEL && !webhookEnsured) {
       liveWebhookUrl = resolveTargetWebhookUrl(req) || liveWebhookUrl;
+      if (liveWebhookUrl && getSetting('vercel_webhook_url', '') !== liveWebhookUrl) {
+        setSetting('vercel_webhook_url', liveWebhookUrl);
+      }
       webhookEnsured = true;
       botOnline = true;
     }
@@ -1534,6 +1614,20 @@ async function handleTelegramWebhook(req, res) {
       ]);
       if (outcome === 'background') {
         vercelWaitUntil(workPromise);
+      } else if (typeof checkActiveGiveawaysLoop === 'function') {
+        // Keep serverless alive inside waitUntil if an active giveaway finishes within ~45s
+        const soonEnding = getActiveGiveaways()
+          .map((g) => Number(g.end_time_ts || 0) - Date.now())
+          .filter((d) => d > 0 && d <= 45000)
+          .sort((a, b) => a - b)[0];
+        if (soonEnding) {
+          vercelWaitUntil((async () => {
+            await new Promise((resolve) => setTimeout(resolve, soonEnding + 250));
+            if (isRemoteStoreConfigured()) await hydrateDbFromRemote(true).catch(() => {});
+            await checkActiveGiveawaysLoop().catch(() => {});
+            if (isRemoteStoreConfigured()) await flushDbToRemote().catch(() => {});
+          })());
+        }
       }
       return res.status(200).json({ ok: true });
     }
@@ -1562,6 +1656,7 @@ app.get('/api/setup-webhook', async (req, res) => {
     return res.status(503).json({ ok: false, error: 'BOT_TOKEN belum dikonfigurasi' });
   }
   try {
+    await ensureRemoteReady();
     const targetUrl = resolveTargetWebhookUrl(req);
     if (!targetUrl) {
       return res.status(400).json({ ok: false, error: 'Host tidak terdeteksi untuk URL webhook' });
@@ -1572,8 +1667,15 @@ app.get('/api/setup-webhook', async (req, res) => {
     });
     const info = await bot.telegram.getWebhookInfo();
     liveWebhookUrl = targetUrl;
+    setSetting('vercel_webhook_url', targetUrl);
     webhookEnsured = true;
     botOnline = true;
+    if (typeof checkActiveGiveawaysLoop === 'function') {
+      await checkActiveGiveawaysLoop().catch(() => {});
+    }
+    if (isRemoteStoreConfigured()) {
+      await flushDbToRemote().catch(() => {});
+    }
     return res.json({
       ok: true,
       message: 'Webhook 24 jam aktif! Bot siap merespon kapan saja.',
@@ -2287,6 +2389,9 @@ if (bot) {
       const fresh = getGiveaway(gw.id);
       if (!fresh || fresh.status !== 'active') return;
 
+      const gotRemoteLock = await acquireRemoteLock(`giveaway:lock:${fresh.id}`, 120);
+      if (!gotRemoteLock) return;
+
       const participants = getGiveawayParticipants(fresh.id);
       const shuffled = [...participants];
       for (let i = shuffled.length - 1; i > 0; i--) {
@@ -2359,7 +2464,11 @@ if (bot) {
         clearTimeout(timer);
         giveawayScheduledTimers.delete(String(fresh.id));
       }
-      scheduleRemoteSync();
+      if (isRemoteStoreConfigured()) {
+        await flushDbToRemote().catch(() => {});
+      } else {
+        scheduleRemoteSync();
+      }
     });
   }
 
@@ -2387,6 +2496,10 @@ if (bot) {
 
   checkActiveGiveawaysLoop = async function checkActiveGiveawaysLoop() {
     try {
+      if (!IS_VERCEL && isRemoteStoreConfigured() && Date.now() - lastRemoteGiveawayHydrateAt >= 15000) {
+        lastRemoteGiveawayHydrateAt = Date.now();
+        await hydrateDbFromRemote(true).catch(() => {});
+      }
       const activeList = getActiveGiveaways();
       const now = Date.now();
       for (const gw of activeList) {
@@ -2399,7 +2512,7 @@ if (bot) {
     } catch (err) {
       console.error(`[${formatWib()}] Giveaway loop error:`, err.message);
     }
-  }
+  };
 
   if (!IS_VERCEL) {
     setInterval(() => { checkActiveGiveawaysLoop().catch(() => {}); }, 5000).unref();
@@ -2489,112 +2602,7 @@ if (bot) {
     }
   });
 
-  // --- OWNER MENU CALLBACKS (/menuown) ---
-  function buildOwnerMenuPayload() {
-    const stats = getStats();
-    const text =
-      `👑 <b>MENU OWNER SPIDERIZ BOT</b>\n` +
-      `Owner: Faiz (@istamina)\n` +
-      `━━━━━━━━━━━━━━━━━━\n` +
-      `👥 Total User: <b>${stats.totalUsers}</b>\n` +
-      `🏘️ Total Grup: <b>${stats.totalGroups}</b>\n` +
-      `🎉 Giveaway Aktif: <b>${getActiveGiveaways().length}</b>\n\n` +
-      `📢 <b>Broadcast:</b>\n` +
-      `• <code>.broadcastbot pesan</code> — Kirim ke semua user\n` +
-      `• <code>.broadcastgrup pesan</code> — Kirim ke semua grup\n\n` +
-      `🏆 <b>Leaderboard:</b>\n` +
-      `Pilih tombol di bawah atau ketik <code>.leaderboarduser</code> / <code>.leaderboardgrup</code>`;
-    const kb = Markup.inlineKeyboard([
-      [
-        Markup.button.callback('👥 Leaderboard User', 'own_menu:lb_user'),
-        Markup.button.callback('🏘️ Leaderboard Grup', 'own_menu:lb_grup')
-      ],
-      [
-        Markup.button.callback('🎉 Leaderboard Giveaway', 'own_menu:lb_gw'),
-        Markup.button.callback('🔄 Refresh', 'own_menu:home')
-      ]
-    ]);
-    return { text, kb };
-  }
 
-  bot.action(/^own_menu:([a-z_]+)$/, async (ctx) => {
-    if (!isOwner(ctx)) {
-      return ctx.answerCbQuery('Kamu bukan owner!', { show_alert: true });
-    }
-    const mode = ctx.match[1];
-    await ctx.answerCbQuery().catch(() => {});
-    const backKb = Markup.inlineKeyboard([[Markup.button.callback('⬅️ Kembali ke /menuown', 'own_menu:home')]]);
-
-    if (mode === 'home') {
-      const payload = buildOwnerMenuPayload();
-      try {
-        await ctx.editMessageText(payload.text, { parse_mode: 'HTML', ...payload.kb });
-      } catch (_) {}
-      return;
-    }
-
-    if (mode === 'lb_user') {
-      const allReal = getAllUsers();
-      const top = getTopUsers(25);
-      const privateCount = allReal.filter((u) => Number(u.used_private) === 1).length;
-      const badge = (idx) => (idx === 0 ? '🥇' : idx === 1 ? '🥈' : idx === 2 ? '🥉' : '▫️');
-      const rows = top.map((u, idx) => {
-        const isOwn = String(u.id) === OWNER_ID || u.is_owner === 1;
-        const cleanName = escapeHtml(u.name || (isOwn ? 'Faiz' : 'Pengguna'));
-        const uname = u.push_name ? ` (@${escapeHtml(String(u.push_name).replace(/^@+/, ''))})` : '';
-        if (isOwn) {
-          return `👑 <b>${idx + 1}. ${cleanName} [OWNER]</b>${uname}\n     🪙 Unlimited Coin  •  🔥 Unlimited Limit`;
-        }
-        return `${badge(idx)} <b>${idx + 1}. ${cleanName}</b>${uname}\n     🪙 ${Number(u.coin ?? 0).toLocaleString('id-ID')} Coin  •  🔥 ${Number(u.limit_count ?? 0).toLocaleString('id-ID')} Limit  •  ⭐ Lv ${Number(u.level ?? 1)}`;
-      });
-      const msg =
-        `🏆 <b>LEADERBOARD USER SPIDERIZ BOT</b>\n` +
-        `👥 Total User: <b>${allReal.length}</b>  •  💬 Pribadi: <b>${privateCount}</b>\n` +
-        `━━━━━━━━━━━━━━━━━━\n\n` +
-        (rows.length ? rows.join('\n\n') : 'Belum ada data user.');
-      try {
-        await ctx.editMessageText(msg.slice(0, 4000), { parse_mode: 'HTML', ...backKb });
-      } catch (_) {}
-      return;
-    }
-
-    if (mode === 'lb_grup') {
-      const topGroups = getTopGroups(25);
-      const badge = (idx) => (idx === 0 ? '🥇' : idx === 1 ? '🥈' : idx === 2 ? '🥉' : '▫️');
-      const rows = topGroups.map((g, idx) => {
-        const safeTitle = escapeHtml(g.name || 'Grup Telegram');
-        const safeCount = Number(g.member_count || 0).toLocaleString('id-ID');
-        const linkLine = g.link ? `🔗 ${escapeHtml(g.link)}` : '🔒 <i>Grup Privat</i>';
-        return `${badge(idx)} <b>${idx + 1}. ${safeTitle}</b>\n     👥 ${safeCount} Member\n     ${linkLine}`;
-      });
-      const msg =
-        `🏆 <b>LEADERBOARD GRUP SPIDERIZ BOT</b>\n` +
-        `🏘️ Total Grup: <b>${topGroups.length}</b>\n` +
-        `━━━━━━━━━━━━━━━━━━\n\n` +
-        (rows.length ? rows.join('\n\n') : 'Belum ada data grup.');
-      try {
-        await ctx.editMessageText(msg.slice(0, 4000), { parse_mode: 'HTML', link_preview_options: { is_disabled: true }, ...backKb });
-      } catch (_) {}
-      return;
-    }
-
-    if (mode === 'lb_gw') {
-      const topGw = getGiveawayLeaderboard(25);
-      const badge = (idx) => (idx === 0 ? '🥇' : idx === 1 ? '🥈' : idx === 2 ? '🥉' : '▫️');
-      const rows = topGw.map((row, idx) => {
-        const cleanName = escapeHtml(row.creator_name || 'User');
-        const uname = row.username ? ` (@${escapeHtml(String(row.username).replace(/^@+/, ''))})` : '';
-        return `${badge(idx)} <b>${idx + 1}. ${cleanName}</b>${uname}\n     🎉 ${row.total_giveaways} Giveaway  •  👥 ${row.total_participants} Total Peserta`;
-      });
-      const msg =
-        `🎉 <b>LEADERBOARD PEMBUAT GIVEAWAY</b>\n` +
-        `━━━━━━━━━━━━━━━━━━\n\n` +
-        (rows.length ? rows.join('\n\n') : 'Belum ada giveaway yang dibuat.');
-      try {
-        await ctx.editMessageText(msg.slice(0, 4000), { parse_mode: 'HTML', ...backKb });
-      } catch (_) {}
-    }
-  });
 
   bot.on('new_chat_members', async (ctx) => {
     try {
@@ -2991,13 +2999,13 @@ if (bot) {
   const GIVEAWAY_FORMAT_TEXT =
     `FORMAT GIVEAWAY\n` +
     `Gunakan command:\n` +
-    `/addhadiah - untuk nama hadiah, contoh "daget 10k"\n` +
-    `/addpemenang - untuk jumlah pemenang\n` +
-    `/addsyarat - untuk channel/grup syarat giveaway\n` +
-    `/addclaim - untuk claim hadiah giveaway ke akun mana\n` +
-    `/addtime - untuk waktu giveaway, contoh "10.00 wib"\n` +
-    `/addpdn - untuk tambahkan pdn channel jika ada, kalo tidak ada /skip\n` +
-    `/data - untuk melihat format lengkap\n` +
+    `/addhadiah - nama hadiah (bisa sekalian pemenang, contoh "daget 10k (2)")\n` +
+    `/addpemenang - ubah jumlah pemenang (opsional)\n` +
+    `/addsyarat - channel/grup syarat giveaway\n` +
+    `/addclaim - akun untuk claim hadiah\n` +
+    `/addtime - waktu giveaway, contoh "10.00 wib" atau "5 menit"\n` +
+    `/addpdn - tambah pdn channel jika ada, kalo tidak ada /skip\n` +
+    `/data - lihat preview format lengkap (1x)\n` +
     `/post - untuk mulai giveaway\n` +
     `/cancel - untuk cancel giveaway`;
 
@@ -3031,20 +3039,68 @@ if (bot) {
     return `${head}${GIVEAWAY_FORMAT_TEXT}\n\n${buildGiveawayPreviewSection(userId, draft)}`;
   }
 
+  function buildGiveawayStepStatus(draft, statusLine) {
+    const missing = [];
+    if (!draft.hadiah || draft.hadiah.length === 0) missing.push('/addhadiah');
+    if (!draft.syarat) missing.push('/addsyarat');
+    if (!draft.claim) missing.push('/addclaim');
+    if (!draft.end_time_ts) missing.push('/addtime');
+    const pdnHint = (!draft.has_pdn && !draft.pdn_skipped) ? '\nOpsional: /addpdn atau /skip' : '';
+    const nextHint = missing.length > 0
+      ? `Lanjut isi: ${missing.join(', ')}${pdnHint}`
+      : `Semua data wajib sudah lengkap! Klik /data untuk lihat preview atau /post untuk mulai.`;
+    return `${statusLine}\n${nextHint}\n(Klik /data untuk lihat preview atau /cancel untuk batal)`;
+  }
+
+  function parseHadiahEntries(rawInput) {
+    const chunks = String(rawInput || '')
+      .split(/\r?\n|,/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const items = [];
+    for (const seg of chunks) {
+      let name = seg;
+      let winners = 1;
+      const mParen = seg.match(/^(.+?)\s*\((\d{1,3})\s*(?:pemenang|org|orang|winner|winners)?\)\s*$/i);
+      const mPipeDash = !mParen && seg.match(/^(.+?)\s*(?:\||-)\s*(\d{1,3})\s*(?:pemenang|org|orang|winner|winners)?\s*$/i);
+      const mMul = !mParen && !mPipeDash && seg.match(/^(.+?)\s+[xX×*]\s*(\d{1,3})\s*$/);
+      const mWord = !mParen && !mPipeDash && !mMul && seg.match(/^(.+?)\s+(\d{1,3})\s+(?:pemenang|org|orang|winner|winners)\s*$/i);
+      const match = mParen || mPipeDash || mMul || mWord;
+      if (match) {
+        name = match[1].trim();
+        winners = Math.max(1, Math.min(100, parseInt(match[2], 10) || 1));
+      }
+      if (name) {
+        items.push({ name, winners });
+      }
+    }
+    return items;
+  }
+
   function applyGiveawayStepInput(userId, step, rawInput) {
     const draft = getGiveawayDraft(userId);
     const value = String(rawInput || '').trim();
 
     if (step === 'hadiah') {
       if (!value) {
-        return { ok: false, message: 'Silahkan masukan hadiahnya ya\n(Contoh: daget 10k)' };
+        return {
+          ok: false,
+          message: 'Silahkan masukan hadiahnya ya\nContoh: daget 10k (2) atau banyak sekaligus: daget 10k (2), pulsa 5k (3)'
+        };
       }
-      draft.hadiah.push({ name: value, winners: 1 });
+      const parsedItems = parseHadiahEntries(value);
+      if (parsedItems.length === 0) {
+        return { ok: false, message: 'Hadiah tidak boleh kosong!\nContoh: daget 10k (2)' };
+      }
+      for (const item of parsedItems) {
+        draft.hadiah.push(item);
+      }
       draft.pending_step = '';
       saveGiveawayDraft(userId, draft);
+      const addedDesc = parsedItems.map((it) => `"${it.name}" (${it.winners} pemenang)`).join(', ');
       return {
         ok: true,
-        message: buildGiveawayBuilderMessage(userId, draft, `✅ Hadiah #${draft.hadiah.length} ditambahkan: "${value}" (1 pemenang)`)
+        message: buildGiveawayStepStatus(draft, `✅ ${parsedItems.length > 1 ? `${parsedItems.length} hadiah` : `Hadiah #${draft.hadiah.length}`} ditambahkan: ${addedDesc}`)
       };
     }
 
@@ -3052,11 +3108,48 @@ if (bot) {
       if (draft.hadiah.length === 0) {
         draft.pending_step = 'hadiah';
         saveGiveawayDraft(userId, draft);
-        return { ok: false, message: 'Belum ada hadiah! Silahkan masukan hadiahnya dulu ya\n(Contoh: daget 10k)' };
+        return { ok: false, message: 'Belum ada hadiah! Silahkan masukan hadiahnya dulu ya\n(Contoh: daget 10k (2))' };
       }
-      const num = parseInt(value.split(/\s+/)[0] || '', 10);
+      // Support "1:2, 2:3", "2 3", or single number "2"
+      const pairMatches = [...value.matchAll(/(\d+)\s*[:=]\s*(\d+)/g)];
+      if (pairMatches.length > 0) {
+        const updated = [];
+        for (const pm of pairMatches) {
+          const idx = parseInt(pm[1], 10) - 1;
+          const cnt = parseInt(pm[2], 10);
+          if (idx >= 0 && idx < draft.hadiah.length && cnt >= 1 && cnt <= 100) {
+            draft.hadiah[idx].winners = cnt;
+            updated.push(`#${idx + 1} (${cnt} pemenang)`);
+          }
+        }
+        if (updated.length === 0) {
+          return { ok: false, message: `Nomor hadiah atau jumlah pemenang tidak valid! Total hadiah saat ini: ${draft.hadiah.length}.` };
+        }
+        draft.pending_step = '';
+        saveGiveawayDraft(userId, draft);
+        return {
+          ok: true,
+          message: buildGiveawayStepStatus(draft, `✅ Jumlah pemenang diupdate: ${updated.join(', ')}`)
+        };
+      }
+
+      const nums = value.split(/[\s,]+/).filter(Boolean).map((n) => parseInt(n, 10));
+      if (nums.length > 1 && nums.every((n) => n >= 1 && n <= 100)) {
+        const countToApply = Math.min(nums.length, draft.hadiah.length);
+        for (let i = 0; i < countToApply; i++) {
+          draft.hadiah[i].winners = nums[i];
+        }
+        draft.pending_step = '';
+        saveGiveawayDraft(userId, draft);
+        return {
+          ok: true,
+          message: buildGiveawayStepStatus(draft, `✅ Jumlah pemenang untuk ${countToApply} hadiah berhasil diperbarui!`)
+        };
+      }
+
+      const num = nums[0];
       if (!num || num < 1 || num > 100) {
-        return { ok: false, message: 'Masukkan angka jumlah pemenang yang valid (1 - 100) ya\n(Contoh: 2)' };
+        return { ok: false, message: 'Masukkan angka jumlah pemenang yang valid (1 - 100) ya\nContoh: 2 (atau "1:2, 2:3" untuk banyak hadiah)' };
       }
       draft.hadiah[draft.hadiah.length - 1].winners = num;
       draft.pending_step = '';
@@ -3064,7 +3157,7 @@ if (bot) {
       const lastPrize = draft.hadiah[draft.hadiah.length - 1];
       return {
         ok: true,
-        message: buildGiveawayBuilderMessage(userId, draft, `✅ Jumlah pemenang untuk "${lastPrize.name}" diset: ${num} pemenang`)
+        message: buildGiveawayStepStatus(draft, `✅ Jumlah pemenang untuk "${lastPrize.name}" diset: ${num} pemenang`)
       };
     }
 
@@ -3085,7 +3178,7 @@ if (bot) {
       saveGiveawayDraft(userId, draft);
       return {
         ok: true,
-        message: buildGiveawayBuilderMessage(userId, draft, `✅ Channel/Grup syarat diset: ${target} (pastikan bot sudah Admin di sana!)`)
+        message: buildGiveawayStepStatus(draft, `✅ Channel/Grup syarat diset: ${target} (pastikan bot sudah Admin di sana!)`)
       };
     }
 
@@ -3098,7 +3191,7 @@ if (bot) {
       saveGiveawayDraft(userId, draft);
       return {
         ok: true,
-        message: buildGiveawayBuilderMessage(userId, draft, `✅ Akun claim hadiah diset: ${value}`)
+        message: buildGiveawayStepStatus(draft, `✅ Akun claim hadiah diset: ${value}`)
       };
     }
 
@@ -3210,7 +3303,7 @@ if (bot) {
       saveGiveawayDraft(userId, draft);
       return {
         ok: true,
-        message: buildGiveawayBuilderMessage(userId, draft, `✅ Waktu giveaway diset! Durasi: ${durationText} | Selesai: ${endStr}`)
+        message: buildGiveawayStepStatus(draft, `✅ Waktu giveaway diset! Durasi: ${durationText} | Selesai: ${endStr}`)
       };
     }
 
@@ -3225,7 +3318,7 @@ if (bot) {
       saveGiveawayDraft(userId, draft);
       return {
         ok: true,
-        message: buildGiveawayBuilderMessage(userId, draft, `✅ Syarat PDN diset: ${value}`)
+        message: buildGiveawayStepStatus(draft, `✅ Syarat PDN diset: ${value}`)
       };
     }
 
@@ -3237,7 +3330,7 @@ if (bot) {
       const rawText = (ctx.message.text || '').trim();
       if (!rawText) return;
 
-      // Support /cmd@spideriz_bot and /cmd aliases for menu, sticker, giveaway, owner, and main commands
+      // Support /cmd@spideriz_bot and /cmd aliases for menu, sticker, giveaway, and main commands
       const cleanBotUname = botUsername.replace(/^@/, '').toLowerCase();
       const slashAllowedCmds = new Set([
         'menu', 'me', 'help', 'pasangantoday', 'jadian', 'couplegc', 'lagu',
@@ -3245,7 +3338,7 @@ if (bot) {
         'qc', 'stikerteksip', 'stikerteksip2', 'emojimix', 'toimage', 'toimg', 'wm',
         'buatgiveaway', 'new', 'addhadiah', 'addpemenang', 'addsyarat', 'addclaim',
         'addtime', 'addwaktu', 'addpdn', 'skip', 'data', 'post', 'mygiveaway', 'cancel',
-        'menuown', 'menurandom'
+        'menurandom'
       ]);
       let text = rawText;
       if (rawText.startsWith('/')) {
@@ -3634,7 +3727,7 @@ if (bot) {
           if (!argsText) {
             draft.pending_step = 'hadiah';
             saveGiveawayDraft(ctx.from.id, draft);
-            return ctx.reply('Silahkan masukan hadiahnya ya\n(Contoh: daget 10k)');
+            return ctx.reply('Silahkan masukan hadiahnya ya (bisa sekalian jumlah pemenangnya)\nContoh: daget 10k (2) atau banyak: daget 10k (2), pulsa 5k (3)');
           }
           return ctx.reply(applyGiveawayStepInput(ctx.from.id, 'hadiah', argsText).message);
         }
@@ -3643,13 +3736,13 @@ if (bot) {
           if (draft.hadiah.length === 0) {
             draft.pending_step = 'hadiah';
             saveGiveawayDraft(ctx.from.id, draft);
-            return ctx.reply('Belum ada hadiah! Silahkan masukan hadiahnya dulu ya\n(Contoh: daget 10k)');
+            return ctx.reply('Belum ada hadiah! Silahkan masukan hadiahnya dulu ya\n(Contoh: daget 10k (2))');
           }
           if (!argsText) {
             draft.pending_step = 'pemenang';
             saveGiveawayDraft(ctx.from.id, draft);
             const lastPrize = draft.hadiah[draft.hadiah.length - 1];
-            return ctx.reply(`Silahkan masukan jumlah pemenang untuk "${lastPrize.name}" ya\n(Contoh: 2)`);
+            return ctx.reply(`Silahkan masukan jumlah pemenang untuk "${lastPrize.name}" ya\n(Contoh: 2, atau "1:2, 2:3" jika banyak hadiah)`);
           }
           return ctx.reply(applyGiveawayStepInput(ctx.from.id, 'pemenang', argsText).message);
         }
@@ -3696,7 +3789,7 @@ if (bot) {
           draft.pdn_skipped = 1;
           draft.pending_step = '';
           saveGiveawayDraft(ctx.from.id, draft);
-          return ctx.reply(buildGiveawayBuilderMessage(ctx.from.id, draft, '✅ PDN di-skip! Giveaway ini TIDAK memakai syarat PDN.'));
+          return ctx.reply(buildGiveawayStepStatus(draft, '✅ PDN di-skip! Giveaway ini TIDAK memakai syarat PDN.'));
         }
 
         if (cmd === 'data') {
@@ -3714,7 +3807,7 @@ if (bot) {
           if (!draft.claim) missing.push('/addclaim');
           if (!draft.end_time_ts) missing.push('/addtime');
           if (missing.length > 0) {
-            return ctx.reply(`⚠️ Data giveaway belum lengkap! Lengkapi dulu:\n${missing.join(', ')}\n\n${buildGiveawayPreviewSection(ctx.from.id, draft)}`);
+            return ctx.reply(`⚠️ Data giveaway belum lengkap! Lengkapi dulu:\n${missing.join(', ')}\n\nKlik /data untuk melihat preview.`);
           }
           if (Date.now() >= Number(draft.end_time_ts)) {
             return ctx.reply('⚠️ Waktu giveaway sudah terlewat! Silakan atur ulang dengan /addtime');
@@ -3759,7 +3852,32 @@ if (bot) {
 
           scheduleGiveawayTimer(finalGw);
           clearGiveawayDraft(ctx.from.id);
-          scheduleRemoteSync();
+          if (isRemoteStoreConfigured()) {
+            await flushDbToRemote().catch(() => {});
+          } else {
+            scheduleRemoteSync();
+          }
+
+          if (IS_VERCEL && process.env.QSTASH_TOKEN) {
+            try {
+              const hookBase = liveWebhookUrl || getSetting('vercel_webhook_url', '') || resolveTargetWebhookUrl();
+              if (hookBase) {
+                const cronUrl = hookBase.replace(/\/api\/telegram\/?$/i, '/api/cron/giveaways');
+                const delaySec = Math.max(1, Math.ceil((Number(finalGw.end_time_ts) - Date.now()) / 1000) + 2);
+                axios.post(
+                  `https://qstash.upstash.io/v2/publish/${cronUrl}`,
+                  { gwId },
+                  {
+                    headers: {
+                      Authorization: `Bearer ${process.env.QSTASH_TOKEN}`,
+                      'Upstash-Delay': `${delaySec}s`
+                    },
+                    timeout: 3000
+                  }
+                ).catch(() => {});
+              }
+            } catch (_) {}
+          }
 
           return ctx.reply(
             `✅ GIVEAWAY #${gwNum} BERHASIL DIPOSTING ke ${draft.syarat}!\n` +
@@ -3770,13 +3888,6 @@ if (bot) {
       }
 
       // --- OWNER COMMANDS ---
-      if (cmd === 'menuown') {
-        if (!isOwner(ctx)) {
-          return ctx.reply('Kamu bukan owner!');
-        }
-        const payload = buildOwnerMenuPayload();
-        return ctx.reply(payload.text, { parse_mode: 'HTML', ...payload.kb });
-      }
 
       if ([
         'broadcastbot', 'broadcastgrup', 'leaderboarduser', 'leaderboardgrup',
@@ -4196,14 +4307,29 @@ if (bot) {
             );
           }
 
-          return await sendSingleByMeta(
+          const candidateUrls = [
             result.url,
-            result.type,
-            result.title,
-            result.headers,
-            Boolean(result.requiresBufferUpload),
-            Boolean(result.isHls)
-          );
+            ...(Array.isArray(result.fallbackUrls) ? result.fallbackUrls : [])
+          ].filter(Boolean);
+          let lastMediaErr = null;
+          for (let cIdx = 0; cIdx < candidateUrls.length; cIdx++) {
+            try {
+              return await sendSingleByMeta(
+                candidateUrls[cIdx],
+                result.type,
+                result.title,
+                result.headers,
+                Boolean(result.requiresBufferUpload),
+                Boolean(result.isHls)
+              );
+            } catch (candidateErr) {
+              lastMediaErr = candidateErr;
+              if (cIdx < candidateUrls.length - 1) {
+                console.warn(`[${formatWib()}] downloader fallback (${cmd}) #${cIdx + 1}:`, candidateErr.message);
+              }
+            }
+          }
+          throw lastMediaErr || new Error('No playable media URL');
         } catch (sendErr) {
           console.error(`[${formatWib()}] downloader send error (${cmd}):`, sendErr.message);
           addLimit(ctx.from.id, 1);
@@ -5655,20 +5781,56 @@ async function startPollingWithRetry() {
 
     // CRITICAL: Preserve any existing live Telegram webhook (e.g., Vercel 24/7 deployment) when running in a non-webhook environment
     if (process.env.FORCE_LOCAL_POLLING !== '1') {
-      const currentWebhook = await bot.telegram.getWebhookInfo().catch(() => null);
+      let currentWebhook = null;
+      try {
+        currentWebhook = await bot.telegram.getWebhookInfo();
+      } catch (whErr) {
+        const storedHook = getSetting('vercel_webhook_url', '');
+        if (storedHook || liveWebhookUrl) {
+          liveWebhookUrl = liveWebhookUrl || storedHook;
+          botOnline = true;
+          lastPollAt = Date.now();
+          pollingStarting = false;
+          console.log(`[${formatWib()}] Gagal cek getWebhookInfo (${whErr.message}), webhook tersimpan (${liveWebhookUrl}) tetap dipertahankan.`);
+          return;
+        }
+        throw whErr;
+      }
+
       if (currentWebhook && currentWebhook.url) {
         liveWebhookUrl = currentWebhook.url;
+        if (getSetting('vercel_webhook_url', '') !== currentWebhook.url) {
+          setSetting('vercel_webhook_url', currentWebhook.url);
+        }
         botOnline = true;
         lastPollAt = Date.now();
         pollingStarting = false;
         console.log(`[${formatWib()}] Webhook aktif terdeteksi (${currentWebhook.url}); polling lokal dilewati agar bot Vercel tetap online 24 jam.`);
         return;
       }
-    }
 
-    try {
-      await bot.telegram.deleteWebhook({ drop_pending_updates: false });
-    } catch (_) {}
+      const storedHook = getSetting('vercel_webhook_url', '');
+      if (storedHook) {
+        try {
+          await bot.telegram.setWebhook(storedHook, {
+            drop_pending_updates: false,
+            allowed_updates: ALLOWED_WEBHOOK_UPDATES
+          });
+          liveWebhookUrl = storedHook;
+          botOnline = true;
+          lastPollAt = Date.now();
+          pollingStarting = false;
+          console.log(`[${formatWib()}] Webhook Vercel dipulihkan otomatis (${storedHook}); polling lokal dilewati.`);
+          return;
+        } catch (restoreErr) {
+          console.warn(`[${formatWib()}] Gagal pulihkan webhook (${storedHook}):`, restoreErr.message);
+        }
+      }
+    } else {
+      try {
+        await bot.telegram.deleteWebhook({ drop_pending_updates: false });
+      } catch (_) {}
+    }
 
     pollingRetryMs = 3000;
     botOnline = true;
