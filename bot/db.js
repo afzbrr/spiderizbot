@@ -923,8 +923,12 @@ function importDbSnapshot(snap) {
 
     if (Array.isArray(snap.settings)) {
       const stmt = db.prepare(`
-        INSERT OR IGNORE INTO settings (key, value, updated_at)
+        INSERT INTO settings (key, value, updated_at)
         VALUES (@key, @value, @updated_at)
+        ON CONFLICT(key) DO UPDATE SET
+          value = excluded.value,
+          updated_at = excluded.updated_at
+        WHERE excluded.updated_at >= settings.updated_at
       `);
       for (const s of snap.settings) {
         stmt.run({ key: String(s.key), value: String(s.value ?? ''), updated_at: Number(s.updated_at ?? Date.now()) });
@@ -1123,6 +1127,13 @@ async function hydrateDbFromRemote(force = false) {
 async function flushDbToRemote() {
   if (!isRemoteStoreConfigured()) return false;
   try {
+    if (!remoteHydrated) {
+      await hydrateDbFromRemote(false);
+      if (!remoteHydrated) {
+        console.warn(`[${formatWib()}] Remote DB flush skipped: cold DB belum ter-hydrate.`);
+        return false;
+      }
+    }
     const baseUrl = process.env.UPSTASH_REDIS_REST_URL.replace(/\/+$/, '');
     const token = process.env.UPSTASH_REDIS_REST_TOKEN;
     const snap = JSON.stringify(exportDbSnapshot());

@@ -1389,18 +1389,26 @@ function normalizeWebhookUrl(rawUrl) {
   }
 }
 
+function isProductionVercelEnv() {
+  return !process.env.VERCEL_ENV || process.env.VERCEL_ENV === 'production';
+}
+
 function resolveTargetWebhookUrl(req = null) {
   const explicit = normalizeWebhookUrl(process.env.WEBHOOK_URL || '');
   if (explicit) return explicit;
-  if (req) {
+  const prodHost = String(process.env.VERCEL_PROJECT_PRODUCTION_URL || '').trim();
+  if (prodHost) {
+    return normalizeWebhookUrl(`https://${prodHost.replace(/^https?:\/\//i, '')}/api/telegram`);
+  }
+  if (req && isProductionVercelEnv()) {
     const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
     const host = String(req.headers['x-forwarded-host'] || req.get('host') || '').split(',')[0].trim();
     if (host && !/localhost|127\.0\.0\.1|0\.0\.0\.0/i.test(host)) {
       return normalizeWebhookUrl(`${proto}://${host}/api/telegram`);
     }
   }
-  const vercelUrl = String(process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL || '').trim();
-  if (vercelUrl) {
+  const vercelUrl = String(process.env.VERCEL_URL || '').trim();
+  if (vercelUrl && isProductionVercelEnv()) {
     return normalizeWebhookUrl(`https://${vercelUrl.replace(/^https?:\/\//i, '')}/api/telegram`);
   }
   return '';
@@ -1410,7 +1418,7 @@ let webhookEnsured = false;
 let webhookEnsurePromise = null;
 
 async function ensureWebhookIfNeeded(req = null) {
-  if (!bot || !IS_VERCEL || webhookEnsured) return liveWebhookUrl;
+  if (!bot || !IS_VERCEL || webhookEnsured || !isProductionVercelEnv()) return liveWebhookUrl;
   if (webhookEnsurePromise) return webhookEnsurePromise;
   webhookEnsurePromise = (async () => {
     try {
@@ -1447,6 +1455,17 @@ async function ensureWebhookIfNeeded(req = null) {
 
 // Express App & Web Dashboard
 const app = express();
+app.use((req, _res, next) => {
+  if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
+    req._body = true;
+  } else if (typeof req.body === 'string' && req.body.trim().startsWith('{')) {
+    try {
+      req.body = JSON.parse(req.body);
+      req._body = true;
+    } catch (_) {}
+  }
+  next();
+});
 app.use(express.json({ limit: '5mb' }));
 app.use(express.static(path.join(__dirname, '..', 'web')));
 
@@ -1571,11 +1590,30 @@ async function handleTelegramWebhook(req, res) {
     if (!bot) {
       return res.status(503).json({ ok: false, error: 'BOT_TOKEN belum dikonfigurasi' });
     }
-    const update = req.body;
+    let update = req.body;
+    if (typeof update === 'string') {
+      try { update = JSON.parse(update); } catch (_) { update = null; }
+    }
     if (!update || typeof update !== 'object') {
       return res.status(200).json({ ok: true });
     }
-    if (IS_VERCEL && !webhookEnsured) {
+    if (!bot.botInfo) {
+      const fastMe = await Promise.race([
+        bot.telegram.getMe().catch(() => null),
+        new Promise((resolve) => setTimeout(() => resolve(null), 1500))
+      ]);
+      if (fastMe && fastMe.id) {
+        bot.botInfo = fastMe;
+      } else if (BOT_NUMERIC_ID) {
+        bot.botInfo = {
+          id: BOT_NUMERIC_ID,
+          is_bot: true,
+          first_name: 'SPIDERIZ BOT',
+          username: botUsername.replace(/^@/, '') || 'spideriz_bot'
+        };
+      }
+    }
+    if (IS_VERCEL && !webhookEnsured && isProductionVercelEnv()) {
       liveWebhookUrl = resolveTargetWebhookUrl(req) || liveWebhookUrl;
       if (liveWebhookUrl && getSetting('vercel_webhook_url', '') !== liveWebhookUrl) {
         setSetting('vercel_webhook_url', liveWebhookUrl);
