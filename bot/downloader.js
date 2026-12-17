@@ -1,16 +1,106 @@
 const axios = require('axios');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 
-const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const CRAWLER_UA = 'WhatsApp/2.23.20.0 A';
 const YT_VR_UA = 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
 
+function ensureDownloaderTempDir(subName = '') {
+  const dir = subName ? path.join(os.tmpdir(), 'spideriz_dl', subName) : path.join(os.tmpdir(), 'spideriz_dl');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
 const http = axios.create({
-  timeout: 20000,
+  timeout: 18000,
   maxRedirects: 8,
   headers: {
     'User-Agent': BROWSER_UA
   }
 });
+
+function serializeBodySnippet(data, maxLen = 220) {
+  if (data == null) return '';
+  if (Buffer.isBuffer(data)) {
+    return data.toString('utf8', 0, Math.min(data.length, maxLen)).replace(/\s+/g, ' ').trim();
+  }
+  if (typeof data === 'object') {
+    try {
+      return JSON.stringify(data).slice(0, maxLen);
+    } catch (_) {
+      return String(data).slice(0, maxLen);
+    }
+  }
+  return String(data).replace(/\s+/g, ' ').trim().slice(0, maxLen);
+}
+
+function extractAxiosErrorInfo(err) {
+  const status = err?.response?.status || err?.httpStatus || null;
+  const code = err?.code || '';
+  const bodySnippet = err?.bodySnippet || serializeBodySnippet(err?.response?.data);
+  const msg = String(err?.message || 'Unknown network error');
+  return { status, code, message: msg, bodySnippet };
+}
+
+function detectMetaAuthExpired(status, bodyOrUrl = '') {
+  const s = Number(status || 0);
+  const txt = String(bodyOrUrl || '');
+  if (/Page Not Found|Halaman Tidak Ditemukan|Sorry, this page isn&#39;t available|Sorry, this page isn't available/i.test(txt)) {
+    return false;
+  }
+  if (s === 401) return true;
+  if (s === 403 && /(login_required|checkpoint|challenge_required|accounts\/login|require_login|please log in|you must log in|fbcdn|cdninstagram|graphql)/i.test(txt)) {
+    return true;
+  }
+  return /accounts\/login|login_required|checkpoint_required|challenge_required|"require_login":true|Please log in|You must log in to continue|login\.php\?next=/i.test(txt);
+}
+
+function createAttemptTracker(platform) {
+  const attempts = [];
+  let authExpired = false;
+  let lastStatus = null;
+  return {
+    record(source, errOrInfo) {
+      const info = errOrInfo instanceof Error
+        ? extractAxiosErrorInfo(errOrInfo)
+        : {
+            status: errOrInfo?.status || null,
+            code: errOrInfo?.code || '',
+            message: String(errOrInfo?.message || 'No media found'),
+            bodySnippet: serializeBodySnippet(errOrInfo?.bodySnippet || errOrInfo?.data)
+          };
+      if (info.status) lastStatus = info.status;
+      if (errOrInfo?.authExpired || ((platform === 'instagram' || platform === 'facebook' || platform === 'threads') && detectMetaAuthExpired(info.status, `${info.message} ${info.bodySnippet}`))) {
+        authExpired = true;
+      }
+      attempts.push({ source, ...info });
+    },
+    buildFailure(fallbackMsg = 'Media tidak ditemukan atau dibatasi') {
+      const authHit = attempts.find(a => detectMetaAuthExpired(a.status, `${a.message} ${a.bodySnippet}`));
+      const timeoutHit = attempts.find(a => /ECONNABORTED|ETIMEDOUT/i.test(String(a.code || '')) || /timeout/i.test(String(a.message || '')));
+      const httpErrHit = attempts.find(a => Number(a.status) >= 400 && Number(a.status) !== 404);
+      const nonOkHit = attempts.find(a => a.status && Number(a.status) !== 200 && Number(a.status) !== 404);
+      const picked = authHit || timeoutHit || httpErrHit || nonOkHit || attempts[attempts.length - 1] || null;
+      const summary = attempts
+        .slice(0, 5)
+        .map(a => `${a.source}:${a.status || a.code || 'ERR'}(${(a.message || '').slice(0, 60)})`)
+        .join(' | ');
+      return {
+        success: false,
+        platform,
+        authExpired: Boolean(authExpired || authHit),
+        status: picked?.status || lastStatus || null,
+        code: picked?.code || '',
+        error: picked?.message || fallbackMsg,
+        responseBody: picked?.bodySnippet || '',
+        debug: summary || fallbackMsg,
+        attempts
+      };
+    }
+  };
+}
 
 function normalizeUrl(rawUrl) {
   let u = String(rawUrl || '').trim();
@@ -227,7 +317,75 @@ async function searchYouTubeVideoIds(query) {
   }
 }
 
-async function downloadTikTok(url) {
+async function fetchViaSiputzxSavefrom(url, tracker = null, defaultTitle = 'Media Download') {
+  try {
+    const res = await http.get(`https://api.siputzx.my.id/api/d/savefrom?url=${encodeURIComponent(url)}`, { timeout: 11000 });
+    const rows = Array.isArray(res.data?.data) ? res.data.data : [];
+    if (!res.data?.status || rows.length === 0) {
+      tracker?.record('siputzx-savefrom', { status: res.status, message: 'Empty savefrom response', bodySnippet: res.data });
+      return null;
+    }
+    for (const row of rows) {
+      if (row?.type === 'error') {
+        tracker?.record('siputzx-savefrom', { status: res.status, message: row?.data?.html || 'Savefrom link error', bodySnippet: row?.data });
+        continue;
+      }
+      const entries = Array.isArray(row?.data) ? row.data : [];
+      for (const entry of entries) {
+        const title = entry?.meta?.title || defaultTitle;
+        const urlList = Array.isArray(entry?.url) ? entry.url : [];
+        const playable = urlList.filter(u =>
+          u &&
+          u.url &&
+          /^https?:\/\//i.test(u.url) &&
+          !u.isConverterUI &&
+          !/sf-converter\.com\/convert/i.test(u.url) &&
+          !u.no_audio
+        );
+        const mp4s = playable
+          .filter(u => String(u.ext || u.type || '').toLowerCase() === 'mp4' || /\.mp4(?:\?|$)/i.test(u.url))
+          .sort((a, b) => (Number(b.qualityNumber || b.quality || (String(b.subname || '').toUpperCase() === 'HD' ? 720 : 360)) || 0) - (Number(a.qualityNumber || a.quality || (String(a.subname || '').toUpperCase() === 'HD' ? 720 : 360)) || 0));
+        if (mp4s.length > 0) {
+          return {
+            success: true,
+            type: 'video',
+            url: mp4s[0].url,
+            fallbackUrls: mp4s.slice(1, 3).map(x => x.url),
+            title,
+            requiresBufferUpload: true
+          };
+        }
+        const directFallback = entry?.hd?.url || entry?.sd?.url || (typeof entry?.hd === 'string' ? entry.hd : '') || (typeof entry?.sd === 'string' ? entry.sd : '');
+        if (directFallback && /^https?:\/\//i.test(directFallback)) {
+          return {
+            success: true,
+            type: 'video',
+            url: directFallback,
+            title,
+            requiresBufferUpload: true
+          };
+        }
+        const imgs = playable.filter(u => /^(jpg|jpeg|png|webp)$/i.test(String(u.ext || u.type || '')) || /\.(jpg|jpeg|png|webp)(?:\?|$)/i.test(u.url));
+        if (imgs.length === 1) {
+          return { success: true, type: 'photo', url: imgs[0].url, title, requiresBufferUpload: true };
+        }
+        if (imgs.length > 1) {
+          return { success: true, type: 'photos', urls: imgs.slice(0, 10).map(x => x.url), title, requiresBufferUpload: true };
+        }
+        const audios = playable.filter(u => /^(mp3|m4a|ogg)$/i.test(String(u.ext || u.type || '')));
+        if (audios.length > 0) {
+          return { success: true, type: 'audio', url: audios[0].url, title, requiresBufferUpload: true };
+        }
+      }
+    }
+    tracker?.record('siputzx-savefrom', { status: res.status, message: 'No direct playable URL in savefrom payload', bodySnippet: res.data });
+  } catch (err) {
+    tracker?.record('siputzx-savefrom', err);
+  }
+  return null;
+}
+
+async function downloadTikTok(url, tracker = null) {
   try {
     const res = await http.post(
       'https://www.tikwm.com/api/',
@@ -264,7 +422,42 @@ async function downloadTikTok(url) {
         };
       }
     }
-  } catch (_) {}
+    tracker?.record('tikwm', { status: res.status, message: res.data?.msg || 'No TikTok media returned', bodySnippet: res.data });
+  } catch (err) {
+    tracker?.record('tikwm', err);
+  }
+
+  // Fallback: Siputzx TikTok v2
+  try {
+    const sRes = await http.get(`https://api.siputzx.my.id/api/d/tiktok/v2?url=${encodeURIComponent(url)}`, { timeout: 9000 });
+    const d = sRes.data?.data;
+    if (sRes.data?.status && d) {
+      const imgs = Array.isArray(d.images) ? d.images.filter(Boolean) : [];
+      if (imgs.length === 1) return { success: true, type: 'photo', url: imgs[0], title: d.title || 'TikTok Photo' };
+      if (imgs.length > 1) return { success: true, type: 'photos', urls: imgs.slice(0, 10), title: d.title || 'TikTok Slide' };
+      const vid = d.download?.hd || d.download?.nowm || d.download?.video?.[0] || d.play || d.video;
+      if (vid && /^https?:\/\//i.test(vid)) {
+        return { success: true, type: 'video', url: vid, title: d.title || 'TikTok Video' };
+      }
+    }
+    tracker?.record('siputzx-tiktok-v2', { status: sRes.status, message: 'No TikTok media', bodySnippet: sRes.data });
+  } catch (err) {
+    tracker?.record('siputzx-tiktok-v2', err);
+  }
+
+  // Fallback: DavidCyril TikTok
+  try {
+    const key = (process.env.DAVIDCYRIL_API_KEY || process.env.DOWNLOADER_API_KEY || '').trim();
+    const keyParam = key ? `&apikey=${encodeURIComponent(key)}` : '';
+    const dcRes = await http.get(`https://apis.davidcyriltech.my.id/download/tiktok?url=${encodeURIComponent(url)}${keyParam}`, { timeout: 9000 });
+    const vid = dcRes.data?.result?.video || dcRes.data?.result?.hd || dcRes.data?.result?.nowm;
+    if (dcRes.data?.success && vid && /^https?:\/\//i.test(vid)) {
+      return { success: true, type: 'video', url: vid, title: dcRes.data?.result?.title || 'TikTok Video' };
+    }
+    tracker?.record('davidcyril-tiktok', { status: dcRes.status, message: dcRes.data?.message || 'No TikTok media', bodySnippet: dcRes.data });
+  } catch (err) {
+    tracker?.record('davidcyril-tiktok', err);
+  }
 
   // Fallback direct page scrape
   try {
@@ -280,18 +473,24 @@ async function downloadTikTok(url) {
         requiresBufferUpload: true
       };
     }
-  } catch (_) {}
+    tracker?.record('tiktok-html', { status: res.status, message: 'No playAddr found in HTML' });
+  } catch (err) {
+    tracker?.record('tiktok-html', err);
+  }
   return null;
 }
 
-async function downloadTwitterX(url) {
+async function downloadTwitterX(url, tracker = null) {
   const m = String(url).match(/(?:twitter\.com|x\.com|fxtwitter\.com|vxtwitter\.com)\/([^/?#]+)\/status\/(\d+)/i);
   const idOnly = m ? m[2] : (String(url).match(/status\/(\d+)/i)?.[1] || '');
   const user = m ? m[1] : 'i';
-  if (!idOnly) return null;
+  if (!idOnly) {
+    tracker?.record('x-parse', { status: 400, message: 'ID status X/Twitter tidak ditemukan di link' });
+    return null;
+  }
 
   try {
-    const res = await http.get(`https://api.fxtwitter.com/${user}/status/${idOnly}`);
+    const res = await http.get(`https://api.fxtwitter.com/${user}/status/${idOnly}`, { timeout: 9000 });
     const tweet = res.data && res.data.tweet;
     if (tweet && tweet.media && Array.isArray(tweet.media.all) && tweet.media.all.length > 0) {
       const items = tweet.media.all
@@ -322,7 +521,10 @@ async function downloadTwitterX(url) {
         return { success: true, type: 'photo', url: items[0].url, title };
       }
     }
-  } catch (_) {}
+    tracker?.record('fxtwitter', { status: res.status, message: res.data?.message || 'Tweet tidak memiliki media', bodySnippet: res.data });
+  } catch (err) {
+    tracker?.record('fxtwitter', err);
+  }
 
   try {
     const res = await http.get(`https://api.vxtwitter.com/${user}/status/${idOnly}`, { timeout: 8000 });
@@ -343,7 +545,10 @@ async function downloadTwitterX(url) {
       if (imgs.length > 1) return { success: true, type: 'photos', urls: imgs.slice(0, 10), title };
       if (imgs.length === 1) return { success: true, type: 'photo', url: imgs[0], title };
     }
-  } catch (_) {}
+    tracker?.record('vxtwitter', { status: res.status, message: 'No media_extended', bodySnippet: res.data });
+  } catch (err) {
+    tracker?.record('vxtwitter', err);
+  }
 
   // Twitter official public embed syndication API fallback
   try {
@@ -372,8 +577,25 @@ async function downloadTwitterX(url) {
         return { success: true, type: 'mixed', items: items.slice(0, 10), title };
       }
     }
-  } catch (_) {}
-  return null;
+    tracker?.record('tw-syndication', { status: synRes.status, message: 'No mediaDetails', bodySnippet: synRes.data });
+  } catch (err) {
+    tracker?.record('tw-syndication', err);
+  }
+
+  // Siputzx Twitter fallback
+  try {
+    const spRes = await http.get(`https://api.siputzx.my.id/api/d/twitter?url=${encodeURIComponent(url)}`, { timeout: 9000 });
+    const d = spRes.data?.data;
+    const vid = d?.downloadLink || d?.video_hd || d?.video_sd || d?.video || d?.url;
+    if (spRes.data?.status && vid && /^https?:\/\//i.test(vid)) {
+      return { success: true, type: 'video', url: vid, title: d?.videoTitle || 'X Video', requiresBufferUpload: true };
+    }
+    tracker?.record('siputzx-twitter', { status: spRes.status, message: spRes.data?.error || 'No media in siputzx-twitter', bodySnippet: spRes.data });
+  } catch (err) {
+    tracker?.record('siputzx-twitter', err);
+  }
+
+  return await fetchViaSiputzxSavefrom(url, tracker, 'X Media');
 }
 
 function pickPinterestVideoFromList(vList) {
@@ -448,7 +670,7 @@ async function fetchPinterestPinJson(pinId) {
   return null;
 }
 
-async function downloadPinterest(url) {
+async function downloadPinterest(url, tracker = null) {
   let resolvedUrl = url;
   let pinId = (resolvedUrl.match(/\/pin\/(\d+)/) || [])[1] || '';
   let cachedHtml = '';
@@ -464,83 +686,84 @@ async function downloadPinterest(url) {
       resolvedUrl = res.request?.res?.responseUrl || url;
       const canon = cachedHtml.match(/<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']/i)?.[1] || extractMetaTag(cachedHtml, 'og:url');
       pinId = (resolvedUrl.match(/\/pin\/(\d+)/) || [])[1] || ((canon || '').match(/\/pin\/(\d+)/) || [])[1] || '';
-    } catch (_) {}
+    } catch (err) {
+      tracker?.record('pin-shortlink', err);
+    }
   }
 
   // Strategy 1: Authoritative Pinterest PinResource JSON API
   if (pinId) {
-    const pin = await fetchPinterestPinJson(pinId);
-    if (pin) {
-      const title = pin.title || pin.grid_title || pin.seo_title || 'Pinterest Media';
+    try {
+      const pin = await fetchPinterestPinJson(pinId);
+      if (pin) {
+        const title = pin.title || pin.grid_title || pin.seo_title || 'Pinterest Media';
 
-      // Direct pin video
-      const mainVid = pickPinterestVideoFromList(pin.videos?.video_list);
-      if (mainVid) {
-        return {
-          success: true,
-          type: 'video',
-          url: mainVid.url,
-          isHls: mainVid.isHls,
-          title,
-          requiresBufferUpload: true
-        };
-      }
+        // Direct pin video
+        const mainVid = pickPinterestVideoFromList(pin.videos?.video_list);
+        if (mainVid) {
+          return {
+            success: true,
+            type: 'video',
+            url: mainVid.url,
+            isHls: mainVid.isHls,
+            title,
+            requiresBufferUpload: true
+          };
+        }
 
-      // Story / Idea Pin multi-page videos or photos
-      if (Array.isArray(pin.story_pin_data?.pages) && pin.story_pin_data.pages.length > 0) {
-        const items = [];
-        for (const page of pin.story_pin_data.pages) {
-          for (const block of (page.blocks || [])) {
-            const vPicked = pickPinterestVideoFromList(block.video?.video_list);
-            if (vPicked) {
-              items.push({ type: 'video', url: vPicked.url, isHls: vPicked.isHls });
-              continue;
-            }
-            const imgUrl = block.image?.images?.originals?.url || block.image?.images?.['736x']?.url;
-            if (imgUrl && !items.some(i => i.url === imgUrl)) {
-              items.push({ type: 'photo', url: imgUrl });
+        // Story / Idea Pin multi-page videos or photos
+        if (Array.isArray(pin.story_pin_data?.pages) && pin.story_pin_data.pages.length > 0) {
+          const items = [];
+          for (const page of pin.story_pin_data.pages) {
+            for (const block of (page.blocks || [])) {
+              const vPicked = pickPinterestVideoFromList(block.video?.video_list);
+              if (vPicked) {
+                items.push({ type: 'video', url: vPicked.url, isHls: vPicked.isHls });
+                continue;
+              }
+              const imgUrl = block.image?.images?.originals?.url || block.image?.images?.['736x']?.url;
+              if (imgUrl && !items.some(i => i.url === imgUrl)) {
+                items.push({ type: 'photo', url: imgUrl });
+              }
             }
           }
-        }
-        const vids = items.filter(i => i.type === 'video');
-        if (vids.length === 1 && items.length === 1) {
-          return { success: true, type: 'video', url: vids[0].url, isHls: vids[0].isHls, title, requiresBufferUpload: true };
-        }
-        if (vids.length > 0) {
-          if (items.every(i => i.type === 'video')) {
-            return items.length === 1
-              ? { success: true, type: 'video', url: items[0].url, isHls: items[0].isHls, title, requiresBufferUpload: true }
-              : { success: true, type: 'mixed', items: items.slice(0, 10), title, requiresBufferUpload: true };
+          const vids = items.filter(i => i.type === 'video');
+          if (vids.length === 1 && items.length === 1) {
+            return { success: true, type: 'video', url: vids[0].url, isHls: vids[0].isHls, title, requiresBufferUpload: true };
           }
-          return { success: true, type: 'mixed', items: items.slice(0, 10), title, requiresBufferUpload: true };
+          if (vids.length > 0) {
+            return { success: true, type: 'mixed', items: items.slice(0, 10), title, requiresBufferUpload: true };
+          }
+          const photos = items.filter(i => i.type === 'photo').map(i => i.url);
+          if (photos.length === 1) return { success: true, type: 'photo', url: photos[0], title };
+          if (photos.length > 1) return { success: true, type: 'photos', urls: photos.slice(0, 10), title };
         }
-        const photos = items.filter(i => i.type === 'photo').map(i => i.url);
-        if (photos.length === 1) return { success: true, type: 'photo', url: photos[0], title };
-        if (photos.length > 1) return { success: true, type: 'photos', urls: photos.slice(0, 10), title };
-      }
 
-      // Carousel photos
-      if (Array.isArray(pin.carousel_data?.carousel_slots) && pin.carousel_data.carousel_slots.length > 0) {
-        const urls = pin.carousel_data.carousel_slots
-          .map(s => s.images?.orig?.url || s.images?.['736x']?.url || s.images?.['564x']?.url)
-          .filter(Boolean);
-        if (urls.length === 1) return { success: true, type: 'photo', url: urls[0], title };
-        if (urls.length > 1) return { success: true, type: 'photos', urls: urls.slice(0, 10), title };
-      }
-
-      // NEVER return poster photo if pin explicitly declares itself a video
-      if (pin.is_video || pin.is_playable) {
-        const embedSrc = pin.embed?.src;
-        if (embedSrc && /\.mp4/i.test(embedSrc)) {
-          return { success: true, type: 'video', url: embedSrc, title };
+        // Carousel photos
+        if (Array.isArray(pin.carousel_data?.carousel_slots) && pin.carousel_data.carousel_slots.length > 0) {
+          const urls = pin.carousel_data.carousel_slots
+            .map(s => s.images?.orig?.url || s.images?.['736x']?.url || s.images?.['564x']?.url)
+            .filter(Boolean);
+          if (urls.length === 1) return { success: true, type: 'photo', url: urls[0], title };
+          if (urls.length > 1) return { success: true, type: 'photos', urls: urls.slice(0, 10), title };
         }
-        return null;
-      }
 
-      const origImg = pin.images?.orig?.url || pin.images?.['736x']?.url || pin.images?.['564x']?.url;
-      if (origImg) {
-        return { success: true, type: 'photo', url: origImg, title };
+        if (pin.is_video || pin.is_playable) {
+          const embedSrc = pin.embed?.src;
+          if (embedSrc && /\.mp4/i.test(embedSrc)) {
+            return { success: true, type: 'video', url: embedSrc, title };
+          }
+        } else {
+          const origImg = pin.images?.orig?.url || pin.images?.['736x']?.url || pin.images?.['564x']?.url;
+          if (origImg) {
+            return { success: true, type: 'photo', url: origImg, title };
+          }
+        }
+      } else {
+        tracker?.record('pin-resource', { message: 'PinResource JSON returned empty' });
       }
+    } catch (err) {
+      tracker?.record('pin-resource', err);
     }
   }
 
@@ -605,14 +828,23 @@ async function downloadPinterest(url) {
       if (origImg && origImg[0]) {
         return { success: true, type: 'photo', url: origImg[0], title: 'Pinterest Image' };
       }
-    } catch (_) {}
+      tracker?.record('pin-html', { message: 'No media found in Pinterest HTML' });
+    } catch (err) {
+      tracker?.record('pin-html', err);
+    }
   }
+
+  // Strategy 3: Siputzx SaveFrom fallback (verified 200 OK for Pinterest)
+  const sf = await fetchViaSiputzxSavefrom(resolvedUrl, tracker, 'Pinterest Media');
+  if (sf) return sf;
+
   return null;
 }
 
-async function downloadFacebook(url) {
+async function downloadFacebook(url, tracker = null) {
   const photoRegex = /facebook\.com\/(?:photo(?:\.php)?|[^/]+\/photos|share\/p)\b|[?&]fbid=\d+/i;
   const videoRegex = /(?:facebook\.com|fb\.watch)\/(?:watch|reel|videos|share\/[vr]|[^/]+\/videos)\b|[?&]v=\d+/i;
+  const fbCookie = (process.env.FB_COOKIE || process.env.FACEBOOK_COOKIE || '').trim();
 
   const headerVariants = [
     {
@@ -622,12 +854,14 @@ async function downloadFacebook(url) {
       'Sec-Fetch-Mode': 'navigate',
       'Sec-Fetch-Site': 'none',
       'Sec-Fetch-User': '?1',
-      'Upgrade-Insecure-Requests': '1'
+      'Upgrade-Insecure-Requests': '1',
+      ...(fbCookie ? { Cookie: fbCookie } : {})
     },
     {
       'User-Agent': CRAWLER_UA,
       Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-      'Accept-Language': 'en-US,en;q=0.9'
+      'Accept-Language': 'en-US,en;q=0.9',
+      ...(fbCookie ? { Cookie: fbCookie } : {})
     }
   ];
 
@@ -637,11 +871,20 @@ async function downloadFacebook(url) {
 
   for (const hdrs of headerVariants) {
     try {
-      const res = await http.get(url, { headers: hdrs, timeout: 15000 });
+      const res = await http.get(url, { headers: hdrs, timeout: 13000 });
       const html = String(res.data || '');
       lastHtml = html;
       const finalUrl = res.request?.res?.responseUrl || url;
       resolvedForMbasic = finalUrl;
+
+      if (detectMetaAuthExpired(res.status, `${finalUrl} ${html.slice(0, 2500)}`)) {
+        tracker?.record('fb-html', {
+          status: res.status === 200 ? 401 : res.status,
+          message: 'Facebook login/cookie required',
+          bodySnippet: finalUrl,
+          authExpired: true
+        });
+      }
 
       const isPhotoLink = (photoRegex.test(url) || photoRegex.test(finalUrl)) && !videoRegex.test(finalUrl);
       const isVideoLink = videoRegex.test(url) || videoRegex.test(finalUrl);
@@ -660,7 +903,8 @@ async function downloadFacebook(url) {
             type: 'photo',
             url: photoUrl,
             title: extractMetaTag(html, 'og:title') || 'Facebook Photo',
-            requiresBufferUpload: true
+            requiresBufferUpload: true,
+            headers: fbCookie ? { Cookie: fbCookie } : undefined
           };
         }
       }
@@ -717,6 +961,7 @@ async function downloadFacebook(url) {
         /^video/i.test(extractMetaTag(html, 'og:type'));
       if (hasVideoMarkers) {
         knownVideoLink = true;
+        tracker?.record('fb-html', { status: res.status, message: 'Video page parsed but stream URL missing' });
         continue;
       }
 
@@ -731,7 +976,10 @@ async function downloadFacebook(url) {
           requiresBufferUpload: true
         };
       }
-    } catch (_) {}
+      tracker?.record('fb-html', { status: res.status, message: 'No extractable Facebook media in HTML' });
+    } catch (err) {
+      tracker?.record('fb-html', err);
+    }
   }
 
   // Strategy 3: mbasic.facebook.com redirect link for video URLs
@@ -742,11 +990,21 @@ async function downloadFacebook(url) {
     const mbRes = await http.get(mbasicUrl, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
-        Accept: 'text/html,application/xhtml+xml'
+        Accept: 'text/html,application/xhtml+xml',
+        ...(fbCookie ? { Cookie: fbCookie } : {})
       },
-      timeout: 12000
+      timeout: 11000
     });
     const mbHtml = String(mbRes.data || '');
+    const mbFinalUrl = mbRes.request?.res?.responseUrl || mbasicUrl;
+    if (detectMetaAuthExpired(mbRes.status, `${mbFinalUrl} ${mbHtml.slice(0, 2000)}`)) {
+      tracker?.record('fb-mbasic', {
+        status: mbRes.status === 200 ? 401 : mbRes.status,
+        message: 'Facebook mbasic login required',
+        bodySnippet: mbFinalUrl,
+        authExpired: true
+      });
+    }
     const redir = mbHtml.match(/\/video_redirect\/\?src=([^"'&]+)/i);
     if (redir && redir[1]) {
       const vidUrl = decodeURIComponent(decodeHtmlAttr(redir[1]));
@@ -754,12 +1012,15 @@ async function downloadFacebook(url) {
         return { success: true, type: 'video', url: vidUrl, title: 'Facebook Video', requiresBufferUpload: true };
       }
     }
-  } catch (_) {}
+    tracker?.record('fb-mbasic', { status: mbRes.status, message: 'No video_redirect in mbasic HTML' });
+  } catch (err) {
+    tracker?.record('fb-mbasic', err);
+  }
 
   // Strategy 4: Facebook plugins/video.php embed fallback
   try {
     const plug = await http.get(`https://www.facebook.com/plugins/video.php?href=${encodeURIComponent(resolvedForMbasic)}`, {
-      headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html' },
+      headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html', ...(fbCookie ? { Cookie: fbCookie } : {}) },
       timeout: 10000
     });
     const pHtml = String(plug.data || '');
@@ -769,9 +1030,38 @@ async function downloadFacebook(url) {
     if (pVid && /^https?:\/\//i.test(pVid)) {
       return { success: true, type: 'video', url: pVid, title: 'Facebook Video', requiresBufferUpload: true };
     }
-  } catch (_) {}
+    tracker?.record('fb-plugin', { status: plug.status, message: 'No playable URL in video.php embed' });
+  } catch (err) {
+    tracker?.record('fb-plugin', err);
+  }
 
-  // Strategy 5: Public Facebook downloader API fallbacks (reliable when Meta blocks datacenter IPs)
+  // Strategy 5: Siputzx SaveFrom fallback (verified 200 OK for Facebook)
+  const sf = await fetchViaSiputzxSavefrom(url, tracker, 'Facebook Video');
+  if (sf) return sf;
+
+  // Strategy 6: DavidCyril API (supports optional API key env var)
+  try {
+    const key = (process.env.DAVIDCYRIL_API_KEY || process.env.DOWNLOADER_API_KEY || '').trim();
+    const keyParam = key ? `&apikey=${encodeURIComponent(key)}` : '';
+    const dcRes = await http.get(`https://apis.davidcyriltech.my.id/facebook?url=${encodeURIComponent(url)}${keyParam}`, { timeout: 9000 });
+    const dls = dcRes.data?.result?.downloads;
+    const vidUrl = dls?.hd?.url || dls?.sd?.url;
+    if (dcRes.data?.success && vidUrl && /^https?:\/\//i.test(vidUrl)) {
+      return {
+        success: true,
+        type: 'video',
+        url: vidUrl,
+        fallbackUrls: [dls?.sd?.url].filter(u => u && u !== vidUrl),
+        title: dcRes.data?.result?.title || 'Facebook Video',
+        requiresBufferUpload: true
+      };
+    }
+    tracker?.record('davidcyril-fb', { status: dcRes.status, message: dcRes.data?.message || 'Empty response', bodySnippet: dcRes.data });
+  } catch (err) {
+    tracker?.record('davidcyril-fb', err);
+  }
+
+  // Strategy 7: Legacy Siputzx Facebook route
   try {
     const fbRes = await http.get(`https://api.siputzx.my.id/api/d/facebook?url=${encodeURIComponent(url)}`, { timeout: 9000 });
     const list = fbRes.data?.data?.downloads;
@@ -788,23 +1078,10 @@ async function downloadFacebook(url) {
         };
       }
     }
-  } catch (_) {}
-
-  try {
-    const dcRes = await http.get(`https://apis.davidcyriltech.my.id/facebook?url=${encodeURIComponent(url)}`, { timeout: 9000 });
-    const dls = dcRes.data?.result?.downloads;
-    const vidUrl = dls?.hd?.url || dls?.sd?.url;
-    if (dcRes.data?.success && vidUrl && /^https?:\/\//i.test(vidUrl)) {
-      return {
-        success: true,
-        type: 'video',
-        url: vidUrl,
-        fallbackUrls: [dls?.sd?.url].filter(u => u && u !== vidUrl),
-        title: dcRes.data?.result?.title || 'Facebook Video',
-        requiresBufferUpload: true
-      };
-    }
-  } catch (_) {}
+    tracker?.record('siputzx-fb', { status: fbRes.status, message: 'No Facebook downloads', bodySnippet: fbRes.data });
+  } catch (err) {
+    tracker?.record('siputzx-fb', err);
+  }
 
   if (knownVideoLink || /"is_video":true/i.test(lastHtml)) {
     return null;
@@ -812,20 +1089,39 @@ async function downloadFacebook(url) {
   return null;
 }
 
-async function downloadInstagram(url) {
+async function downloadInstagram(url, tracker = null) {
   let resolvedUrl = url;
+  const igCookie = (process.env.IG_COOKIE || process.env.INSTAGRAM_COOKIE || '').trim();
+  const igCsrf = (igCookie.match(/(?:^|;\s*)csrftoken=([^;]+)/i) || [])[1] || '';
+
   if (/instagram\.com\/share\//i.test(url)) {
     try {
-      const headRes = await http.get(url, { headers: { 'User-Agent': BROWSER_UA } });
+      const headRes = await http.get(url, {
+        headers: { 'User-Agent': BROWSER_UA, ...(igCookie ? { Cookie: igCookie } : {}) },
+        timeout: 9000
+      });
       if (headRes.request?.res?.responseUrl) {
         resolvedUrl = headRes.request.res.responseUrl;
+        if (/\/accounts\/login/i.test(resolvedUrl)) {
+          tracker?.record('ig-share-redirect', {
+            status: 401,
+            message: 'Instagram redirected share link to login',
+            bodySnippet: resolvedUrl,
+            authExpired: true
+          });
+        }
       }
-    } catch (_) {}
+    } catch (err) {
+      tracker?.record('ig-share-redirect', err);
+    }
   }
 
   const isReelLink = /instagram\.com\/(?:reel|reels|tv)\//i.test(resolvedUrl);
   const scMatch = resolvedUrl.match(/instagram\.com\/(?:[A-Za-z0-9_.]+\/)?(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/i);
   const shortcode = scMatch ? scMatch[1] : null;
+  if (!shortcode) {
+    tracker?.record('ig-parse', { status: 400, message: 'Shortcode Instagram tidak ditemukan di URL', bodySnippet: resolvedUrl });
+  }
 
   const igPageHeaders = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -835,7 +1131,9 @@ async function downloadInstagram(url) {
     'Sec-Fetch-Mode': 'navigate',
     'Sec-Fetch-Site': 'none',
     'Sec-Fetch-User': '?1',
-    'Upgrade-Insecure-Requests': '1'
+    'Upgrade-Insecure-Requests': '1',
+    ...(igCookie ? { Cookie: igCookie } : {}),
+    ...(igCsrf ? { 'X-CSRFToken': igCsrf } : {})
   };
 
   // Strategy 1: Modern Instagram web HTML RelayPrefetchedStreamCache (xig_polaris_media)
@@ -843,6 +1141,15 @@ async function downloadInstagram(url) {
     try {
       const pageRes = await http.get(`https://www.instagram.com/p/${shortcode}/`, { headers: igPageHeaders, timeout: 10000 });
       const html = String(pageRes.data || '');
+      const finalUrl = pageRes.request?.res?.responseUrl || '';
+      if (detectMetaAuthExpired(pageRes.status, `${finalUrl} ${html.slice(0, 2000)}`)) {
+        tracker?.record('ig-web-html', {
+          status: pageRes.status === 200 ? 401 : pageRes.status,
+          message: 'Instagram login required / cookie expired',
+          bodySnippet: finalUrl || html.slice(0, 160),
+          authExpired: true
+        });
+      }
       const blocks = [...html.matchAll(/<script[^>]+type=["']application\/json["'][^>]*>([\s\S]*?)<\/script>/gi)];
       for (const b of blocks) {
         const content = b[1] || '';
@@ -881,17 +1188,29 @@ async function downloadInstagram(url) {
           }
         } catch (_) {}
       }
-    } catch (_) {}
+      tracker?.record('ig-web-html', { status: pageRes.status, message: 'No polaris media payload in HTML' });
+    } catch (err) {
+      tracker?.record('ig-web-html', err);
+    }
   }
 
   // Strategy 2: Embed page HTML (supports single photo, video/reel, and carousel slides)
   if (shortcode) {
     try {
       const res = await http.get(`https://www.instagram.com/p/${shortcode}/embed/captioned/`, {
-        headers: { 'User-Agent': BROWSER_UA, 'Accept-Language': 'en-US,en;q=0.9' },
+        headers: { 'User-Agent': BROWSER_UA, 'Accept-Language': 'en-US,en;q=0.9', ...(igCookie ? { Cookie: igCookie } : {}) },
         timeout: 9000
       });
       const html = String(res.data || '');
+      const finalUrl = res.request?.res?.responseUrl || '';
+      if (detectMetaAuthExpired(res.status, `${finalUrl} ${html.slice(0, 2000)}`)) {
+        tracker?.record('ig-embed', {
+          status: res.status === 200 ? 401 : res.status,
+          message: 'Instagram embed gated / login required',
+          bodySnippet: finalUrl || html.slice(0, 160),
+          authExpired: true
+        });
+      }
 
       const sidecarItems = [];
       const sidecarBlock = html.match(/"edge_sidecar_to_children":\{"edges":\[([\s\S]*?)\]\}/);
@@ -944,16 +1263,18 @@ async function downloadInstagram(url) {
           };
         }
       }
-    } catch (_) {}
+      tracker?.record('ig-embed', { status: res.status, message: 'No video_url/display_url in embed' });
+    } catch (err) {
+      tracker?.record('ig-embed', err);
+    }
   }
 
   // Strategy 3: Embed Fixer / Crawler OG tags
   const probeTargets = [
-    { url: resolvedUrl, ua: CRAWLER_UA },
-    { url: resolvedUrl, ua: 'TelegramBot (like TwitterBot)' },
+    { name: 'ig-og', url: resolvedUrl, ua: CRAWLER_UA },
     ...(shortcode ? [
-      { url: `https://www.uuinstagram.com/p/${shortcode}/`, ua: 'TelegramBot (like TwitterBot)' },
-      { url: `https://d.ddinstagram.com/p/${shortcode}/`, ua: 'TelegramBot (like TwitterBot)' }
+      { name: 'uuinstagram', url: `https://www.uuinstagram.com/p/${shortcode}/`, ua: 'TelegramBot (like TwitterBot)' },
+      { name: 'ddinstagram', url: `https://d.ddinstagram.com/p/${shortcode}/`, ua: 'TelegramBot (like TwitterBot)' }
     ] : [])
   ];
   for (const t of probeTargets) {
@@ -970,10 +1291,13 @@ async function downloadInstagram(url) {
           return { success: true, type: 'photo', url: ogImg, title: 'Instagram Photo', requiresBufferUpload: true };
         }
       }
-    } catch (_) {}
+      tracker?.record(t.name, { status: res.status, message: 'No OG media tag' });
+    } catch (err) {
+      tracker?.record(t.name, err);
+    }
   }
 
-  // Strategy 4: Instagram GraphQL unauthenticated query fallback
+  // Strategy 4: Instagram GraphQL query fallback (uses IG_COOKIE if configured)
   if (shortcode) {
     try {
       const gqlParams = new URLSearchParams({
@@ -985,7 +1309,9 @@ async function downloadInstagram(url) {
           'User-Agent': igPageHeaders['User-Agent'],
           'Content-Type': 'application/x-www-form-urlencoded',
           'X-IG-App-ID': '936619743392459',
-          Referer: `https://www.instagram.com/p/${shortcode}/`
+          Referer: `https://www.instagram.com/p/${shortcode}/`,
+          ...(igCookie ? { Cookie: igCookie } : {}),
+          ...(igCsrf ? { 'X-CSRFToken': igCsrf } : {})
         },
         timeout: 8000
       });
@@ -1020,35 +1346,26 @@ async function downloadInstagram(url) {
           return { success: true, type: 'photo', url: m.display_url, title, requiresBufferUpload: true };
         }
       }
-    } catch (_) {}
+      tracker?.record('ig-graphql', {
+        status: gqlRes.status,
+        message: 'GraphQL returned empty xdt_shortcode_media',
+        bodySnippet: gqlRes.data,
+        authExpired: detectMetaAuthExpired(gqlRes.status, serializeBodySnippet(gqlRes.data))
+      });
+    } catch (err) {
+      tracker?.record('ig-graphql', err);
+    }
   }
 
-  // Strategy 5: Public Instagram downloader API fallbacks (for datacenter IPs)
-  try {
-    const igRes = await http.get(`https://api.siputzx.my.id/api/d/igram?url=${encodeURIComponent(resolvedUrl)}`, { timeout: 10000 });
-    const mediaArr = igRes.data?.data?.media;
-    if (igRes.data?.status && Array.isArray(mediaArr) && mediaArr.length > 0) {
-      const items = mediaArr.map(m => {
-        const mUrl = m?.url || m?.download_url;
-        if (!mUrl || !/^https?:\/\//i.test(mUrl)) return null;
-        const isVid = String(m?.type || '').toLowerCase() === 'video' || /\.mp4(?:\?|$)/i.test(mUrl) || isReelLink;
-        return { type: isVid ? 'video' : 'photo', url: mUrl };
-      }).filter(Boolean);
-      const title = (igRes.data?.data?.title || 'Instagram Media').slice(0, 140);
-      if (items.length === 1) {
-        return { success: true, type: items[0].type, url: items[0].url, title, requiresBufferUpload: true };
-      }
-      if (items.length > 1) {
-        if (items.every(i => i.type === 'photo')) {
-          return { success: true, type: 'photos', urls: items.map(i => i.url).slice(0, 10), title, requiresBufferUpload: true };
-        }
-        return { success: true, type: 'mixed', items: items.slice(0, 10), title, requiresBufferUpload: true };
-      }
-    }
-  } catch (_) {}
+  // Strategy 5: Siputzx SaveFrom fallback (replaces timed-out igram route)
+  const sf = await fetchViaSiputzxSavefrom(resolvedUrl, tracker, 'Instagram Media');
+  if (sf) return sf;
 
+  // Strategy 6: DavidCyril API (supports optional API key env var)
   try {
-    const dcIg = await http.get(`https://apis.davidcyriltech.my.id/instagram?url=${encodeURIComponent(resolvedUrl)}`, { timeout: 9000 });
+    const key = (process.env.DAVIDCYRIL_API_KEY || process.env.DOWNLOADER_API_KEY || '').trim();
+    const keyParam = key ? `&apikey=${encodeURIComponent(key)}` : '';
+    const dcIg = await http.get(`https://apis.davidcyriltech.my.id/instagram?url=${encodeURIComponent(resolvedUrl)}${keyParam}`, { timeout: 9000 });
     const dlList = Array.isArray(dcIg.data?.result) ? dcIg.data.result : (dcIg.data?.result?.downloadUrl ? [{ url: dcIg.data.result.downloadUrl, type: dcIg.data.result.type }] : []);
     if (dcIg.data?.success && dlList.length > 0) {
       const items = dlList.map(m => {
@@ -1067,15 +1384,19 @@ async function downloadInstagram(url) {
         return { success: true, type: 'mixed', items: items.slice(0, 10), title: 'Instagram Media', requiresBufferUpload: true };
       }
     }
-  } catch (_) {}
+    tracker?.record('davidcyril-ig', { status: dcIg.status, message: dcIg.data?.message || 'Empty response', bodySnippet: dcIg.data });
+  } catch (err) {
+    tracker?.record('davidcyril-ig', err);
+  }
 
   return null;
 }
 
-async function downloadThreads(url) {
+async function downloadThreads(url, tracker = null) {
   const normalized = String(url || '').replace(/threads\.net/i, 'threads.com');
   const match = normalized.match(/\/@([^/]+)\/post\/([^/?#]+)/);
   const mediaUrl = match ? `https://www.threads.com/@${match[1]}/post/${match[2]}/media` : normalized;
+  const igCookie = (process.env.IG_COOKIE || process.env.INSTAGRAM_COOKIE || '').trim();
 
   // Strategy 1: Threads /media RelayPrefetchedStreamCache JSON
   try {
@@ -1086,11 +1407,15 @@ async function downloadThreads(url) {
         'Accept-Language': 'en-US,en;q=0.9',
         'Sec-Fetch-Dest': 'document',
         'Sec-Fetch-Mode': 'navigate',
-        'Sec-Fetch-Site': 'none'
+        'Sec-Fetch-Site': 'none',
+        ...(igCookie ? { Cookie: igCookie } : {})
       },
       timeout: 9000
     });
     const html = String(res.data || '');
+    if (detectMetaAuthExpired(res.status, html.slice(0, 2000))) {
+      tracker?.record('threads-media', { status: res.status === 200 ? 401 : res.status, message: 'Threads login required', authExpired: true });
+    }
     const blocks = [...html.matchAll(/<script[^>]+type=["']application\/json["'][^>]*>([\s\S]*?)<\/script>/gi)];
     let pk = '';
     let tId = '';
@@ -1143,14 +1468,18 @@ async function downloadThreads(url) {
     if (vidFallback && vidFallback[1]) {
       return { success: true, type: 'video', url: unescapeJsonUrl(vidFallback[1]), title: 'Threads Video', requiresBufferUpload: true };
     }
-  } catch (_) {}
+    tracker?.record('threads-media', { status: res.status, message: 'No Threads media found in /media HTML' });
+  } catch (err) {
+    tracker?.record('threads-media', err);
+  }
 
   for (const ua of [CRAWLER_UA, BROWSER_UA]) {
     try {
       const res = await http.get(normalized, {
         headers: {
           'User-Agent': ua,
-          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          ...(igCookie ? { Cookie: igCookie } : {})
         },
         timeout: 8000
       });
@@ -1167,12 +1496,19 @@ async function downloadThreads(url) {
       if (ogImg && !ogImg.includes('rsrc.php')) {
         return { success: true, type: 'photo', url: ogImg, title: extractMetaTag(html, 'og:title') || 'Threads Photo', requiresBufferUpload: true };
       }
-    } catch (_) {}
+      tracker?.record('threads-html', { status: res.status, message: 'No Threads OG media found' });
+    } catch (err) {
+      tracker?.record('threads-html', err);
+    }
   }
+
+  const sf = await fetchViaSiputzxSavefrom(normalized, tracker, 'Threads Media');
+  if (sf) return sf;
+
   return null;
 }
 
-async function downloadCapCut(url) {
+async function downloadCapCut(url, tracker = null) {
   try {
     const res = await http.get(url, { headers: { 'User-Agent': BROWSER_UA }, timeout: 10000 });
     const finalUrl = res.request?.res?.responseUrl || url;
@@ -1199,7 +1535,10 @@ async function downloadCapCut(url) {
             requiresBufferUpload: true
           };
         }
-      } catch (_) {}
+        tracker?.record('capcut-api', { status: apiRes.status, message: 'CapCut detail API returned no playable video' });
+      } catch (err) {
+        tracker?.record('capcut-api', err);
+      }
     }
 
     const ogVid = extractMetaTag(html, 'og:video') || extractMetaTag(html, 'og:video:secure_url');
@@ -1213,15 +1552,46 @@ async function downloadCapCut(url) {
     if (vidMatches[0]) {
       return { success: true, type: 'video', url: vidMatches[0], title: extractMetaTag(html, 'og:title') || 'CapCut Template', requiresBufferUpload: true };
     }
-  } catch (_) {}
+    tracker?.record('capcut-html', { status: res.status, message: 'No CapCut template video found in HTML' });
+  } catch (err) {
+    tracker?.record('capcut-html', err);
+  }
+
+  const sf = await fetchViaSiputzxSavefrom(url, tracker, 'CapCut Template');
+  if (sf) return sf;
+
   return null;
 }
 
-async function downloadSpotifyOrAppleMusic(platform, url) {
+async function downloadSpotifyOrAppleMusic(platform, url, tracker = null) {
   let searchQuery = '';
   let trackTitle = platform === 'spotify' ? 'Spotify Audio' : 'Apple Music Audio';
 
   if (platform === 'spotify') {
+    // Primary Spotify API check: Siputzx Spotify downloader
+    try {
+      const spRes = await http.get(`https://api.siputzx.my.id/api/d/spotify?url=${encodeURIComponent(url)}`, { timeout: 10000 });
+      const d = spRes.data?.data;
+      const dlUrl = d?.download || d?.url || d?.audio;
+      if (spRes.data?.status && dlUrl && /^https?:\/\//i.test(dlUrl)) {
+        return {
+          success: true,
+          type: 'audio',
+          url: dlUrl,
+          title: d?.title || 'Spotify Audio',
+          artist: d?.artis || d?.artist || '',
+          requiresBufferUpload: true
+        };
+      }
+      if (d?.title) {
+        trackTitle = d.artis ? `${d.title} - ${d.artis}` : d.title;
+        searchQuery = trackTitle;
+      }
+      tracker?.record('siputzx-spotify', { status: spRes.status, message: 'Spotify API returned no direct download URL', bodySnippet: spRes.data });
+    } catch (err) {
+      tracker?.record('siputzx-spotify', err);
+    }
+
     try {
       const [oembedRes, pageRes] = await Promise.allSettled([
         http.get(`https://open.spotify.com/oembed?url=${encodeURIComponent(url)}`, { timeout: 8000 }),
@@ -1230,6 +1600,8 @@ async function downloadSpotifyOrAppleMusic(platform, url) {
       if (oembedRes.status === 'fulfilled' && oembedRes.value.data?.title) {
         trackTitle = oembedRes.value.data.title;
         searchQuery = oembedRes.value.data.title;
+      } else if (oembedRes.status === 'rejected') {
+        tracker?.record('spotify-oembed', oembedRes.reason);
       }
       if (pageRes.status === 'fulfilled') {
         const html = String(pageRes.value.data || '');
@@ -1240,7 +1612,9 @@ async function downloadSpotifyOrAppleMusic(platform, url) {
           searchQuery = cleaned;
         }
       }
-    } catch (_) {}
+    } catch (err) {
+      tracker?.record('spotify-meta', err);
+    }
   } else {
     try {
       const trackId = url.match(/[?&]i=(\d+)/)?.[1] || url.match(/\/(\d+)(?:\?|$)/)?.[1];
@@ -1252,7 +1626,9 @@ async function downloadSpotifyOrAppleMusic(platform, url) {
           searchQuery = trackTitle;
         }
       }
-    } catch (_) {}
+    } catch (err) {
+      tracker?.record('itunes-lookup', err);
+    }
     if (!searchQuery) {
       try {
         const page = await http.get(url, { headers: { 'User-Agent': CRAWLER_UA }, timeout: 8000 });
@@ -1262,11 +1638,16 @@ async function downloadSpotifyOrAppleMusic(platform, url) {
           trackTitle = decodeHtmlAttr(rawTitle);
           searchQuery = trackTitle;
         }
-      } catch (_) {}
+      } catch (err) {
+        tracker?.record('applemusic-html', err);
+      }
     }
   }
 
-  if (!searchQuery) return null;
+  if (!searchQuery) {
+    tracker?.record(`${platform}-meta`, { status: 404, message: 'Gagal membaca judul lagu dari link' });
+    return null;
+  }
   const videoIds = await searchYouTubeVideoIds(`${searchQuery} official audio`);
   for (const vid of videoIds.slice(0, 2)) {
     const ytAudio = await fetchYouTubeDirect(vid, true);
@@ -1274,7 +1655,10 @@ async function downloadSpotifyOrAppleMusic(platform, url) {
       return { ...ytAudio, title: trackTitle };
     }
   }
-  const fullSong = await downloadSongByTitle(searchQuery).catch(() => null);
+  const fullSong = await downloadSongByTitle(searchQuery).catch((err) => {
+    tracker?.record(`${platform}-songsearch`, err);
+    return null;
+  });
   if (fullSong && fullSong.success) {
     return {
       ...fullSong,
@@ -1294,11 +1678,14 @@ async function downloadSpotifyOrAppleMusic(platform, url) {
         requiresBufferUpload: true
       };
     }
-  } catch (_) {}
+    tracker?.record('itunes-preview', { status: itunes.status, message: 'No iTunes preview found' });
+  } catch (err) {
+    tracker?.record('itunes-preview', err);
+  }
   return null;
 }
 
-async function downloadViaCustomApi(platform, url) {
+async function downloadViaCustomApi(platform, url, tracker = null) {
   const apiKey = process.env.DOWNLOADER_API_KEY;
   const cobaltUrl = process.env.COBALT_API_URL;
   if (cobaltUrl) {
@@ -1321,9 +1708,63 @@ async function downloadViaCustomApi(platform, url) {
           title: d.filename || `${platform.toUpperCase()} Download`
         };
       }
-    } catch (_) {}
+      tracker?.record('cobalt', { status: res.status, message: d?.error?.code || 'No Cobalt media URL', bodySnippet: d });
+    } catch (err) {
+      tracker?.record('cobalt', err);
+    }
   }
   return null;
+}
+
+async function downloadYouTubeMedia(url, tracker = null) {
+  const vid = extractYouTubeId(url);
+  if (!vid) {
+    tracker?.record('yt-parse', { status: 400, message: 'ID video YouTube tidak valid' });
+    return null;
+  }
+
+  const direct = await fetchYouTubeDirect(vid, false);
+  if (direct) return direct;
+  tracker?.record('yt-innertube', { status: 403, message: 'YouTube player client blocked/unavailable' });
+
+  // Verified 2026 endpoint (supports optional DAVIDCYRIL_API_KEY)
+  try {
+    const key = (process.env.DAVIDCYRIL_API_KEY || process.env.DOWNLOADER_API_KEY || '').trim();
+    const keyParam = key ? `&apikey=${encodeURIComponent(key)}` : '';
+    const dcRes = await http.get(`https://apis.davidcyriltech.my.id/download/ytmp4?url=${encodeURIComponent(url)}${keyParam}`, { timeout: 12000 });
+    const dUrl = dcRes.data?.result?.download_url || dcRes.data?.result?.url;
+    if (dcRes.data?.success && dUrl && /^https?:\/\//i.test(dUrl)) {
+      return {
+        success: true,
+        type: 'video',
+        url: dUrl,
+        title: dcRes.data?.result?.title || 'YouTube Video',
+        requiresBufferUpload: true
+      };
+    }
+    tracker?.record('davidcyril-ytmp4', { status: dcRes.status, message: dcRes.data?.message || 'Empty YouTube download URL', bodySnippet: dcRes.data });
+  } catch (err) {
+    tracker?.record('davidcyril-ytmp4', err);
+  }
+
+  // Verified Siputzx SaveFrom fallback (filters out isConverterUI & returns real CDN MP4 links)
+  const sf = await fetchViaSiputzxSavefrom(url, tracker, 'YouTube Video');
+  if (sf) return sf;
+
+  const nt = await fetchYouTubeVideoViaNotube(vid);
+  if (nt) return nt;
+  tracker?.record('yt-notube', { status: 503, message: 'NoTube fallback failed or timed out' });
+
+  return null;
+}
+
+function makeMediaDownloadError(message, extra = {}) {
+  const err = new Error(message);
+  if (extra.httpStatus) err.httpStatus = extra.httpStatus;
+  if (extra.code) err.code = extra.code;
+  if (extra.bodySnippet) err.bodySnippet = extra.bodySnippet;
+  if (extra.authExpired) err.authExpired = true;
+  return err;
 }
 
 async function downloadUrlWithMeta(mediaUrl, extraHeaders = {}, maxBytes = 47 * 1024 * 1024) {
@@ -1344,7 +1785,12 @@ async function downloadUrlWithMeta(mediaUrl, extraHeaders = {}, maxBytes = 47 * 
       });
       const contentType = String(first.headers?.['content-type'] || '').toLowerCase();
       if (contentType.includes('text/html')) {
-        throw new Error('Source returned HTML instead of media');
+        const snippet = serializeBodySnippet(first.data);
+        throw makeMediaDownloadError('Source returned HTML instead of media', {
+          httpStatus: first.status,
+          bodySnippet: snippet,
+          authExpired: detectMetaAuthExpired(first.status, snippet)
+        });
       }
       const firstBuf = Buffer.from(first.data);
       if (first.status === 200) {
@@ -1353,7 +1799,7 @@ async function downloadUrlWithMeta(mediaUrl, extraHeaders = {}, maxBytes = 47 * 
       const rangeHeader = String(first.headers?.['content-range'] || '');
       const total = Number(rangeHeader.split('/')[1] || 0);
       if (total > maxBytes) {
-        throw new Error('Media exceeds Telegram size limit');
+        throw makeMediaDownloadError('Ukuran file melebihi batas Telegram (48MB)', { httpStatus: 413 });
       }
       if (total > firstBuf.length) {
         const ranges = [];
@@ -1379,25 +1825,57 @@ async function downloadUrlWithMeta(mediaUrl, extraHeaders = {}, maxBytes = 47 * 
       }
       return { buffer: firstBuf, contentType };
     } catch (err) {
-      if (err.message === 'Media exceeds Telegram size limit' || err.message === 'Source returned HTML instead of media') {
+      if (err.httpStatus === 413 || err.httpStatus === 401 || err.httpStatus === 403 || err.message.includes('HTML') || err.message.includes('batas Telegram')) {
         throw err;
+      }
+      if (err.response?.status === 403 || err.response?.status === 401) {
+        const snippet = serializeBodySnippet(err.response.data);
+        throw makeMediaDownloadError(`HTTP ${err.response.status} saat mengunduh video`, {
+          httpStatus: err.response.status,
+          bodySnippet: snippet,
+          authExpired: detectMetaAuthExpired(err.response.status, `${mediaUrl} ${snippet}`)
+        });
       }
     }
   }
 
-  const res = await axios.get(mediaUrl, {
-    responseType: 'arraybuffer',
-    timeout: 45000,
-    maxContentLength: maxBytes,
-    maxBodyLength: maxBytes,
-    headers: baseHeaders
-  });
-  const contentType = String(res.headers?.['content-type'] || '').toLowerCase();
-  const buffer = Buffer.from(res.data);
-  if (contentType.includes('text/html')) {
-    throw new Error('Source returned HTML instead of media');
+  try {
+    const res = await axios.get(mediaUrl, {
+      responseType: 'arraybuffer',
+      timeout: 45000,
+      maxContentLength: maxBytes,
+      maxBodyLength: maxBytes,
+      headers: baseHeaders
+    });
+    const contentType = String(res.headers?.['content-type'] || '').toLowerCase();
+    const buffer = Buffer.from(res.data);
+    if (contentType.includes('text/html') || contentType.includes('application/json')) {
+      const snippet = serializeBodySnippet(buffer);
+      throw makeMediaDownloadError(`Source returned ${contentType} instead of media`, {
+        httpStatus: res.status,
+        bodySnippet: snippet,
+        authExpired: detectMetaAuthExpired(res.status, `${mediaUrl} ${snippet}`)
+      });
+    }
+    if (buffer.length < 512) {
+      throw makeMediaDownloadError('File media kosong/korup dari server sumber', { httpStatus: res.status });
+    }
+    return { buffer, contentType };
+  } catch (err) {
+    if (err.httpStatus || err.authExpired) throw err;
+    const status = err.response?.status || null;
+    const bodySnippet = serializeBodySnippet(err.response?.data);
+    const isTooBig = err.code === 'ERR_FR_MAX_BODY_LENGTH_EXCEEDED' || /maxContentLength/i.test(String(err.message || ''));
+    const msg = isTooBig
+      ? 'Ukuran file melebihi batas Telegram (48MB)'
+      : (status ? `HTTP ${status} saat mengunduh file media` : (err.message || 'Gagal mengunduh file media'));
+    throw makeMediaDownloadError(msg, {
+      httpStatus: isTooBig ? 413 : status,
+      code: err.code || '',
+      bodySnippet,
+      authExpired: detectMetaAuthExpired(status, `${mediaUrl} ${bodySnippet}`)
+    });
   }
-  return { buffer, contentType };
 }
 
 async function downloadUrlAsBuffer(mediaUrl, extraHeaders = {}, maxBytes = 47 * 1024 * 1024) {
@@ -1407,60 +1885,61 @@ async function downloadUrlAsBuffer(mediaUrl, extraHeaders = {}, maxBytes = 47 * 
 
 async function downloadMedia(platform, rawUrl) {
   const url = normalizeUrl(rawUrl);
-  if (!url) return { success: false };
+  const tracker = createAttemptTracker(platform);
+  if (!url) {
+    tracker.record(platform, { status: 400, message: 'URL kosong atau tidak valid' });
+    return tracker.buildFailure('URL kosong atau tidak valid');
+  }
 
-  const custom = await downloadViaCustomApi(platform, url);
+  const custom = await downloadViaCustomApi(platform, url, tracker);
   if (custom) return custom;
 
   if (platform === 'tiktok') {
-    const res = await downloadTikTok(url);
+    const res = await downloadTikTok(url, tracker);
     if (res) return res;
   }
 
   if (platform === 'youtube') {
-    const vid = extractYouTubeId(url);
-    const res = await fetchYouTubeDirect(vid, false);
+    const res = await downloadYouTubeMedia(url, tracker);
     if (res) return res;
-    const nt = await fetchYouTubeVideoViaNotube(vid);
-    if (nt) return nt;
   }
 
   if (platform === 'spotify' || platform === 'am') {
-    const res = await downloadSpotifyOrAppleMusic(platform, url);
+    const res = await downloadSpotifyOrAppleMusic(platform, url, tracker);
     if (res) return res;
   }
 
   if (platform === 'x') {
-    const res = await downloadTwitterX(url);
+    const res = await downloadTwitterX(url, tracker);
     if (res) return res;
   }
 
   if (platform === 'pinterest') {
-    const res = await downloadPinterest(url);
+    const res = await downloadPinterest(url, tracker);
     if (res) return res;
   }
 
   if (platform === 'facebook') {
-    const res = await downloadFacebook(url);
+    const res = await downloadFacebook(url, tracker);
     if (res) return res;
   }
 
   if (platform === 'instagram') {
-    const res = await downloadInstagram(url);
+    const res = await downloadInstagram(url, tracker);
     if (res) return res;
   }
 
   if (platform === 'threads') {
-    const res = await downloadThreads(url);
+    const res = await downloadThreads(url, tracker);
     if (res) return res;
   }
 
   if (platform === 'capcut') {
-    const res = await downloadCapCut(url);
+    const res = await downloadCapCut(url, tracker);
     if (res) return res;
   }
 
-  return { success: false };
+  return tracker.buildFailure(`Semua source ${platform.toUpperCase()} gagal merespons`);
 }
 
 function parseDurationSec(label) {

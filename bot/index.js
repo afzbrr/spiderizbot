@@ -6,6 +6,22 @@ const os = require('os');
 const crypto = require('crypto');
 const { execFile } = require('child_process');
 
+const SPIDERIZ_TMP_DIR = path.join(os.tmpdir(), 'spideriz_tmp');
+function ensureTempDir(prefix = '') {
+  fs.mkdirSync(SPIDERIZ_TMP_DIR, { recursive: true });
+  return prefix ? fs.mkdtempSync(path.join(SPIDERIZ_TMP_DIR, prefix)) : SPIDERIZ_TMP_DIR;
+}
+
+if (!global.__spiderizProcessGuards) {
+  global.__spiderizProcessGuards = true;
+  process.on('unhandledRejection', (reason) => {
+    console.error('[UNHANDLED_REJECTION]', reason && reason.stack ? reason.stack : reason);
+  });
+  process.on('uncaughtException', (err) => {
+    console.error('[UNCAUGHT_EXCEPTION]', err && err.stack ? err.stack : err);
+  });
+}
+
 // Ensure fontconfig & bundled NotoSans fonts work cleanly across local & serverless Linux
 (function ensureFontconfigReady() {
   try {
@@ -14,8 +30,8 @@ const { execFile } = require('child_process');
     const hasBundledFonts = fs.existsSync(regularFont);
     const missingSysFonts = !fs.existsSync('/etc/fonts/fonts.conf') || Boolean(process.env.VERCEL);
     if (hasBundledFonts && (Boolean(process.env.VERCEL) || (!process.env.FONTCONFIG_FILE && missingSysFonts))) {
-      const confPath = path.join(os.tmpdir(), 'spideriz_fonts.conf');
-      const cacheDir = path.join(os.tmpdir(), 'spideriz_fc_cache');
+      const confPath = path.join(ensureTempDir(), 'spideriz_fonts.conf');
+      const cacheDir = path.join(ensureTempDir(), 'spideriz_fc_cache');
       const extraSysDir = fs.existsSync('/usr/share/fonts') ? '  <dir>/usr/share/fonts</dir>\n' : '';
       const confXml =
         '<?xml version="1.0"?>\n' +
@@ -152,7 +168,7 @@ const FFMPEG_BIN = (() => {
       } catch (_) {
         try { fs.chmodSync(bin, 0o755); return bin; } catch (_2) {}
         try {
-          const tmpBin = path.join(os.tmpdir(), 'spideriz_ffmpeg');
+          const tmpBin = path.join(ensureTempDir(), 'spideriz_ffmpeg');
           if (!fs.existsSync(tmpBin) || fs.statSync(tmpBin).size !== fs.statSync(bin).size) {
             fs.copyFileSync(bin, tmpBin);
           }
@@ -532,11 +548,76 @@ async function applyStickerWatermark(webpBuffer, packName = DEFAULT_WM, authorNa
   }
 }
 
+function serializeErrorBodySnippet(data, maxLen = 180) {
+  if (data == null) return '';
+  if (Buffer.isBuffer(data)) {
+    return data.toString('utf8', 0, Math.min(data.length, maxLen)).replace(/\s+/g, ' ').trim();
+  }
+  if (typeof data === 'object') {
+    try {
+      return JSON.stringify(data).slice(0, maxLen);
+    } catch (_) {
+      return String(data).slice(0, maxLen);
+    }
+  }
+  return String(data).replace(/\s+/g, ' ').trim().slice(0, maxLen);
+}
+
+function isStickerTimeoutError(err) {
+  if (!err) return false;
+  if (err.isStickerApiTimeout) return true;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || '').toLowerCase();
+  return code === 'ECONNABORTED' || code === 'ETIMEDOUT' || msg.includes('timeout') || msg.includes('aborted');
+}
+
+function formatDetailedError(err) {
+  if (!err) return 'Unknown error';
+  const status = err.httpStatus || err.response?.status || '';
+  const code = err.code || '';
+  const body = err.bodySnippet || serializeErrorBodySnippet(err.response?.data, 140);
+  const msg = String(err.message || 'Unknown error').trim();
+  const prefix = [status ? `HTTP ${status}` : '', code && !msg.includes(code) ? code : ''].filter(Boolean).join(' / ');
+  const detail = prefix ? `[${prefix}] ${msg}` : msg;
+  if (body && !detail.includes(body.slice(0, 30)) && !body.startsWith('<html')) {
+    return `${detail} (${body})`.slice(0, 260);
+  }
+  return detail.slice(0, 260);
+}
+
+async function normalizeStickerWebp512(inputBuffer, { lossless = false } = {}) {
+  const MAX_STICKER_BYTES = 512 * 1024;
+  const resizePipeline = () =>
+    sharp(inputBuffer)
+      .rotate()
+      .resize(512, 512, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 }, kernel: 'lanczos3' });
+
+  let out = await resizePipeline()
+    .webp(lossless ? { lossless: true } : { quality: 92 })
+    .toBuffer();
+
+  for (const q of [82, 68, 52]) {
+    if (out.length <= MAX_STICKER_BYTES) break;
+    out = await resizePipeline().webp({ quality: q }).toBuffer();
+  }
+  return out;
+}
+
 async function sendStickerSafe(ctx, buffer, filename, fallbackFn = null) {
+  let payloadBuf = buffer;
+  if (String(filename).endsWith('.webp')) {
+    try {
+      const meta = await sharp(buffer).metadata();
+      if (meta.width !== 512 || meta.height !== 512 || buffer.length > 512 * 1024) {
+        payloadBuf = await normalizeStickerWebp512(buffer);
+      }
+    } catch (_) {}
+  }
+
   try {
-    return await ctx.replyWithSticker({ source: buffer, filename });
+    return await ctx.replyWithSticker({ source: payloadBuf, filename });
   } catch (err) {
-    console.error(`[${formatWib()}] sendSticker primary failed (${filename}):`, err && (err.description || err.message || err));
+    console.error(`[${formatWib()}] sendSticker primary failed (${filename}):`, formatDetailedError(err));
     if (typeof fallbackFn === 'function') {
       try {
         const fb = await fallbackFn();
@@ -544,11 +625,11 @@ async function sendStickerSafe(ctx, buffer, filename, fallbackFn = null) {
           return await ctx.replyWithSticker({ source: fb.buffer, filename: fb.filename || 'sticker.webp' });
         }
       } catch (fbErr) {
-        console.error(`[${formatWib()}] sendSticker fallback failed:`, fbErr && (fbErr.description || fbErr.message || fbErr));
+        console.error(`[${formatWib()}] sendSticker fallback failed:`, formatDetailedError(fbErr));
       }
     }
     if (String(filename).endsWith('.webp')) {
-      const plainWebp = await sharp(buffer).webp({ quality: 90 }).toBuffer();
+      const plainWebp = await normalizeStickerWebp512(buffer);
       return await ctx.replyWithSticker({ source: plainWebp, filename: 'sticker.webp' });
     }
     throw err;
@@ -624,14 +705,100 @@ function buildBratSvg(text, layoutOverride = null, linesOverride = null) {
   </svg>`;
 }
 
+async function fetchBratFromApi(text, isAnimated = false) {
+  const endpoint = (process.env.BRAT_API_URL || 'https://api.siputzx.my.id/api/m/brat').trim();
+  const apiKey = (process.env.BRAT_API_KEY || '').trim();
+  const headers = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    Accept: 'image/*,*/*;q=0.8',
+    ...(apiKey ? { Authorization: `Bearer ${apiKey}`, 'x-api-key': apiKey } : {})
+  };
+  try {
+    const res = await axios.get(endpoint, {
+      params: isAnimated ? { text, isAnimated: 'true' } : { text },
+      responseType: 'arraybuffer',
+      timeout: 15000,
+      headers
+    });
+    const ct = String(res.headers?.['content-type'] || '').toLowerCase();
+    const buf = Buffer.from(res.data || '');
+    if (ct.includes('application/json') || ct.includes('text/') || buf.length < 256) {
+      const snippet = serializeErrorBodySnippet(buf, 200);
+      const e = new Error(`Brat API returned invalid payload (${ct || 'unknown'}): ${snippet || 'empty body'}`);
+      e.httpStatus = res.status;
+      e.bodySnippet = snippet;
+      throw e;
+    }
+    return { buffer: buf, contentType: ct };
+  } catch (err) {
+    if (isStickerTimeoutError(err)) {
+      err.isStickerApiTimeout = true;
+    }
+    if (!err.httpStatus && err.response?.status) {
+      err.httpStatus = err.response.status;
+    }
+    if (!err.bodySnippet && err.response?.data) {
+      err.bodySnippet = serializeErrorBodySnippet(err.response.data, 200);
+    }
+    throw err;
+  }
+}
+
+async function fetchQcFromApi(text, senderName, colorKey, _user, _avatarPngBuffer = null) {
+  const endpoint = (process.env.QC_API_URL || '').trim();
+  if (!endpoint) return null;
+  const apiKey = (process.env.QC_API_KEY || '').trim();
+  const palette = QC_COLORS[colorKey] || { bg: '#1f2c34', text: '#f8fafc' };
+  const headers = {
+    'Content-Type': 'application/json',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    ...(apiKey ? { Authorization: `Bearer ${apiKey}`, 'x-api-key': apiKey } : {})
+  };
+  try {
+    const res = await axios.post(
+      endpoint,
+      {
+        type: 'quote',
+        format: 'png',
+        backgroundColor: palette.bg,
+        width: 512,
+        height: 512,
+        scale: 2,
+        messages: [{
+          entities: [],
+          avatar: true,
+          from: { id: 1, name: String(senderName || 'User'), photo: {} },
+          text: String(text || ''),
+          replyMessage: {}
+        }]
+      },
+      { headers, timeout: 15000 }
+    );
+    const b64 = res.data?.result?.image || res.data?.image || res.data?.data?.image;
+    if (b64 && typeof b64 === 'string') {
+      return Buffer.from(b64.replace(/^data:image\/\w+;base64,/, ''), 'base64');
+    }
+    const e = new Error(`QC API returned no image: ${serializeErrorBodySnippet(res.data, 180)}`);
+    e.httpStatus = res.status;
+    throw e;
+  } catch (err) {
+    if (isStickerTimeoutError(err)) {
+      err.isStickerApiTimeout = true;
+    }
+    if (!err.httpStatus && err.response?.status) err.httpStatus = err.response.status;
+    if (!err.bodySnippet && err.response?.data) err.bodySnippet = serializeErrorBodySnippet(err.response.data, 180);
+    throw err;
+  }
+}
+
 async function createBratSticker(text, user) {
   const svg = buildBratSvg(text);
-  const rawWebp = await sharp(Buffer.from(svg)).webp({ lossless: true }).toBuffer();
+  const rawWebp = await normalizeStickerWebp512(Buffer.from(svg), { lossless: true });
   return applyStickerWatermark(rawWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
 }
 
 async function encodeFramesToWebmSticker(frameEntries, transparent = false) {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sp_stk_'));
+  const tmpDir = ensureTempDir('sp_stk_');
   const outPath = path.join(tmpDir, 'out.webm');
   const concatPath = path.join(tmpDir, 'frames.txt');
   try {
@@ -694,29 +861,31 @@ async function encodeFramesToWebmSticker(frameEntries, transparent = false) {
   }
 }
 
-async function convertVideoBufferToWebmSticker(rawBuffer) {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sp_vidstk_'));
-  const inPath = path.join(tmpDir, 'input.mp4');
+async function convertVideoBufferToWebmSticker(rawBuffer, transparent = true, extHint = 'mp4') {
+  const tmpDir = ensureTempDir('sp_vidstk_');
+  const safeExt = String(extHint || 'mp4').replace(/[^a-z0-9]/gi, '') || 'mp4';
+  const inPath = path.join(tmpDir, `input.${safeExt}`);
   const outPath = path.join(tmpDir, 'out.webm');
   try {
     fs.writeFileSync(inPath, rawBuffer);
+    const vf = transparent
+      ? 'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps=15,format=yuva420p'
+      : 'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=white,fps=15,format=yuv420p';
     const runPass = (bitrate, crf) => new Promise((resolve, reject) => {
-      execFile(
-        FFMPEG_BIN,
-        [
-          '-y', '-i', inPath, '-t', '2.9',
-          '-vf', 'scale=512:512:force_original_aspect_ratio=decrease,fps=15,format=yuva420p',
-          '-c:v', 'libvpx-vp9', '-b:v', bitrate, '-crf', crf,
-          '-deadline', 'realtime', '-cpu-used', '8', '-an', '-auto-alt-ref', '0', outPath
-        ],
-        { timeout: 20000 },
-        (err) => (err ? reject(err) : resolve())
-      );
+      const args = [
+        '-y', '-i', inPath, '-t', '2.9',
+        '-vf', vf,
+        '-c:v', 'libvpx-vp9', '-b:v', bitrate, '-crf', crf,
+        '-deadline', 'realtime', '-cpu-used', '8', '-an'
+      ];
+      if (transparent) args.push('-auto-alt-ref', '0');
+      args.push(outPath);
+      execFile(FFMPEG_BIN, args, { timeout: 20000 }, (err) => (err ? reject(err) : resolve()));
     });
-    await runPass('200k', '28');
+    await runPass('185k', '29');
     let outBuf = fs.readFileSync(outPath);
     if (outBuf.length > 255 * 1024) {
-      await runPass('105k', '38');
+      await runPass('98k', '38');
       outBuf = fs.readFileSync(outPath);
     }
     return outBuf;
@@ -1148,10 +1317,12 @@ async function createQcSticker(text, senderName, colorKey, user, avatarPngBuffer
     }]);
   }
 
-  const downscaled = sharp(await pipeline.png().toBuffer())
-    .resize(finalW, finalH, { fit: 'fill', kernel: 'lanczos3' });
+  const downscaledPng = await sharp(await pipeline.png().toBuffer())
+    .resize(finalW, finalH, { fit: 'fill', kernel: 'lanczos3' })
+    .png()
+    .toBuffer();
 
-  const rawWebp = await downscaled.webp({ quality: 92 }).toBuffer();
+  const rawWebp = await normalizeStickerWebp512(downscaledPng);
   return applyStickerWatermark(rawWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
 }
 
@@ -1493,10 +1664,12 @@ async function createIphoneChatQuoteSticker(text, _senderName, user) {
     ? await sharp(basePng).composite(emojiPngs).png().toBuffer()
     : basePng;
 
-  const crispDownscaled = sharp(compositedPng)
-    .resize(312, 512, { fit: 'fill', kernel: 'lanczos3' });
+  const crispPng = await sharp(compositedPng)
+    .resize(312, 512, { fit: 'fill', kernel: 'lanczos3' })
+    .png()
+    .toBuffer();
 
-  const rawWebp = await crispDownscaled.webp({ quality: 92 }).toBuffer();
+  const rawWebp = await normalizeStickerWebp512(crispPng);
   return applyStickerWatermark(rawWebp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
 }
 
@@ -1604,7 +1777,7 @@ async function createEmojiMixSticker(e1, e2, user) {
 async function convertStickerToFullImage(rawBuffer, isVideo = false) {
   let imageBuf = rawBuffer;
   if (isVideo) {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sp_toimg_'));
+    const tmpDir = ensureTempDir('sp_toimg_');
     const inPath = path.join(tmpDir, 'sticker.webm');
     const outPath = path.join(tmpDir, 'frame.png');
     try {
@@ -3149,19 +3322,15 @@ if (bot) {
         const wmWebp = await withHeavyLock(async () => {
           const fileLink = await ctx.telegram.getFileLink(largest.file_id);
           const imgRes = await axios.get(fileLink.href, { responseType: 'arraybuffer', timeout: 15000 });
-          const webp = await sharp(Buffer.from(imgRes.data))
-            .rotate()
-            .resize(512, 512, { fit: 'inside' })
-            .webp({ quality: 90 })
-            .toBuffer();
+          const webp = await normalizeStickerWebp512(Buffer.from(imgRes.data));
           return applyStickerWatermark(webp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina');
         });
         addCoin(ctx.from.id, 1);
         return await sendStickerSafe(ctx, wmWebp, 'stiker.webp');
       } catch (err) {
-        console.error(`[${formatWib()}] photo .stiker error:`, err.message);
+        console.error(`[${formatWib()}] photo .stiker error:`, formatDetailedError(err));
         addLimit(ctx.from.id, 1);
-        return ctx.reply('Gagal membuat stiker dari foto ini. (Limit dikembalikan)');
+        return ctx.reply(`Gagal membuat stiker dari foto: ${formatDetailedError(err)}. (Limit dikembalikan)`);
       }
     }
 
@@ -3325,9 +3494,9 @@ if (bot) {
           addCoin(ctx.from.id, 1);
           return await sendStickerSafe(ctx, webmBuf, 'video_stiker.webm');
         } catch (err) {
-          console.error(`[${formatWib()}] video .stiker error:`, err.message);
+          console.error(`[${formatWib()}] video .stiker error:`, formatDetailedError(err));
           addLimit(ctx.from.id, 1);
-          return ctx.reply('Gagal mengubah video ke stiker (maksimal durasi 3 detik / ukuran kecil). (Limit dikembalikan)');
+          return ctx.reply(`Gagal mengubah video ke stiker: ${formatDetailedError(err)}. (Limit dikembalikan)`);
         }
       }
 
@@ -3338,16 +3507,16 @@ if (bot) {
           await withHeavyLock(async () => {
             const link = await ctx.telegram.getFileLink(ctx.message.video.file_id);
             const res = await axios.get(link.href, { responseType: 'arraybuffer', timeout: 30000 });
-            const tmpIn = path.join(os.tmpdir(), `sp_in_${Date.now()}.mp4`);
-            const tmpOut = path.join(os.tmpdir(), `sp_out_${Date.now()}.mp3`);
+            const tmpDir = ensureTempDir('sp_aud_');
+            const tmpIn = path.join(tmpDir, 'in.mp4');
+            const tmpOut = path.join(tmpDir, 'out.mp3');
             fs.writeFileSync(tmpIn, Buffer.from(res.data));
             await new Promise((resolve, reject) => {
               execFile(FFMPEG_BIN, ['-y', '-i', tmpIn, '-vn', '-ab', '192k', tmpOut], { timeout: 25000 }, (err) => (err ? reject(err) : resolve()));
             }).then(async () => {
               await ctx.replyWithAudio({ source: tmpOut }, { title: 'SPIDERIZ Audio' });
             }).finally(() => {
-              try { fs.unlinkSync(tmpIn); } catch (_) {}
-              try { fs.unlinkSync(tmpOut); } catch (_) {}
+              try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
             });
           });
           return;
@@ -3390,9 +3559,9 @@ if (bot) {
           addCoin(ctx.from.id, 1);
           return await sendStickerSafe(ctx, webmBuf, 'gif_stiker.webm');
         } catch (err) {
-          console.error(`[${formatWib()}] gif .stiker error:`, err.message);
+          console.error(`[${formatWib()}] gif .stiker error:`, formatDetailedError(err));
           addLimit(ctx.from.id, 1);
-          return ctx.reply('Gagal membuat stiker dari GIF ini. (Limit dikembalikan)');
+          return ctx.reply(`Gagal membuat stiker dari GIF: ${formatDetailedError(err)}. (Limit dikembalikan)`);
         }
       }
       if (!isGroupChat(ctx)) {
@@ -3430,15 +3599,15 @@ if (bot) {
             if (mime.startsWith('video/')) {
               return { buffer: await convertVideoBufferToWebmSticker(buf), filename: 'doc_stiker.webm' };
             }
-            const webp = await sharp(buf).rotate().resize(512, 512, { fit: 'inside' }).webp({ quality: 90 }).toBuffer();
+            const webp = await normalizeStickerWebp512(buf);
             return { buffer: await applyStickerWatermark(webp, user.wm_pack || DEFAULT_WM, user.wm_author || 'faiz @istamina'), filename: 'stiker.webp' };
           });
           addCoin(ctx.from.id, 1);
           return await sendStickerSafe(ctx, out.buffer, out.filename);
         } catch (err) {
-          console.error(`[${formatWib()}] doc .stiker error:`, err.message);
+          console.error(`[${formatWib()}] doc .stiker error:`, formatDetailedError(err));
           addLimit(ctx.from.id, 1);
-          return ctx.reply('Gagal mengubah file ini menjadi stiker. (Limit dikembalikan)');
+          return ctx.reply(`Gagal mengubah file menjadi stiker: ${formatDetailedError(err)}. (Limit dikembalikan)`);
         }
       }
       if (!isGroupChat(ctx)) {
@@ -3852,7 +4021,8 @@ if (bot) {
       const slashAllowedCmds = new Set([
         'menu', 'me', 'help', 'pasangantoday', 'jadian', 'couplegc', 'lagu',
         'menustiker', 'stiker', 'sticker', 's', 'brat', 'bratvid', 'ttp', 'attp',
-        'qc', 'stikerteksip', 'stikerteksip2', 'emojimix', 'toimage', 'toimg', 'wm',
+        'qc', 'qc2', 'stikergc', 'stikerteks', 'stikerssip', 'stikercampuran',
+        'stikerteksip', 'stikerteksip2', 'emojimix', 'toimage', 'toimg', 'wm',
         'buatgiveaway', 'new', 'addhadiah', 'delhadiah', 'addsyarat', 'delsyarat',
         'chpost', 'channelbuat', 'addpost', 'addclaim', 'addtime', 'addwaktu', 'data', 'post',
         'mygiveaway', 'cancel', 'manualinfowin', 'catatan', 'menurandom'
@@ -4021,9 +4191,14 @@ if (bot) {
       let argsText = spaceIdx === -1 ? '' : rawBody.slice(spaceIdx + 1).trim();
       let args = argsText ? argsText.split(/\s+/) : [];
 
-      // Helpful command aliases so common typos never fail silently
-      if (cmd === 's') cmd = 'stiker';
+      // Helpful command aliases so common typos and requested sticker aliases resolve cleanly
+      if (cmd === 's' || cmd === 'sticker') cmd = 'stiker';
       else if (cmd === 'toimg') cmd = 'toimage';
+      else if (cmd === 'stikerssip') cmd = 'stikerteksip';
+      else if (cmd === 'stikerteks') cmd = 'ttp';
+      else if (cmd === 'stikergc') cmd = 'qc';
+      else if (cmd === 'stikercampuran') cmd = 'emojimix';
+      else if (cmd === 'qc2') cmd = 'stikerteksip2';
       else if (cmd === 'mp3') cmd = 'lagu';
       else if (cmd === 'stikerteksip' && /^2(?:\s|$)/.test(argsText)) {
         cmd = 'stikerteksip2';
@@ -4854,6 +5029,7 @@ if (bot) {
       };
 
       if (downloaderMap[cmd]) {
+        const platform = downloaderMap[cmd];
         const urlMatch = String(argsText || '').match(/https?:\/\/\S+/i);
         const url = urlMatch ? urlMatch[0] : args[0];
         if (!url || !/^https?:\/\//i.test(url)) {
@@ -4865,18 +5041,70 @@ if (bot) {
           return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         }
 
+        const reportDownloaderFailure = async (stage, errInfo) => {
+          const status = errInfo?.status || errInfo?.httpStatus || null;
+          const code = errInfo?.code || '';
+          const message = String(errInfo?.error || errInfo?.message || 'Unknown error').trim();
+          const bodySnippet = String(errInfo?.responseBody || errInfo?.bodySnippet || '').slice(0, 220);
+          const debugTrace = String(errInfo?.debug || '').slice(0, 350);
+          const isAuthExpired = Boolean(errInfo?.authExpired);
+          const isTimeout =
+            String(code).toUpperCase() === 'ECONNABORTED' ||
+            String(code).toUpperCase() === 'ETIMEDOUT' ||
+            /timeout|aborted/i.test(message);
+
+          console.error(
+            `[${formatWib()}] [DOWNLOADER_ERROR:${platform.toUpperCase()}] stage=${stage} cmd=.${cmd} user=${ctx.from?.id} ` +
+            `status=${status || '-'} code=${code || '-'} authExpired=${isAuthExpired} url=${url} ` +
+            `error="${message}" body="${bodySnippet}" debug="${debugTrace}"`
+          );
+
+          if (String(ctx.from?.id || '') !== String(OWNER_ID)) {
+            const ownerMsg =
+              `⚠️ DOWNLOADER ERROR [${platform.toUpperCase()}]\n` +
+              `Cmd: .${cmd} | User: ${ctx.from?.id || '-'}\n` +
+              `Stage: ${stage} | Status: ${status || '-'} | Code: ${code || '-'}\n` +
+              `Error: ${message.slice(0, 160)}\n` +
+              (bodySnippet ? `Body: ${bodySnippet.slice(0, 160)}\n` : '') +
+              `URL: ${url.slice(0, 180)}`;
+            await ctx.telegram.sendMessage(OWNER_ID, ownerMsg).catch(() => {});
+          }
+
+          addLimit(ctx.from.id, 1);
+
+          if (isAuthExpired) {
+            return ctx.reply('Cookie IG/FB expired, owner harus update cookie. (Limit kamu sudah dikembalikan)');
+          }
+          if (isTimeout) {
+            return ctx.reply(
+              `Gagal download ${platform.toUpperCase()}: Timeout saat menghubungi server sumber/API${status ? ` (HTTP ${status})` : ''}. (Limit kamu sudah dikembalikan)`
+            );
+          }
+          if (status === 413 || /melebihi batas Telegram/i.test(message)) {
+            return ctx.reply(`Gagal download ${platform.toUpperCase()}: Ukuran file melebihi batas Telegram (48MB). (Limit kamu sudah dikembalikan)`);
+          }
+          const statusPrefix = status ? `[HTTP ${status}] ` : (code ? `[${code}] ` : '');
+          return ctx.reply(
+            `Gagal download ${platform.toUpperCase()}: ${statusPrefix}${message.slice(0, 180)}. (Limit kamu sudah dikembalikan)`
+          );
+        };
+
         await ctx.reply('⏳ Sedang mengunduh tanpa watermark...');
         let result;
         try {
-          result = await withHeavyLock(() => downloadMedia(downloaderMap[cmd], url));
+          result = await withHeavyLock(() => downloadMedia(platform, url));
         } catch (err) {
-          console.error(`[${formatWib()}] downloadMedia ${cmd} error:`, err.message);
-          result = { success: false };
+          return await reportDownloaderFailure('extract', {
+            httpStatus: err?.httpStatus || err?.response?.status || null,
+            code: err?.code || '',
+            message: err?.message || 'Exception saat ekstraksi link',
+            responseBody: err?.bodySnippet || serializeErrorBodySnippet(err?.response?.data, 200),
+            authExpired: Boolean(err?.authExpired)
+          });
         }
 
         if (!result || !result.success) {
-          addLimit(ctx.from.id, 1);
-          return ctx.reply('Gagal download. Link tidak didukung, privat, atau sedang dibatasi. (Limit kamu sudah dikembalikan)');
+          return await reportDownloaderFailure('extract', result || { message: `Semua source ${platform.toUpperCase()} gagal` });
         }
 
         try {
@@ -4886,7 +5114,7 @@ if (bot) {
               throw new Error('Invalid HLS protocol');
             }
             const hlsUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
-            const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sp_hls_'));
+            const tmpDir = ensureTempDir('sp_hls_');
             const outPath = path.join(tmpDir, 'video.mp4');
             try {
               if (allowFfmpeg) {
@@ -4961,7 +5189,11 @@ if (bot) {
                 const sRes = await axios.get(sUrl, { headers: reqHeaders, responseType: 'arraybuffer', timeout: 10000 });
                 const sBuf = Buffer.from(sRes.data);
                 totalBytes += sBuf.length;
-                if (totalBytes > 48 * 1024 * 1024) throw new Error('HLS file too large');
+                if (totalBytes > 48 * 1024 * 1024) {
+                  const err413 = new Error('Ukuran file melebihi batas Telegram (48MB)');
+                  err413.httpStatus = 413;
+                  throw err413;
+                }
                 chunks.push(sBuf);
               }
               if (chunks.length > 0) return Buffer.concat(chunks);
@@ -5052,15 +5284,19 @@ if (bot) {
             } catch (candidateErr) {
               lastMediaErr = candidateErr;
               if (cIdx < candidateUrls.length - 1) {
-                console.warn(`[${formatWib()}] downloader fallback (${cmd}) #${cIdx + 1}:`, candidateErr.message);
+                console.warn(`[${formatWib()}] downloader fallback (${platform}) #${cIdx + 1}:`, formatDetailedError(candidateErr));
               }
             }
           }
           throw lastMediaErr || new Error('No playable media URL');
         } catch (sendErr) {
-          console.error(`[${formatWib()}] downloader send error (${cmd}):`, sendErr.message);
-          addLimit(ctx.from.id, 1);
-          return ctx.reply('Gagal download. File terlalu besar atau sumber menolak koneksi. (Limit kamu sudah dikembalikan)');
+          return await reportDownloaderFailure('transfer', {
+            httpStatus: sendErr?.httpStatus || sendErr?.response?.status || null,
+            code: sendErr?.code || '',
+            message: sendErr?.message || 'Gagal mengunduh/mengirim media',
+            responseBody: sendErr?.bodySnippet || serializeErrorBodySnippet(sendErr?.response?.data, 200),
+            authExpired: Boolean(sendErr?.authExpired)
+          });
         }
       }
 
@@ -5160,8 +5396,9 @@ if (bot) {
           await withHeavyLock(async () => {
             const link = await ctx.telegram.getFileLink(media.file_id);
             const res = await axios.get(link.href, { responseType: 'arraybuffer', timeout: 30000 });
-            const tmpIn = path.join(os.tmpdir(), `sp_in_${Date.now()}.mp4`);
-            const tmpOut = path.join(os.tmpdir(), `sp_out_${Date.now()}.mp3`);
+            const tmpDir = ensureTempDir('sp_aud_');
+            const tmpIn = path.join(tmpDir, 'in.mp4');
+            const tmpOut = path.join(tmpDir, 'out.mp3');
             fs.writeFileSync(tmpIn, Buffer.from(res.data));
 
             await new Promise((resolve, reject) => {
@@ -5174,14 +5411,14 @@ if (bot) {
             }).catch(async () => {
               await ctx.replyWithAudio({ source: Buffer.from(res.data), filename: 'audio.mp3' }, { title: 'SPIDERIZ Audio' });
             }).finally(() => {
-              try { fs.unlinkSync(tmpIn); } catch (_) {}
-              try { fs.unlinkSync(tmpOut); } catch (_) {}
+              try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
             });
           });
           return;
-        } catch (_) {
+        } catch (err) {
+          console.error(`[${formatWib()}] .toaudio error:`, formatDetailedError(err));
           addLimit(ctx.from.id, 1);
-          return ctx.reply('Gagal mengubah video ke audio. (Limit dikembalikan)');
+          return ctx.reply(`Gagal mengubah video ke audio: ${formatDetailedError(err)}. (Limit dikembalikan)`);
         }
       }
 
@@ -5245,254 +5482,329 @@ if (bot) {
         return ctx.reply(`🏳️ ${displayNameWithOwner(freshUser || user)} menyerah!\nJawaban yang benar: ${displayAns.toUpperCase()}\n+1 COIN${levelMsg}`);
       }
 
-      // --- STICKER COMMANDS (1 sticker = 1 limit) ---
-      if (cmd === 'wm') {
-        if (!argsText) {
-          return ctx.reply(
-            `WM Stiker kamu saat ini:\nPack: ${freshUser.wm_pack || DEFAULT_WM}\nAuthor: ${freshUser.wm_author || 'faiz @istamina'}\n\nUbah dengan: .wm NamaPack|Author\nReset default: .wm reset`
-          );
-        }
-        if (argsText.toLowerCase() === 'reset') {
-          setUserWm(ctx.from.id, DEFAULT_WM, 'faiz @istamina');
-          return ctx.reply(`WM stiker direset ke default: ${DEFAULT_WM}`);
-        }
-        const [pack, author] = argsText.split('|').map(s => s.trim());
-        setUserWm(ctx.from.id, pack || DEFAULT_WM, author || 'faiz @istamina');
-        return ctx.reply(`✅ WM Stiker diperbarui!\nPack: ${pack || DEFAULT_WM}\nAuthor: ${author || 'faiz @istamina'}`);
-      }
-
-      if (cmd === 'stiker' || cmd === 'sticker') {
-        const reply = ctx.message.reply_to_message;
-        const photo = reply && reply.photo ? reply.photo[reply.photo.length - 1] : null;
-        const sticker = reply && reply.sticker ? reply.sticker : null;
-        const video = reply && (reply.video || reply.animation || reply.video_note) ? (reply.video || reply.animation || reply.video_note) : null;
-        const doc = reply && reply.document ? reply.document : null;
-        const docMime = String((doc && doc.mime_type) || '').toLowerCase();
-        const isDocImage = Boolean(doc && docMime.startsWith('image/'));
-        const isDocVideo = Boolean(doc && docMime.startsWith('video/'));
-
-        if (!photo && !sticker && !video && !isDocImage && !isDocVideo) {
-          return ctx.reply('Reply foto, video pendek/GIF, atau stiker dengan .stiker (atau kirim foto/video dengan caption .stiker)');
-        }
-        if (sticker && sticker.is_animated) {
-          return ctx.reply('Stiker animasi .tgs sudah berbentuk stiker Telegram. Untuk watermark custom, reply foto, gambar, atau video pendek.');
-        }
-
-        const limitCheck = useLimit(ctx.from.id, 1);
-        if (!limitCheck.ok) {
-          return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-        }
+      // --- STICKER COMMANDS (1 sticker = 1 limit, wrapped in resilient try...catch) ---
+      const stickerCommands = new Set([
+        'wm', 'stiker', 'sticker', 'toimage', 'brat', 'bratvid',
+        'ttp', 'attp', 'qc', 'stikerteksip', 'stikerteksip2', 'emojimix'
+      ]);
+      if (stickerCommands.has(cmd)) {
         try {
-          const isAnimatedMedia = Boolean(video || isDocVideo || (sticker && sticker.is_video));
-          const fileId = photo
-            ? photo.file_id
-            : (sticker ? sticker.file_id : (video ? video.file_id : doc.file_id));
-
-          const out = await withHeavyLock(async () => {
-            const fileLink = await ctx.telegram.getFileLink(fileId);
-            const res = await axios.get(fileLink.href, { responseType: 'arraybuffer', timeout: 25000, maxContentLength: 20 * 1024 * 1024 });
-            const rawBuf = Buffer.from(res.data);
-            if (isAnimatedMedia) {
-              return { buffer: await convertVideoBufferToWebmSticker(rawBuf), filename: 'stiker.webm' };
+          if (cmd === 'wm') {
+            if (!argsText) {
+              return ctx.reply(
+                `WM Stiker kamu saat ini:\nPack: ${freshUser.wm_pack || DEFAULT_WM}\nAuthor: ${freshUser.wm_author || 'faiz @istamina'}\n\nUbah dengan: .wm NamaPack|Author\nReset default: .wm reset`
+              );
             }
-            const webp = await sharp(rawBuf)
-              .rotate()
-              .resize(512, 512, { fit: 'inside' })
-              .webp({ quality: 90 })
-              .toBuffer();
-            return {
-              buffer: await applyStickerWatermark(webp, freshUser.wm_pack || DEFAULT_WM, freshUser.wm_author || 'faiz @istamina'),
-              filename: 'stiker.webp'
-            };
-          });
-          return await sendStickerSafe(ctx, out.buffer, out.filename);
-        } catch (err) {
-          console.error(`[${formatWib()}] .stiker error:`, err.message);
-          addLimit(ctx.from.id, 1);
-          return ctx.reply('Gagal membuat stiker dari media tersebut. (Limit dikembalikan)');
-        }
-      }
-
-      if (cmd === 'toimage') {
-        const reply = ctx.message.reply_to_message;
-        const sticker = reply && reply.sticker ? reply.sticker : null;
-        const docWebp = reply && reply.document && /webp/i.test(String(reply.document.mime_type || '')) ? reply.document : null;
-        if (!sticker && !docWebp) {
-          return ctx.reply('Reply stiker dengan perintah .toimage');
-        }
-        if (sticker && sticker.is_animated && !(sticker.thumbnail && sticker.thumbnail.file_id)) {
-          return ctx.reply('Stiker animasi (.tgs) tanpa preview tidak bisa diubah ke foto, gunakan stiker gambar atau video (.webm).');
-        }
-        const limitCheck = useLimit(ctx.from.id, 1);
-        if (!limitCheck.ok) {
-          return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-        }
-        try {
-          let targetFileId = docWebp ? docWebp.file_id : sticker.file_id;
-          let treatAsVideo = Boolean(sticker && sticker.is_video);
-          if (sticker && sticker.is_animated && sticker.thumbnail && sticker.thumbnail.file_id) {
-            targetFileId = sticker.thumbnail.file_id;
-            treatAsVideo = false;
+            if (argsText.toLowerCase() === 'reset') {
+              setUserWm(ctx.from.id, DEFAULT_WM, 'faiz @istamina');
+              return ctx.reply(`WM stiker direset ke default: ${DEFAULT_WM}`);
+            }
+            const [pack, author] = argsText.split('|').map(s => s.trim());
+            setUserWm(ctx.from.id, pack || DEFAULT_WM, author || 'faiz @istamina');
+            return ctx.reply(`✅ WM Stiker diperbarui!\nPack: ${pack || DEFAULT_WM}\nAuthor: ${author || 'faiz @istamina'}`);
           }
-          const fileLink = await ctx.telegram.getFileLink(targetFileId);
-          const res = await axios.get(fileLink.href, { responseType: 'arraybuffer', timeout: 25000 });
-          let png;
-          try {
-            png = await convertStickerToFullImage(Buffer.from(res.data), treatAsVideo);
-          } catch (vidErr) {
-            if (treatAsVideo && sticker && sticker.thumbnail && sticker.thumbnail.file_id) {
-              const tLink = await ctx.telegram.getFileLink(sticker.thumbnail.file_id);
-              const tRes = await axios.get(tLink.href, { responseType: 'arraybuffer', timeout: 15000 });
-              png = await convertStickerToFullImage(Buffer.from(tRes.data), false);
-            } else {
-              throw vidErr;
+
+          if (cmd === 'stiker' || cmd === 'sticker') {
+            const reply = ctx.message.reply_to_message;
+            const photo = reply && reply.photo ? reply.photo[reply.photo.length - 1] : null;
+            const sticker = reply && reply.sticker ? reply.sticker : null;
+            const video = reply && (reply.video || reply.animation || reply.video_note) ? (reply.video || reply.animation || reply.video_note) : null;
+            const doc = reply && reply.document ? reply.document : null;
+            const docMime = String((doc && doc.mime_type) || '').toLowerCase();
+            const isDocImage = Boolean(doc && docMime.startsWith('image/'));
+            const isDocVideo = Boolean(doc && docMime.startsWith('video/'));
+
+            if (!photo && !sticker && !video && !isDocImage && !isDocVideo) {
+              return ctx.reply('Reply foto, video pendek/GIF, atau stiker dengan .stiker (atau kirim foto/video dengan caption .stiker)');
+            }
+            if (sticker && sticker.is_animated) {
+              return ctx.reply('Stiker animasi .tgs sudah berbentuk stiker Telegram. Untuk watermark custom, reply foto, gambar, atau video pendek.');
+            }
+
+            const limitCheck = useLimit(ctx.from.id, 1);
+            if (!limitCheck.ok) {
+              return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+            }
+            try {
+              const isAnimatedMedia = Boolean(video || isDocVideo || (sticker && sticker.is_video));
+              const fileId = photo
+                ? photo.file_id
+                : (sticker ? sticker.file_id : (video ? video.file_id : doc.file_id));
+
+              const out = await withHeavyLock(async () => {
+                const fileLink = await ctx.telegram.getFileLink(fileId);
+                const res = await axios.get(fileLink.href, { responseType: 'arraybuffer', timeout: 25000, maxContentLength: 20 * 1024 * 1024 });
+                const rawBuf = Buffer.from(res.data);
+                if (isAnimatedMedia) {
+                  return { buffer: await convertVideoBufferToWebmSticker(rawBuf), filename: 'stiker.webm' };
+                }
+                const webp = await normalizeStickerWebp512(rawBuf);
+                return {
+                  buffer: await applyStickerWatermark(webp, freshUser.wm_pack || DEFAULT_WM, freshUser.wm_author || 'faiz @istamina'),
+                  filename: 'stiker.webp'
+                };
+              });
+              return await sendStickerSafe(ctx, out.buffer, out.filename);
+            } catch (err) {
+              console.error(`[${formatWib()}] .stiker error:`, formatDetailedError(err), err?.stack || '');
+              addLimit(ctx.from.id, 1);
+              return ctx.reply(`Gagal membuat stiker dari media: ${formatDetailedError(err)}. (Limit dikembalikan)`);
             }
           }
-          return await ctx.replyWithPhoto({ source: png, filename: 'toimage.png' }, { caption: 'SPIDERIZ BOT ON TELEGRAM @spideriz_bot' });
-        } catch (err) {
-          console.error(`[${formatWib()}] .toimage error:`, err.message);
-          addLimit(ctx.from.id, 1);
-          return ctx.reply('Gagal mengubah stiker ke gambar. (Limit dikembalikan)');
-        }
-      }
 
-      if (cmd === 'brat') {
-        if (!argsText) return ctx.reply('Contoh: .brat aku ganteng');
-        const limitCheck = useLimit(ctx.from.id, 1);
-        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-        try {
-          const webp = await createBratSticker(argsText, freshUser);
-          return await sendStickerSafe(ctx, webp, 'brat.webp');
-        } catch (err) {
-          addLimit(ctx.from.id, 1);
-          console.error(`[${formatWib()}] .brat error:`, err.message);
-          return ctx.reply('Gagal membuat stiker brat. (Limit dikembalikan)');
-        }
-      }
+          if (cmd === 'toimage') {
+            const reply = ctx.message.reply_to_message;
+            const sticker = reply && reply.sticker ? reply.sticker : null;
+            const docWebp = reply && reply.document && /webp/i.test(String(reply.document.mime_type || '')) ? reply.document : null;
+            if (!sticker && !docWebp) {
+              return ctx.reply('Reply stiker dengan perintah .toimage');
+            }
+            if (sticker && sticker.is_animated && !(sticker.thumbnail && sticker.thumbnail.file_id)) {
+              return ctx.reply('Stiker animasi (.tgs) tanpa preview tidak bisa diubah ke foto, gunakan stiker gambar atau video (.webm).');
+            }
+            const limitCheck = useLimit(ctx.from.id, 1);
+            if (!limitCheck.ok) {
+              return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+            }
+            try {
+              let targetFileId = docWebp ? docWebp.file_id : sticker.file_id;
+              let treatAsVideo = Boolean(sticker && sticker.is_video);
+              if (sticker && sticker.is_animated && sticker.thumbnail && sticker.thumbnail.file_id) {
+                targetFileId = sticker.thumbnail.file_id;
+                treatAsVideo = false;
+              }
+              const fileLink = await ctx.telegram.getFileLink(targetFileId);
+              const res = await axios.get(fileLink.href, { responseType: 'arraybuffer', timeout: 25000 });
+              let png;
+              try {
+                png = await convertStickerToFullImage(Buffer.from(res.data), treatAsVideo);
+              } catch (vidErr) {
+                if (treatAsVideo && sticker && sticker.thumbnail && sticker.thumbnail.file_id) {
+                  const tLink = await ctx.telegram.getFileLink(sticker.thumbnail.file_id);
+                  const tRes = await axios.get(tLink.href, { responseType: 'arraybuffer', timeout: 15000 });
+                  png = await convertStickerToFullImage(Buffer.from(tRes.data), false);
+                } else {
+                  throw vidErr;
+                }
+              }
+              return await ctx.replyWithPhoto({ source: png, filename: 'toimage.png' }, { caption: 'SPIDERIZ BOT ON TELEGRAM @spideriz_bot' });
+            } catch (err) {
+              console.error(`[${formatWib()}] .toimage error:`, formatDetailedError(err), err?.stack || '');
+              addLimit(ctx.from.id, 1);
+              return ctx.reply(`Gagal mengubah stiker ke gambar: ${formatDetailedError(err)}. (Limit dikembalikan)`);
+            }
+          }
 
-      if (cmd === 'bratvid') {
-        if (!argsText) return ctx.reply('Contoh: .bratvid spideriz bot keren');
-        const limitCheck = useLimit(ctx.from.id, 1);
-        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-        try {
-          const res = await withHeavyLock(() => createBratVidSticker(argsText, freshUser));
-          return await sendStickerSafe(ctx, res.buffer, res.filename, async () => ({
-            buffer: await createBratSticker(argsText, freshUser),
-            filename: 'brat.webp'
-          }));
-        } catch (err) {
-          addLimit(ctx.from.id, 1);
-          console.error(`[${formatWib()}] .bratvid error:`, err.message);
-          return ctx.reply('Gagal membuat stiker bratvid. (Limit dikembalikan)');
-        }
-      }
+          if (cmd === 'brat') {
+            if (!argsText) return ctx.reply('Contoh: .brat aku ganteng');
+            const limitCheck = useLimit(ctx.from.id, 1);
+            if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+            let wmWebp = null;
+            let apiErr = null;
+            try {
+              const apiRes = await fetchBratFromApi(argsText, false);
+              const normalized = await normalizeStickerWebp512(apiRes.buffer);
+              wmWebp = await applyStickerWatermark(normalized, freshUser.wm_pack || DEFAULT_WM, freshUser.wm_author || 'faiz @istamina');
+            } catch (err) {
+              apiErr = err;
+              console.error(`[${formatWib()}] .brat API error:`, formatDetailedError(err), err?.bodySnippet || '');
+              if (isStickerTimeoutError(err)) {
+                addLimit(ctx.from.id, 1);
+                return ctx.reply('API brat/qc sedang down');
+              }
+              try {
+                wmWebp = await createBratSticker(argsText, freshUser);
+              } catch (localErr) {
+                addLimit(ctx.from.id, 1);
+                console.error(`[${formatWib()}] .brat local fallback error:`, formatDetailedError(localErr), localErr?.stack || '');
+                return ctx.reply(
+                  `Gagal membuat stiker brat: API (${formatDetailedError(apiErr)}) | Lokal (${formatDetailedError(localErr)}). (Limit dikembalikan)`
+                );
+              }
+            }
+            try {
+              return await sendStickerSafe(ctx, wmWebp, 'brat.webp');
+            } catch (sendErr) {
+              addLimit(ctx.from.id, 1);
+              console.error(`[${formatWib()}] .brat sendSticker error:`, formatDetailedError(sendErr), sendErr?.stack || '');
+              return ctx.reply(`Gagal mengirim stiker brat: ${formatDetailedError(sendErr)}. (Limit dikembalikan)`);
+            }
+          }
 
-      if (cmd === 'ttp') {
-        if (!argsText) return ctx.reply('Contoh: .ttp halo dunia');
-        const limitCheck = useLimit(ctx.from.id, 1);
-        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-        try {
-          const res = await createTtpSticker(argsText, freshUser, false);
-          return await sendStickerSafe(ctx, res.buffer, res.filename);
-        } catch (err) {
-          addLimit(ctx.from.id, 1);
-          console.error(`[${formatWib()}] .ttp error:`, err.message);
-          return ctx.reply('Gagal membuat stiker ttp. (Limit dikembalikan)');
-        }
-      }
+          if (cmd === 'bratvid') {
+            if (!argsText) return ctx.reply('Contoh: .bratvid spideriz bot keren');
+            const limitCheck = useLimit(ctx.from.id, 1);
+            if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+            let mediaOut = null;
+            let apiErr = null;
+            try {
+              mediaOut = await withHeavyLock(async () => {
+                const fetched = await fetchBratFromApi(argsText, true);
+                const ext = fetched.contentType.includes('webm') ? 'webm' : (fetched.contentType.includes('mp4') ? 'mp4' : 'gif');
+                const webmBuf = await convertVideoBufferToWebmSticker(fetched.buffer, false, ext);
+                return { buffer: webmBuf, filename: 'bratvid.webm' };
+              });
+            } catch (err) {
+              apiErr = err;
+              console.error(`[${formatWib()}] .bratvid API error:`, formatDetailedError(err), err?.bodySnippet || '');
+              if (isStickerTimeoutError(err)) {
+                addLimit(ctx.from.id, 1);
+                return ctx.reply('API brat/qc sedang down');
+              }
+              try {
+                mediaOut = await withHeavyLock(() => createBratVidSticker(argsText, freshUser));
+              } catch (localErr) {
+                addLimit(ctx.from.id, 1);
+                console.error(`[${formatWib()}] .bratvid local fallback error:`, formatDetailedError(localErr), localErr?.stack || '');
+                return ctx.reply(
+                  `Gagal membuat stiker bratvid: API (${formatDetailedError(apiErr)}) | Lokal (${formatDetailedError(localErr)}). (Limit dikembalikan)`
+                );
+              }
+            }
+            try {
+              return await sendStickerSafe(ctx, mediaOut.buffer, mediaOut.filename, async () => ({
+                buffer: await createBratSticker(argsText, freshUser),
+                filename: 'brat.webp'
+              }));
+            } catch (sendErr) {
+              addLimit(ctx.from.id, 1);
+              console.error(`[${formatWib()}] .bratvid sendSticker error:`, formatDetailedError(sendErr), sendErr?.stack || '');
+              return ctx.reply(`Gagal mengirim stiker bratvid: ${formatDetailedError(sendErr)}. (Limit dikembalikan)`);
+            }
+          }
 
-      if (cmd === 'attp') {
-        if (!argsText) return ctx.reply('Contoh: .attp spideriz bot');
-        const limitCheck = useLimit(ctx.from.id, 1);
-        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-        try {
-          const res = await withHeavyLock(() => createTtpSticker(argsText, freshUser, true));
-          return await sendStickerSafe(ctx, res.buffer, res.filename, () => createTtpSticker(argsText, freshUser, false));
-        } catch (err) {
-          addLimit(ctx.from.id, 1);
-          console.error(`[${formatWib()}] .attp error:`, err.message);
-          return ctx.reply('Gagal membuat stiker attp. (Limit dikembalikan)');
-        }
-      }
+          if (cmd === 'ttp') {
+            if (!argsText) return ctx.reply('Contoh: .ttp halo dunia');
+            const limitCheck = useLimit(ctx.from.id, 1);
+            if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+            try {
+              const res = await createTtpSticker(argsText, freshUser, false);
+              return await sendStickerSafe(ctx, res.buffer, res.filename);
+            } catch (err) {
+              addLimit(ctx.from.id, 1);
+              console.error(`[${formatWib()}] .ttp error:`, formatDetailedError(err), err?.stack || '');
+              return ctx.reply(`Gagal membuat stiker ttp: ${formatDetailedError(err)}. (Limit dikembalikan)`);
+            }
+          }
 
-      if (cmd === 'qc') {
-        const replyMsg = ctx.message.reply_to_message;
-        const repliedText = replyMsg ? (replyMsg.text || replyMsg.caption || '') : '';
-        const parsed = parseQcArgs(argsText, repliedText);
-        if (!parsed.text) {
-          return ctx.reply(
-            'Contoh: .qc dark halo semua\nWarna (EN/ID): dark/hitam, white/putih, blue/biru, red/merah, green/hijau, yellow/kuning, pink, purple/ungu, orange/oren, gray/abu, brown/coklat, cyan/tosca\nAtau reply chat dengan: .qc biru'
-          );
-        }
-        const limitCheck = useLimit(ctx.from.id, 1);
-        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-        try {
-          const targetUser = replyMsg && replyMsg.from ? replyMsg.from : ctx.from;
-          const sender = plainTelegramName(targetUser);
-          const avatarPng = await fetchTelegramAvatarPng(ctx, targetUser.id, 160);
-          const webp = await createQcSticker(parsed.text, sender, parsed.colorKey, freshUser, avatarPng);
-          return await sendStickerSafe(ctx, webp, 'qc.webp');
-        } catch (err) {
-          addLimit(ctx.from.id, 1);
-          console.error(`[${formatWib()}] .qc error:`, err.message);
-          return ctx.reply('Gagal membuat stiker qc. (Limit dikembalikan)');
-        }
-      }
+          if (cmd === 'attp') {
+            if (!argsText) return ctx.reply('Contoh: .attp spideriz bot');
+            const limitCheck = useLimit(ctx.from.id, 1);
+            if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+            try {
+              const res = await withHeavyLock(() => createTtpSticker(argsText, freshUser, true));
+              return await sendStickerSafe(ctx, res.buffer, res.filename, () => createTtpSticker(argsText, freshUser, false));
+            } catch (err) {
+              addLimit(ctx.from.id, 1);
+              console.error(`[${formatWib()}] .attp error:`, formatDetailedError(err), err?.stack || '');
+              return ctx.reply(`Gagal membuat stiker attp: ${formatDetailedError(err)}. (Limit dikembalikan)`);
+            }
+          }
 
-      if (cmd === 'stikerteksip') {
-        const replyMsg = ctx.message.reply_to_message;
-        const repliedText = replyMsg ? (replyMsg.text || replyMsg.caption || '') : '';
-        const targetText = argsText || repliedText;
-        if (!targetText) {
-          return ctx.reply('Contoh: .stikerteksip halo guys atau reply chat dengan .stikerteksip');
-        }
-        const limitCheck = useLimit(ctx.from.id, 1);
-        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-        try {
-          const targetUser = replyMsg && replyMsg.from ? replyMsg.from : ctx.from;
-          const sender = plainTelegramName(targetUser);
-          const webp = await createIphoneTextSticker(targetText, sender, freshUser);
-          return await sendStickerSafe(ctx, webp, 'stikerteksip.webp');
-        } catch (err) {
-          addLimit(ctx.from.id, 1);
-          console.error(`[${formatWib()}] .stikerteksip error:`, err.message);
-          return ctx.reply('Gagal membuat stikerteksip. (Limit dikembalikan)');
-        }
-      }
+          if (cmd === 'qc') {
+            const replyMsg = ctx.message.reply_to_message;
+            const repliedText = replyMsg ? (replyMsg.text || replyMsg.caption || '') : '';
+            const parsed = parseQcArgs(argsText, repliedText);
+            if (!parsed.text) {
+              return ctx.reply(
+                'Contoh: .qc dark halo semua\nWarna (EN/ID): dark/hitam, white/putih, blue/biru, red/merah, green/hijau, yellow/kuning, pink, purple/ungu, orange/oren, gray/abu, brown/coklat, cyan/tosca\nAtau reply chat dengan: .qc biru'
+              );
+            }
+            const limitCheck = useLimit(ctx.from.id, 1);
+            if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+            let qcApiErr = null;
+            const targetUser = replyMsg && replyMsg.from ? replyMsg.from : ctx.from;
+            const sender = plainTelegramName(targetUser);
+            const avatarPng = await fetchTelegramAvatarPng(ctx, targetUser.id, 160);
+            if ((process.env.QC_API_URL || '').trim()) {
+              try {
+                const qcImg = await fetchQcFromApi(parsed.text, sender, parsed.colorKey, freshUser, avatarPng);
+                if (qcImg) {
+                  const normalized = await normalizeStickerWebp512(qcImg);
+                  const wmWebp = await applyStickerWatermark(normalized, freshUser.wm_pack || DEFAULT_WM, freshUser.wm_author || 'faiz @istamina');
+                  return await sendStickerSafe(ctx, wmWebp, 'qc.webp');
+                }
+              } catch (err) {
+                qcApiErr = err;
+                console.error(`[${formatWib()}] .qc API error:`, formatDetailedError(err), err?.bodySnippet || '');
+                if (isStickerTimeoutError(err)) {
+                  addLimit(ctx.from.id, 1);
+                  return ctx.reply('API brat/qc sedang down');
+                }
+              }
+            }
+            try {
+              const webp = await createQcSticker(parsed.text, sender, parsed.colorKey, freshUser, avatarPng);
+              return await sendStickerSafe(ctx, webp, 'qc.webp');
+            } catch (err) {
+              addLimit(ctx.from.id, 1);
+              console.error(`[${formatWib()}] .qc error:`, formatDetailedError(err), err?.stack || '');
+              const reason = qcApiErr
+                ? `API (${formatDetailedError(qcApiErr)}) | Lokal (${formatDetailedError(err)})`
+                : formatDetailedError(err);
+              return ctx.reply(`Gagal membuat stiker qc: ${reason}. (Limit dikembalikan)`);
+            }
+          }
 
-      if (cmd === 'stikerteksip2') {
-        const replyMsg = ctx.message.reply_to_message;
-        const repliedText = replyMsg ? (replyMsg.text || replyMsg.caption || '') : '';
-        const targetText = argsText || repliedText;
-        if (!targetText) {
-          return ctx.reply('Contoh: .stikerteksip2 halo guys atau reply chat dengan .stikerteksip2');
-        }
-        const limitCheck = useLimit(ctx.from.id, 1);
-        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-        try {
-          const targetUser = replyMsg && replyMsg.from ? replyMsg.from : ctx.from;
-          const sender = plainTelegramName(targetUser);
-          const webp = await createIphoneChatQuoteSticker(targetText, sender, freshUser);
-          return await sendStickerSafe(ctx, webp, 'stikerteksip2.webp');
-        } catch (err) {
-          addLimit(ctx.from.id, 1);
-          console.error(`[${formatWib()}] .stikerteksip2 error:`, err.message);
-          return ctx.reply('Gagal membuat stikerteksip2. (Limit dikembalikan)');
-        }
-      }
+          if (cmd === 'stikerteksip') {
+            const replyMsg = ctx.message.reply_to_message;
+            const repliedText = replyMsg ? (replyMsg.text || replyMsg.caption || '') : '';
+            const targetText = argsText || repliedText;
+            if (!targetText) {
+              return ctx.reply('Contoh: .stikerteksip halo guys atau reply chat dengan .stikerteksip');
+            }
+            const limitCheck = useLimit(ctx.from.id, 1);
+            if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+            try {
+              const targetUser = replyMsg && replyMsg.from ? replyMsg.from : ctx.from;
+              const sender = plainTelegramName(targetUser);
+              const webp = await createIphoneTextSticker(targetText, sender, freshUser);
+              return await sendStickerSafe(ctx, webp, 'stikerteksip.webp');
+            } catch (err) {
+              addLimit(ctx.from.id, 1);
+              console.error(`[${formatWib()}] .stikerteksip error:`, formatDetailedError(err), err?.stack || '');
+              return ctx.reply(`Gagal membuat stikerteksip: ${formatDetailedError(err)}. (Limit dikembalikan)`);
+            }
+          }
 
-      if (cmd === 'emojimix') {
-        const pair = parseEmojiMixPair(argsText);
-        if (!pair) return ctx.reply('Contoh: .emojimix 😭+😂 atau .emojimix 😭 😂');
-        const limitCheck = useLimit(ctx.from.id, 1);
-        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-        try {
-          const webp = await createEmojiMixSticker(pair[0], pair[1], freshUser);
-          return await sendStickerSafe(ctx, webp, 'emojimix.webp');
-        } catch (err) {
-          addLimit(ctx.from.id, 1);
-          console.error(`[${formatWib()}] .emojimix error:`, err.message);
-          return ctx.reply('Gagal membuat stiker emojimix. (Limit dikembalikan)');
+          if (cmd === 'stikerteksip2') {
+            const replyMsg = ctx.message.reply_to_message;
+            const repliedText = replyMsg ? (replyMsg.text || replyMsg.caption || '') : '';
+            const targetText = argsText || repliedText;
+            if (!targetText) {
+              return ctx.reply('Contoh: .stikerteksip2 halo guys atau reply chat dengan .stikerteksip2');
+            }
+            const limitCheck = useLimit(ctx.from.id, 1);
+            if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+            try {
+              const targetUser = replyMsg && replyMsg.from ? replyMsg.from : ctx.from;
+              const sender = plainTelegramName(targetUser);
+              const webp = await createIphoneChatQuoteSticker(targetText, sender, freshUser);
+              return await sendStickerSafe(ctx, webp, 'stikerteksip2.webp');
+            } catch (err) {
+              addLimit(ctx.from.id, 1);
+              console.error(`[${formatWib()}] .stikerteksip2 error:`, formatDetailedError(err), err?.stack || '');
+              return ctx.reply(`Gagal membuat stikerteksip2: ${formatDetailedError(err)}. (Limit dikembalikan)`);
+            }
+          }
+
+          if (cmd === 'emojimix') {
+            const pair = parseEmojiMixPair(argsText);
+            if (!pair) return ctx.reply('Contoh: .emojimix 😭+😂 atau .emojimix 😭 😂');
+            const limitCheck = useLimit(ctx.from.id, 1);
+            if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+            try {
+              const webp = await createEmojiMixSticker(pair[0], pair[1], freshUser);
+              return await sendStickerSafe(ctx, webp, 'emojimix.webp');
+            } catch (err) {
+              addLimit(ctx.from.id, 1);
+              console.error(`[${formatWib()}] .emojimix error:`, formatDetailedError(err), err?.stack || '');
+              return ctx.reply(`Gagal membuat stiker emojimix: ${formatDetailedError(err)}. (Limit dikembalikan)`);
+            }
+          }
+        } catch (stickerFatalErr) {
+          console.error(`[${formatWib()}] Sticker handler fatal error (.${cmd}):`, formatDetailedError(stickerFatalErr), stickerFatalErr?.stack || '');
+          return ctx.reply(`Gagal memproses perintah stiker .${cmd}: ${formatDetailedError(stickerFatalErr)}`);
         }
       }
 
@@ -6657,12 +6969,6 @@ function pruneBotCaches() {
 }
 
 if (!IS_VERCEL && require.main === module) {
-  process.on('unhandledRejection', (reason) => {
-    console.error(`[${formatWib()}] UnhandledRejection (bot tetap hidup):`, reason && reason.message ? reason.message : reason);
-  });
-  process.on('uncaughtException', (err) => {
-    console.error(`[${formatWib()}] UncaughtException (bot tetap hidup):`, err && err.message ? err.message : err);
-  });
 
   ensureRemoteReady().finally(() => {
     app.listen(PORT, '0.0.0.0', () => {
