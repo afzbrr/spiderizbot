@@ -171,7 +171,7 @@ Ketik .leave / .stop untuk berhenti, .next untuk ganti pasangan.`;
 const MENU_RANDOM = `MENU RANDOM
 .buylimit
 .buycoin
-.buatgiveaway
+/buatgiveaway
 
 Harga Limit / Coin (QRIS Otomatis):
 200 = 200
@@ -180,7 +180,7 @@ Harga Limit / Coin (QRIS Otomatis):
 
 Cara pakai:
 • Ketik .buylimit 200 atau .buycoin 500 -> kirim bukti bayar QRIS untuk dicek otomatis!
-• Ketik .buatgiveaway di chat pribadi bot untuk bikin giveaway real-time!`;
+• Ketik /buatgiveaway di chat pribadi bot untuk bikin giveaway real-time!`;
 
 const MENU_AI = `MENU AI
 .ngobrolai

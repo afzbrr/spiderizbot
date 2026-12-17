@@ -156,6 +156,7 @@ function initDb() {
       pending_step TEXT DEFAULT '',
       pending_hadiah_name TEXT DEFAULT '',
       post_channel TEXT DEFAULT '',
+      catatan TEXT DEFAULT '',
       builder_chat_id TEXT DEFAULT '',
       builder_msg_id INTEGER DEFAULT 0,
       prompt_msg_id INTEGER DEFAULT 0
@@ -169,6 +170,8 @@ function initDb() {
       chat_id TEXT,
       post_channel TEXT DEFAULT '',
       message_id INTEGER,
+      mirror_chat_id TEXT DEFAULT '',
+      mirror_message_id INTEGER DEFAULT 0,
       finish_message_id INTEGER DEFAULT 0,
       hadiah TEXT,
       syarat TEXT,
@@ -176,6 +179,7 @@ function initDb() {
       duration_text TEXT,
       end_time_ts INTEGER,
       end_time_str TEXT,
+      catatan TEXT DEFAULT '',
       pdn TEXT,
       has_pdn INTEGER DEFAULT 0,
       status TEXT DEFAULT 'active',
@@ -264,11 +268,15 @@ function initDb() {
   ensureColumn('giveaway_drafts', 'pending_step', "TEXT DEFAULT ''");
   ensureColumn('giveaway_drafts', 'pending_hadiah_name', "TEXT DEFAULT ''");
   ensureColumn('giveaway_drafts', 'post_channel', "TEXT DEFAULT ''");
+  ensureColumn('giveaway_drafts', 'catatan', "TEXT DEFAULT ''");
   ensureColumn('giveaway_drafts', 'builder_chat_id', "TEXT DEFAULT ''");
   ensureColumn('giveaway_drafts', 'builder_msg_id', 'INTEGER DEFAULT 0');
   ensureColumn('giveaway_drafts', 'prompt_msg_id', 'INTEGER DEFAULT 0');
   ensureColumn('giveaways', 'post_channel', "TEXT DEFAULT ''");
+  ensureColumn('giveaways', 'mirror_chat_id', "TEXT DEFAULT ''");
+  ensureColumn('giveaways', 'mirror_message_id', 'INTEGER DEFAULT 0');
   ensureColumn('giveaways', 'finish_message_id', 'INTEGER DEFAULT 0');
+  ensureColumn('giveaways', 'catatan', "TEXT DEFAULT ''");
 
   // Clean up malformed / non-user / bot / channel rows from earlier runs
   db.prepare(`
@@ -940,9 +948,12 @@ function importDbSnapshot(snap) {
         INSERT INTO settings (key, value, updated_at)
         VALUES (@key, @value, @updated_at)
         ON CONFLICT(key) DO UPDATE SET
-          value = excluded.value,
-          updated_at = excluded.updated_at
-        WHERE excluded.updated_at >= settings.updated_at
+          value = CASE
+            WHEN settings.key = 'giveaway_seq' THEN CAST(MAX(CAST(COALESCE(NULLIF(settings.value, ''), '0') AS INTEGER), CAST(COALESCE(NULLIF(excluded.value, ''), '0') AS INTEGER)) AS TEXT)
+            ELSE excluded.value
+          END,
+          updated_at = MAX(settings.updated_at, excluded.updated_at)
+        WHERE excluded.updated_at >= settings.updated_at OR settings.key = 'giveaway_seq'
       `);
       for (const s of snap.settings) {
         stmt.run({ key: String(s.key), value: String(s.value ?? ''), updated_at: Number(s.updated_at ?? Date.now()) });
@@ -1024,8 +1035,8 @@ function importDbSnapshot(snap) {
 
     if (Array.isArray(snap.giveaway_drafts)) {
       const stmt = db.prepare(`
-        INSERT OR REPLACE INTO giveaway_drafts (user_id, hadiah, syarat, claim, duration_text, end_time_ts, end_time_str, pdn, has_pdn, pdn_skipped, pending_step, pending_hadiah_name, post_channel, builder_chat_id, builder_msg_id, prompt_msg_id)
-        VALUES (@user_id, @hadiah, @syarat, @claim, @duration_text, @end_time_ts, @end_time_str, @pdn, @has_pdn, @pdn_skipped, @pending_step, @pending_hadiah_name, @post_channel, @builder_chat_id, @builder_msg_id, @prompt_msg_id)
+        INSERT OR REPLACE INTO giveaway_drafts (user_id, hadiah, syarat, claim, duration_text, end_time_ts, end_time_str, pdn, has_pdn, pdn_skipped, pending_step, pending_hadiah_name, post_channel, catatan, builder_chat_id, builder_msg_id, prompt_msg_id)
+        VALUES (@user_id, @hadiah, @syarat, @claim, @duration_text, @end_time_ts, @end_time_str, @pdn, @has_pdn, @pdn_skipped, @pending_step, @pending_hadiah_name, @post_channel, @catatan, @builder_chat_id, @builder_msg_id, @prompt_msg_id)
       `);
       for (const d of snap.giveaway_drafts) {
         stmt.run({
@@ -1042,6 +1053,7 @@ function importDbSnapshot(snap) {
           pending_step: d.pending_step || '',
           pending_hadiah_name: d.pending_hadiah_name || '',
           post_channel: d.post_channel || '',
+          catatan: d.catatan || '',
           builder_chat_id: d.builder_chat_id || '',
           builder_msg_id: Number(d.builder_msg_id ?? 0),
           prompt_msg_id: Number(d.prompt_msg_id ?? 0)
@@ -1051,11 +1063,13 @@ function importDbSnapshot(snap) {
 
     if (Array.isArray(snap.giveaways)) {
       const stmt = db.prepare(`
-        INSERT INTO giveaways (id, giveaway_num, creator_id, creator_name, chat_id, post_channel, message_id, finish_message_id, hadiah, syarat, claim, duration_text, end_time_ts, end_time_str, pdn, has_pdn, status, winners_text, created_at)
-        VALUES (@id, @giveaway_num, @creator_id, @creator_name, @chat_id, @post_channel, @message_id, @finish_message_id, @hadiah, @syarat, @claim, @duration_text, @end_time_ts, @end_time_str, @pdn, @has_pdn, @status, @winners_text, @created_at)
+        INSERT INTO giveaways (id, giveaway_num, creator_id, creator_name, chat_id, post_channel, message_id, mirror_chat_id, mirror_message_id, finish_message_id, hadiah, syarat, claim, duration_text, end_time_ts, end_time_str, catatan, pdn, has_pdn, status, winners_text, created_at)
+        VALUES (@id, @giveaway_num, @creator_id, @creator_name, @chat_id, @post_channel, @message_id, @mirror_chat_id, @mirror_message_id, @finish_message_id, @hadiah, @syarat, @claim, @duration_text, @end_time_ts, @end_time_str, @catatan, @pdn, @has_pdn, @status, @winners_text, @created_at)
         ON CONFLICT(id) DO UPDATE SET
           message_id = COALESCE(NULLIF(excluded.message_id, 0), giveaways.message_id),
           post_channel = COALESCE(NULLIF(excluded.post_channel, ''), giveaways.post_channel),
+          mirror_chat_id = COALESCE(NULLIF(excluded.mirror_chat_id, ''), giveaways.mirror_chat_id),
+          mirror_message_id = CASE WHEN giveaways.mirror_message_id > 0 THEN giveaways.mirror_message_id ELSE excluded.mirror_message_id END,
           finish_message_id = CASE WHEN giveaways.finish_message_id > 0 THEN giveaways.finish_message_id ELSE excluded.finish_message_id END,
           status = CASE WHEN giveaways.status = 'finished' THEN 'finished' ELSE excluded.status END,
           winners_text = CASE WHEN giveaways.winners_text != '' THEN giveaways.winners_text ELSE excluded.winners_text END
@@ -1069,6 +1083,8 @@ function importDbSnapshot(snap) {
           chat_id: String(gw.chat_id || ''),
           post_channel: String(gw.post_channel || ''),
           message_id: Number(gw.message_id ?? 0),
+          mirror_chat_id: String(gw.mirror_chat_id || ''),
+          mirror_message_id: Number(gw.mirror_message_id ?? 0),
           finish_message_id: Number(gw.finish_message_id ?? 0),
           hadiah: gw.hadiah || '[]',
           syarat: gw.syarat || '',
@@ -1076,6 +1092,7 @@ function importDbSnapshot(snap) {
           duration_text: gw.duration_text || '',
           end_time_ts: Number(gw.end_time_ts ?? 0),
           end_time_str: gw.end_time_str || '',
+          catatan: String(gw.catatan || ''),
           pdn: gw.pdn || '',
           has_pdn: Number(gw.has_pdn ?? 0),
           status: gw.status || 'active',
@@ -1202,7 +1219,7 @@ function getGiveawayDraft(userId) {
   const uid = String(userId);
   let row = db.prepare('SELECT * FROM giveaway_drafts WHERE user_id = ?').get(uid);
   if (!row) {
-    db.prepare('INSERT INTO giveaway_drafts (user_id, hadiah, syarat, claim, duration_text, end_time_ts, end_time_str, pdn, has_pdn, pdn_skipped, pending_step, pending_hadiah_name, post_channel, builder_chat_id, builder_msg_id, prompt_msg_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(uid, '[]', '', '', '', 0, '', '', 0, 0, '', '', '', '', 0, 0);
+    db.prepare('INSERT INTO giveaway_drafts (user_id, hadiah, syarat, claim, duration_text, end_time_ts, end_time_str, pdn, has_pdn, pdn_skipped, pending_step, pending_hadiah_name, post_channel, catatan, builder_chat_id, builder_msg_id, prompt_msg_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(uid, '[]', '', '', '', 0, '', '', 0, 0, '', '', '', '', '', 0, 0);
     row = db.prepare('SELECT * FROM giveaway_drafts WHERE user_id = ?').get(uid);
   }
   let hadiah = [];
@@ -1212,6 +1229,7 @@ function getGiveawayDraft(userId) {
     pending_step: row.pending_step || '',
     pending_hadiah_name: row.pending_hadiah_name || '',
     post_channel: row.post_channel || '',
+    catatan: row.catatan || '',
     builder_chat_id: row.builder_chat_id || '',
     builder_msg_id: Number(row.builder_msg_id || 0),
     prompt_msg_id: Number(row.prompt_msg_id || 0),
@@ -1222,8 +1240,8 @@ function getGiveawayDraft(userId) {
 function resetGiveawayDraft(userId) {
   const uid = String(userId);
   db.prepare(`
-    INSERT INTO giveaway_drafts (user_id, hadiah, syarat, claim, duration_text, end_time_ts, end_time_str, pdn, has_pdn, pdn_skipped, pending_step, pending_hadiah_name, post_channel, builder_chat_id, builder_msg_id, prompt_msg_id)
-    VALUES (?, '[]', '', '', '', 0, '', '', 0, 0, '', '', '', '', 0, 0)
+    INSERT INTO giveaway_drafts (user_id, hadiah, syarat, claim, duration_text, end_time_ts, end_time_str, pdn, has_pdn, pdn_skipped, pending_step, pending_hadiah_name, post_channel, catatan, builder_chat_id, builder_msg_id, prompt_msg_id)
+    VALUES (?, '[]', '', '', '', 0, '', '', 0, 0, '', '', '', '', '', 0, 0)
     ON CONFLICT(user_id) DO UPDATE SET
       hadiah = '[]',
       syarat = '',
@@ -1237,6 +1255,7 @@ function resetGiveawayDraft(userId) {
       pending_step = '',
       pending_hadiah_name = '',
       post_channel = '',
+      catatan = '',
       builder_chat_id = '',
       builder_msg_id = 0,
       prompt_msg_id = 0
@@ -1247,8 +1266,8 @@ function resetGiveawayDraft(userId) {
 function saveGiveawayDraft(userId, draft) {
   const uid = String(userId);
   db.prepare(`
-    INSERT INTO giveaway_drafts (user_id, hadiah, syarat, claim, duration_text, end_time_ts, end_time_str, pdn, has_pdn, pdn_skipped, pending_step, pending_hadiah_name, post_channel, builder_chat_id, builder_msg_id, prompt_msg_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO giveaway_drafts (user_id, hadiah, syarat, claim, duration_text, end_time_ts, end_time_str, pdn, has_pdn, pdn_skipped, pending_step, pending_hadiah_name, post_channel, catatan, builder_chat_id, builder_msg_id, prompt_msg_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(user_id) DO UPDATE SET
       hadiah = excluded.hadiah,
       syarat = excluded.syarat,
@@ -1262,6 +1281,7 @@ function saveGiveawayDraft(userId, draft) {
       pending_step = excluded.pending_step,
       pending_hadiah_name = excluded.pending_hadiah_name,
       post_channel = excluded.post_channel,
+      catatan = excluded.catatan,
       builder_chat_id = excluded.builder_chat_id,
       builder_msg_id = excluded.builder_msg_id,
       prompt_msg_id = excluded.prompt_msg_id
@@ -1279,6 +1299,7 @@ function saveGiveawayDraft(userId, draft) {
     draft.pending_step || '',
     draft.pending_hadiah_name || '',
     draft.post_channel || '',
+    draft.catatan || '',
     draft.builder_chat_id || '',
     Number(draft.builder_msg_id || 0),
     Number(draft.prompt_msg_id || 0)
@@ -1291,8 +1312,8 @@ function clearGiveawayDraft(userId) {
 
 function createGiveaway(creatorId, creatorName, chatId, messageId, draft, giveawayNum) {
   const info = db.prepare(`
-    INSERT INTO giveaways (giveaway_num, creator_id, creator_name, chat_id, post_channel, message_id, finish_message_id, hadiah, syarat, claim, duration_text, end_time_ts, end_time_str, pdn, has_pdn, status, winners_text, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 'active', '', ?)
+    INSERT INTO giveaways (giveaway_num, creator_id, creator_name, chat_id, post_channel, message_id, mirror_chat_id, mirror_message_id, finish_message_id, hadiah, syarat, claim, duration_text, end_time_ts, end_time_str, catatan, pdn, has_pdn, status, winners_text, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, '', 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', '', ?)
   `).run(
     Number(giveawayNum),
     String(creatorId),
@@ -1306,6 +1327,7 @@ function createGiveaway(creatorId, creatorName, chatId, messageId, draft, giveaw
     draft.duration_text || '',
     Number(draft.end_time_ts || 0),
     draft.end_time_str || '',
+    String(draft.catatan || ''),
     draft.pdn || '',
     draft.has_pdn ? 1 : 0,
     Date.now()
@@ -1315,6 +1337,10 @@ function createGiveaway(creatorId, creatorName, chatId, messageId, draft, giveaw
 
 function updateGiveawayMessage(id, chatId, messageId) {
   db.prepare('UPDATE giveaways SET chat_id = ?, message_id = ? WHERE id = ?').run(String(chatId), Number(messageId), Number(id));
+}
+
+function setGiveawayMirrorMessage(id, mirrorChatId, mirrorMessageId) {
+  db.prepare('UPDATE giveaways SET mirror_chat_id = ?, mirror_message_id = ? WHERE id = ?').run(String(mirrorChatId || ''), Number(mirrorMessageId || 0), Number(id));
 }
 
 function setGiveawayFinishMessageId(id, finishMessageId) {
@@ -1392,9 +1418,18 @@ function getUserGiveaways(userId) {
   }));
 }
 
-function getNextGiveawayNum(userId) {
-  const row = db.prepare('SELECT COUNT(*) as cnt FROM giveaways WHERE creator_id = ?').get(String(userId));
-  return (row ? Number(row.cnt) : 0) + 1;
+function getNextGiveawayNum() {
+  const seqVal = parseInt(getSetting('giveaway_seq', '0') || '0', 10) || 0;
+  const maxRow = db.prepare('SELECT COALESCE(MAX(giveaway_num), 0) AS m FROM giveaways').get();
+  const maxNum = maxRow ? Number(maxRow.m || 0) : 0;
+  return Math.max(seqVal, maxNum) + 1;
+}
+
+function setGiveawaySeq(num) {
+  const current = parseInt(getSetting('giveaway_seq', '0') || '0', 10) || 0;
+  const next = Math.max(current, Number(num) || 0);
+  setSetting('giveaway_seq', String(next));
+  return next;
 }
 
 function getGiveawayLeaderboard(limit = 20) {
@@ -1471,6 +1506,7 @@ module.exports = {
   clearGiveawayDraft,
   createGiveaway,
   updateGiveawayMessage,
+  setGiveawayMirrorMessage,
   setGiveawayFinishMessageId,
   getFinishedPinnedGiveaways,
   clearGiveawayFinishMessageId,
@@ -1483,5 +1519,6 @@ module.exports = {
   getGiveawayParticipants,
   getUserGiveaways,
   getNextGiveawayNum,
+  setGiveawaySeq,
   getGiveawayLeaderboard
 };
