@@ -7,6 +7,25 @@ const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36
 const CRAWLER_UA = 'WhatsApp/2.23.20.0 A';
 const YT_VR_UA = 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
 
+// Hardcoded public no-key / no-cookie downloader APIs (tanpa Env Var)
+const PUBLIC_DL_APIS = {
+  tikwm: 'https://www.tikwm.com/api/',
+  siputzxSavefrom: 'https://api.siputzx.my.id/api/d/savefrom',
+  siputzx9xBuddy: 'https://api.siputzx.my.id/api/d/9xbuddy',
+  siputzxTiktokV2: 'https://api.siputzx.my.id/api/d/tiktok/v2',
+  siputzxTwitter: 'https://api.siputzx.my.id/api/d/twitter',
+  siputzxFacebook: 'https://api.siputzx.my.id/api/d/facebook',
+  siputzxInstagram: 'https://api.siputzx.my.id/api/d/instagram',
+  siputzxSssInstagram: 'https://api.siputzx.my.id/api/d/sssinstagram',
+  siputzxPinterest: 'https://api.siputzx.my.id/api/d/pinterest',
+  siputzxSpotify: 'https://api.siputzx.my.id/api/d/spotify',
+  davidcyrilTiktok: 'https://apis.davidcyriltech.my.id/download/tiktok',
+  davidcyrilYtmp4: 'https://apis.davidcyriltech.my.id/download/ytmp4',
+  davidcyrilFacebook: 'https://apis.davidcyriltech.my.id/facebook',
+  davidcyrilInstagram: 'https://apis.davidcyriltech.my.id/instagram',
+  davidcyrilPinterest: 'https://apis.davidcyriltech.my.id/pinterest'
+};
+
 function ensureDownloaderTempDir(subName = '') {
   const dir = subName ? path.join(os.tmpdir(), 'spideriz_dl', subName) : path.join(os.tmpdir(), 'spideriz_dl');
   fs.mkdirSync(dir, { recursive: true });
@@ -319,7 +338,7 @@ async function searchYouTubeVideoIds(query) {
 
 async function fetchViaSiputzxSavefrom(url, tracker = null, defaultTitle = 'Media Download') {
   try {
-    const res = await http.get(`https://api.siputzx.my.id/api/d/savefrom?url=${encodeURIComponent(url)}`, { timeout: 11000 });
+    const res = await http.get(`${PUBLIC_DL_APIS.siputzxSavefrom}?url=${encodeURIComponent(url)}`, { timeout: 11000 });
     const rows = Array.isArray(res.data?.data) ? res.data.data : [];
     if (!res.data?.status || rows.length === 0) {
       tracker?.record('siputzx-savefrom', { status: res.status, message: 'Empty savefrom response', bodySnippet: res.data });
@@ -385,10 +404,55 @@ async function fetchViaSiputzxSavefrom(url, tracker = null, defaultTitle = 'Medi
   return null;
 }
 
+async function fetchViaSiputzx9xBuddy(url, tracker = null, defaultTitle = 'Media Download') {
+  try {
+    const res = await http.get(`${PUBLIC_DL_APIS.siputzx9xBuddy}?url=${encodeURIComponent(url)}`, { timeout: 11000 });
+    const d = res.data?.data;
+    const formats = Array.isArray(d?.formats) ? d.formats : [];
+    if (!res.data?.status || formats.length === 0) {
+      tracker?.record('siputzx-9xbuddy', { status: res.status, message: 'Empty 9xbuddy formats', bodySnippet: res.data });
+      return null;
+    }
+    const title = d.title || defaultTitle;
+    const direct = formats
+      .map(f => {
+        const rawUrl = String(f?.url || '').startsWith('//') ? `https:${f.url}` : String(f?.url || '');
+        return { ...f, resolvedUrl: rawUrl };
+      })
+      .filter(f => f && !f.external && /^https?:\/\//i.test(f.resolvedUrl));
+
+    const mp4s = direct
+      .filter(f => String(f.ext || f.type || '').toLowerCase() === 'mp4' || /\.mp4(?:\?|$)/i.test(f.resolvedUrl))
+      .sort((a, b) => (parseInt(String(b.quality || '0'), 10) || 0) - (parseInt(String(a.quality || '0'), 10) || 0));
+    if (mp4s.length > 0) {
+      return {
+        success: true,
+        type: 'video',
+        url: mp4s[0].resolvedUrl,
+        fallbackUrls: mp4s.slice(1, 3).map(x => x.resolvedUrl),
+        title,
+        requiresBufferUpload: true
+      };
+    }
+
+    const imgs = direct.filter(f => /^(jpg|jpeg|png|webp)$/i.test(String(f.ext || f.type || '')));
+    if (imgs.length === 1) {
+      return { success: true, type: 'photo', url: imgs[0].resolvedUrl, title, requiresBufferUpload: true };
+    }
+    if (imgs.length > 1) {
+      return { success: true, type: 'photos', urls: imgs.slice(0, 10).map(x => x.resolvedUrl), title, requiresBufferUpload: true };
+    }
+    tracker?.record('siputzx-9xbuddy', { status: res.status, message: 'No direct playable URL in 9xbuddy formats', bodySnippet: res.data });
+  } catch (err) {
+    tracker?.record('siputzx-9xbuddy', err);
+  }
+  return null;
+}
+
 async function downloadTikTok(url, tracker = null) {
   try {
     const res = await http.post(
-      'https://www.tikwm.com/api/',
+      PUBLIC_DL_APIS.tikwm,
       new URLSearchParams({ url, hd: '1' }).toString(),
       { headers: { 'Content-Type': 'application/x-www-form-urlencoded' } }
     );
@@ -429,7 +493,7 @@ async function downloadTikTok(url, tracker = null) {
 
   // Fallback: Siputzx TikTok v2
   try {
-    const sRes = await http.get(`https://api.siputzx.my.id/api/d/tiktok/v2?url=${encodeURIComponent(url)}`, { timeout: 9000 });
+    const sRes = await http.get(`${PUBLIC_DL_APIS.siputzxTiktokV2}?url=${encodeURIComponent(url)}`, { timeout: 9000 });
     const d = sRes.data?.data;
     if (sRes.data?.status && d) {
       const imgs = Array.isArray(d.images) ? d.images.filter(Boolean) : [];
@@ -445,11 +509,9 @@ async function downloadTikTok(url, tracker = null) {
     tracker?.record('siputzx-tiktok-v2', err);
   }
 
-  // Fallback: DavidCyril TikTok
+  // Fallback: DavidCyril TikTok (public no-key)
   try {
-    const key = (process.env.DAVIDCYRIL_API_KEY || process.env.DOWNLOADER_API_KEY || '').trim();
-    const keyParam = key ? `&apikey=${encodeURIComponent(key)}` : '';
-    const dcRes = await http.get(`https://apis.davidcyriltech.my.id/download/tiktok?url=${encodeURIComponent(url)}${keyParam}`, { timeout: 9000 });
+    const dcRes = await http.get(`${PUBLIC_DL_APIS.davidcyrilTiktok}?url=${encodeURIComponent(url)}`, { timeout: 9000 });
     const vid = dcRes.data?.result?.video || dcRes.data?.result?.hd || dcRes.data?.result?.nowm;
     if (dcRes.data?.success && vid && /^https?:\/\//i.test(vid)) {
       return { success: true, type: 'video', url: vid, title: dcRes.data?.result?.title || 'TikTok Video' };
@@ -584,7 +646,7 @@ async function downloadTwitterX(url, tracker = null) {
 
   // Siputzx Twitter fallback
   try {
-    const spRes = await http.get(`https://api.siputzx.my.id/api/d/twitter?url=${encodeURIComponent(url)}`, { timeout: 9000 });
+    const spRes = await http.get(`${PUBLIC_DL_APIS.siputzxTwitter}?url=${encodeURIComponent(url)}`, { timeout: 9000 });
     const d = spRes.data?.data;
     const vid = d?.downloadLink || d?.video_hd || d?.video_sd || d?.video || d?.url;
     if (spRes.data?.status && vid && /^https?:\/\//i.test(vid)) {
@@ -834,9 +896,24 @@ async function downloadPinterest(url, tracker = null) {
     }
   }
 
-  // Strategy 3: Siputzx SaveFrom fallback (verified 200 OK for Pinterest)
+  // Strategy 3: Public SaveFrom & 9xBuddy fallbacks (no API key)
   const sf = await fetchViaSiputzxSavefrom(resolvedUrl, tracker, 'Pinterest Media');
   if (sf) return sf;
+
+  const xb = await fetchViaSiputzx9xBuddy(resolvedUrl, tracker, 'Pinterest Media');
+  if (xb) return xb;
+
+  try {
+    const dcPin = await http.get(`${PUBLIC_DL_APIS.davidcyrilPinterest}?url=${encodeURIComponent(resolvedUrl)}`, { timeout: 9000 });
+    const dUrl = dcPin.data?.result?.url || dcPin.data?.result?.video || dcPin.data?.result?.image;
+    if (dcPin.data?.success && dUrl && /^https?:\/\//i.test(dUrl)) {
+      const isVid = /\.mp4(?:\?|$)/i.test(dUrl) || dcPin.data?.result?.type === 'video';
+      return { success: true, type: isVid ? 'video' : 'photo', url: dUrl, title: 'Pinterest Media', requiresBufferUpload: true };
+    }
+    tracker?.record('davidcyril-pin', { status: dcPin.status, message: dcPin.data?.message || 'No Pinterest media', bodySnippet: dcPin.data });
+  } catch (err) {
+    tracker?.record('davidcyril-pin', err);
+  }
 
   return null;
 }
@@ -844,7 +921,6 @@ async function downloadPinterest(url, tracker = null) {
 async function downloadFacebook(url, tracker = null) {
   const photoRegex = /facebook\.com\/(?:photo(?:\.php)?|[^/]+\/photos|share\/p)\b|[?&]fbid=\d+/i;
   const videoRegex = /(?:facebook\.com|fb\.watch)\/(?:watch|reel|videos|share\/[vr]|[^/]+\/videos)\b|[?&]v=\d+/i;
-  const fbCookie = (process.env.FB_COOKIE || process.env.FACEBOOK_COOKIE || '').trim();
 
   const headerVariants = [
     {
@@ -854,14 +930,12 @@ async function downloadFacebook(url, tracker = null) {
       'Sec-Fetch-Mode': 'navigate',
       'Sec-Fetch-Site': 'none',
       'Sec-Fetch-User': '?1',
-      'Upgrade-Insecure-Requests': '1',
-      ...(fbCookie ? { Cookie: fbCookie } : {})
+      'Upgrade-Insecure-Requests': '1'
     },
     {
       'User-Agent': CRAWLER_UA,
       Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-      'Accept-Language': 'en-US,en;q=0.9',
-      ...(fbCookie ? { Cookie: fbCookie } : {})
+      'Accept-Language': 'en-US,en;q=0.9'
     }
   ];
 
@@ -903,8 +977,7 @@ async function downloadFacebook(url, tracker = null) {
             type: 'photo',
             url: photoUrl,
             title: extractMetaTag(html, 'og:title') || 'Facebook Photo',
-            requiresBufferUpload: true,
-            headers: fbCookie ? { Cookie: fbCookie } : undefined
+            requiresBufferUpload: true
           };
         }
       }
@@ -990,8 +1063,7 @@ async function downloadFacebook(url, tracker = null) {
     const mbRes = await http.get(mbasicUrl, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
-        Accept: 'text/html,application/xhtml+xml',
-        ...(fbCookie ? { Cookie: fbCookie } : {})
+        Accept: 'text/html,application/xhtml+xml'
       },
       timeout: 11000
     });
@@ -1020,7 +1092,7 @@ async function downloadFacebook(url, tracker = null) {
   // Strategy 4: Facebook plugins/video.php embed fallback
   try {
     const plug = await http.get(`https://www.facebook.com/plugins/video.php?href=${encodeURIComponent(resolvedForMbasic)}`, {
-      headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html', ...(fbCookie ? { Cookie: fbCookie } : {}) },
+      headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html' },
       timeout: 10000
     });
     const pHtml = String(plug.data || '');
@@ -1035,15 +1107,9 @@ async function downloadFacebook(url, tracker = null) {
     tracker?.record('fb-plugin', err);
   }
 
-  // Strategy 5: Siputzx SaveFrom fallback (verified 200 OK for Facebook)
-  const sf = await fetchViaSiputzxSavefrom(url, tracker, 'Facebook Video');
-  if (sf) return sf;
-
-  // Strategy 6: DavidCyril API (supports optional API key env var)
+  // Strategy 5: Public DavidCyril Facebook API (verified 200 OK, no key)
   try {
-    const key = (process.env.DAVIDCYRIL_API_KEY || process.env.DOWNLOADER_API_KEY || '').trim();
-    const keyParam = key ? `&apikey=${encodeURIComponent(key)}` : '';
-    const dcRes = await http.get(`https://apis.davidcyriltech.my.id/facebook?url=${encodeURIComponent(url)}${keyParam}`, { timeout: 9000 });
+    const dcRes = await http.get(`${PUBLIC_DL_APIS.davidcyrilFacebook}?url=${encodeURIComponent(url)}`, { timeout: 9000 });
     const dls = dcRes.data?.result?.downloads;
     const vidUrl = dls?.hd?.url || dls?.sd?.url;
     if (dcRes.data?.success && vidUrl && /^https?:\/\//i.test(vidUrl)) {
@@ -1061,9 +1127,16 @@ async function downloadFacebook(url, tracker = null) {
     tracker?.record('davidcyril-fb', err);
   }
 
-  // Strategy 7: Legacy Siputzx Facebook route
+  // Strategy 6: Public SaveFrom & 9xBuddy fallbacks (no API key)
+  const sf = await fetchViaSiputzxSavefrom(url, tracker, 'Facebook Video');
+  if (sf) return sf;
+
+  const xb = await fetchViaSiputzx9xBuddy(url, tracker, 'Facebook Video');
+  if (xb) return xb;
+
+  // Strategy 7: Siputzx Facebook route
   try {
-    const fbRes = await http.get(`https://api.siputzx.my.id/api/d/facebook?url=${encodeURIComponent(url)}`, { timeout: 9000 });
+    const fbRes = await http.get(`${PUBLIC_DL_APIS.siputzxFacebook}?url=${encodeURIComponent(url)}`, { timeout: 9000 });
     const list = fbRes.data?.data?.downloads;
     if (fbRes.data?.status && Array.isArray(list) && list.length > 0) {
       const hdItem = list.find(d => /hd|720|1080/i.test(String(d.quality || ''))) || list[0];
@@ -1091,13 +1164,11 @@ async function downloadFacebook(url, tracker = null) {
 
 async function downloadInstagram(url, tracker = null) {
   let resolvedUrl = url;
-  const igCookie = (process.env.IG_COOKIE || process.env.INSTAGRAM_COOKIE || '').trim();
-  const igCsrf = (igCookie.match(/(?:^|;\s*)csrftoken=([^;]+)/i) || [])[1] || '';
 
   if (/instagram\.com\/share\//i.test(url)) {
     try {
       const headRes = await http.get(url, {
-        headers: { 'User-Agent': BROWSER_UA, ...(igCookie ? { Cookie: igCookie } : {}) },
+        headers: { 'User-Agent': BROWSER_UA },
         timeout: 9000
       });
       if (headRes.request?.res?.responseUrl) {
@@ -1131,9 +1202,7 @@ async function downloadInstagram(url, tracker = null) {
     'Sec-Fetch-Mode': 'navigate',
     'Sec-Fetch-Site': 'none',
     'Sec-Fetch-User': '?1',
-    'Upgrade-Insecure-Requests': '1',
-    ...(igCookie ? { Cookie: igCookie } : {}),
-    ...(igCsrf ? { 'X-CSRFToken': igCsrf } : {})
+    'Upgrade-Insecure-Requests': '1'
   };
 
   // Strategy 1: Modern Instagram web HTML RelayPrefetchedStreamCache (xig_polaris_media)
@@ -1198,7 +1267,7 @@ async function downloadInstagram(url, tracker = null) {
   if (shortcode) {
     try {
       const res = await http.get(`https://www.instagram.com/p/${shortcode}/embed/captioned/`, {
-        headers: { 'User-Agent': BROWSER_UA, 'Accept-Language': 'en-US,en;q=0.9', ...(igCookie ? { Cookie: igCookie } : {}) },
+        headers: { 'User-Agent': BROWSER_UA, 'Accept-Language': 'en-US,en;q=0.9' },
         timeout: 9000
       });
       const html = String(res.data || '');
@@ -1297,7 +1366,7 @@ async function downloadInstagram(url, tracker = null) {
     }
   }
 
-  // Strategy 4: Instagram GraphQL query fallback (uses IG_COOKIE if configured)
+  // Strategy 4: Instagram GraphQL query fallback (no cookie required)
   if (shortcode) {
     try {
       const gqlParams = new URLSearchParams({
@@ -1309,9 +1378,7 @@ async function downloadInstagram(url, tracker = null) {
           'User-Agent': igPageHeaders['User-Agent'],
           'Content-Type': 'application/x-www-form-urlencoded',
           'X-IG-App-ID': '936619743392459',
-          Referer: `https://www.instagram.com/p/${shortcode}/`,
-          ...(igCookie ? { Cookie: igCookie } : {}),
-          ...(igCsrf ? { 'X-CSRFToken': igCsrf } : {})
+          Referer: `https://www.instagram.com/p/${shortcode}/`
         },
         timeout: 8000
       });
@@ -1357,15 +1424,16 @@ async function downloadInstagram(url, tracker = null) {
     }
   }
 
-  // Strategy 5: Siputzx SaveFrom fallback (replaces timed-out igram route)
+  // Strategy 5: Public SaveFrom & 9xBuddy fallbacks (no API key)
   const sf = await fetchViaSiputzxSavefrom(resolvedUrl, tracker, 'Instagram Media');
   if (sf) return sf;
 
-  // Strategy 6: DavidCyril API (supports optional API key env var)
+  const xb = await fetchViaSiputzx9xBuddy(resolvedUrl, tracker, 'Instagram Media');
+  if (xb) return xb;
+
+  // Strategy 6: Public DavidCyril Instagram API (no key)
   try {
-    const key = (process.env.DAVIDCYRIL_API_KEY || process.env.DOWNLOADER_API_KEY || '').trim();
-    const keyParam = key ? `&apikey=${encodeURIComponent(key)}` : '';
-    const dcIg = await http.get(`https://apis.davidcyriltech.my.id/instagram?url=${encodeURIComponent(resolvedUrl)}${keyParam}`, { timeout: 9000 });
+    const dcIg = await http.get(`${PUBLIC_DL_APIS.davidcyrilInstagram}?url=${encodeURIComponent(resolvedUrl)}`, { timeout: 9000 });
     const dlList = Array.isArray(dcIg.data?.result) ? dcIg.data.result : (dcIg.data?.result?.downloadUrl ? [{ url: dcIg.data.result.downloadUrl, type: dcIg.data.result.type }] : []);
     if (dcIg.data?.success && dlList.length > 0) {
       const items = dlList.map(m => {
@@ -1396,7 +1464,6 @@ async function downloadThreads(url, tracker = null) {
   const normalized = String(url || '').replace(/threads\.net/i, 'threads.com');
   const match = normalized.match(/\/@([^/]+)\/post\/([^/?#]+)/);
   const mediaUrl = match ? `https://www.threads.com/@${match[1]}/post/${match[2]}/media` : normalized;
-  const igCookie = (process.env.IG_COOKIE || process.env.INSTAGRAM_COOKIE || '').trim();
 
   // Strategy 1: Threads /media RelayPrefetchedStreamCache JSON
   try {
@@ -1407,8 +1474,7 @@ async function downloadThreads(url, tracker = null) {
         'Accept-Language': 'en-US,en;q=0.9',
         'Sec-Fetch-Dest': 'document',
         'Sec-Fetch-Mode': 'navigate',
-        'Sec-Fetch-Site': 'none',
-        ...(igCookie ? { Cookie: igCookie } : {})
+        'Sec-Fetch-Site': 'none'
       },
       timeout: 9000
     });
@@ -1478,8 +1544,7 @@ async function downloadThreads(url, tracker = null) {
       const res = await http.get(normalized, {
         headers: {
           'User-Agent': ua,
-          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          ...(igCookie ? { Cookie: igCookie } : {})
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
         },
         timeout: 8000
       });
@@ -1570,7 +1635,7 @@ async function downloadSpotifyOrAppleMusic(platform, url, tracker = null) {
   if (platform === 'spotify') {
     // Primary Spotify API check: Siputzx Spotify downloader
     try {
-      const spRes = await http.get(`https://api.siputzx.my.id/api/d/spotify?url=${encodeURIComponent(url)}`, { timeout: 10000 });
+      const spRes = await http.get(`${PUBLIC_DL_APIS.siputzxSpotify}?url=${encodeURIComponent(url)}`, { timeout: 10000 });
       const d = spRes.data?.data;
       const dlUrl = d?.download || d?.url || d?.audio;
       if (spRes.data?.status && dlUrl && /^https?:\/\//i.test(dlUrl)) {
@@ -1685,37 +1750,6 @@ async function downloadSpotifyOrAppleMusic(platform, url, tracker = null) {
   return null;
 }
 
-async function downloadViaCustomApi(platform, url, tracker = null) {
-  const apiKey = process.env.DOWNLOADER_API_KEY;
-  const cobaltUrl = process.env.COBALT_API_URL;
-  if (cobaltUrl) {
-    try {
-      const headers = { Accept: 'application/json', 'Content-Type': 'application/json' };
-      if (apiKey) headers.Authorization = `Api-Key ${apiKey}`;
-      const res = await http.post(cobaltUrl, {
-        url,
-        downloadMode: (platform === 'spotify' || platform === 'am') ? 'audio' : 'auto',
-        videoQuality: '720'
-      }, { headers });
-      const d = res.data;
-      if (d && (d.status === 'tunnel' || d.status === 'redirect') && d.url) {
-        const fname = String(d.filename || d.url || '').toLowerCase();
-        const isImg = /\.(?:jpg|jpeg|png|webp)(?:\?|$)/i.test(fname);
-        return {
-          success: true,
-          type: (platform === 'spotify' || platform === 'am') ? 'audio' : (isImg ? 'photo' : 'video'),
-          url: d.url,
-          title: d.filename || `${platform.toUpperCase()} Download`
-        };
-      }
-      tracker?.record('cobalt', { status: res.status, message: d?.error?.code || 'No Cobalt media URL', bodySnippet: d });
-    } catch (err) {
-      tracker?.record('cobalt', err);
-    }
-  }
-  return null;
-}
-
 async function downloadYouTubeMedia(url, tracker = null) {
   const vid = extractYouTubeId(url);
   if (!vid) {
@@ -1727,11 +1761,9 @@ async function downloadYouTubeMedia(url, tracker = null) {
   if (direct) return direct;
   tracker?.record('yt-innertube', { status: 403, message: 'YouTube player client blocked/unavailable' });
 
-  // Verified 2026 endpoint (supports optional DAVIDCYRIL_API_KEY)
+  // Verified 2026 public no-key endpoint
   try {
-    const key = (process.env.DAVIDCYRIL_API_KEY || process.env.DOWNLOADER_API_KEY || '').trim();
-    const keyParam = key ? `&apikey=${encodeURIComponent(key)}` : '';
-    const dcRes = await http.get(`https://apis.davidcyriltech.my.id/download/ytmp4?url=${encodeURIComponent(url)}${keyParam}`, { timeout: 12000 });
+    const dcRes = await http.get(`${PUBLIC_DL_APIS.davidcyrilYtmp4}?url=${encodeURIComponent(url)}`, { timeout: 12000 });
     const dUrl = dcRes.data?.result?.download_url || dcRes.data?.result?.url;
     if (dcRes.data?.success && dUrl && /^https?:\/\//i.test(dUrl)) {
       return {
@@ -1747,9 +1779,12 @@ async function downloadYouTubeMedia(url, tracker = null) {
     tracker?.record('davidcyril-ytmp4', err);
   }
 
-  // Verified Siputzx SaveFrom fallback (filters out isConverterUI & returns real CDN MP4 links)
+  // Verified Siputzx SaveFrom & 9xBuddy public fallbacks
   const sf = await fetchViaSiputzxSavefrom(url, tracker, 'YouTube Video');
   if (sf) return sf;
+
+  const xb = await fetchViaSiputzx9xBuddy(url, tracker, 'YouTube Video');
+  if (xb) return xb;
 
   const nt = await fetchYouTubeVideoViaNotube(vid);
   if (nt) return nt;
@@ -1890,9 +1925,6 @@ async function downloadMedia(platform, rawUrl) {
     tracker.record(platform, { status: 400, message: 'URL kosong atau tidak valid' });
     return tracker.buildFailure('URL kosong atau tidak valid');
   }
-
-  const custom = await downloadViaCustomApi(platform, url, tracker);
-  if (custom) return custom;
 
   if (platform === 'tiktok') {
     const res = await downloadTikTok(url, tracker);
