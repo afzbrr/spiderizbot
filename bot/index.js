@@ -2675,20 +2675,17 @@ if (bot) {
     const hadiahList = (gw.hadiah || []).map((h, i) => `${i + 1}. ${h.name} (${h.winners} pemenang)`).join('\n');
     let text =
       `🎉 GIVEAWAY #${gw.giveaway_num} MULAI\n\n` +
-      `HADIAH:\n${hadiahList}\n\n`;
+      `🎁 HADIAH:\n${hadiahList}\n\n`;
     if (gw.syarat) {
-      text += `SYARAT MENGIKUTI:\nWajib join channel: ${gw.syarat}\n\n`;
+      text += `📌 SYARAT MENGIKUTI:\nWajib join channel: ${gw.syarat}\n\n`;
     }
     if (isMirror && (gw.post_channel || gw.chat_id)) {
       text += `📢 Channel Post: ${gw.post_channel || gw.chat_id}\n\n`;
     }
     text +=
-      `Durasi: ${gw.duration_text}\n` +
-      `Selesai: ${gw.end_time_str}\n`;
-    if (gw.catatan) {
-      text += `Catatan: ${gw.catatan}\n`;
-    }
-    text += `\nTotal Peserta: ${participantCount} orang`;
+      `⏰ Durasi: ${gw.duration_text}\n` +
+      `🎊 Selesai: ${gw.end_time_str}\n\n` +
+      `👤 Total Peserta: ${participantCount} orang`;
     return text;
   }
 
@@ -2797,12 +2794,15 @@ if (bot) {
       const claimedOk = finishGiveawayAtomically(fresh.id, JSON.stringify(summaryLines));
       if (!claimedOk) return;
 
+      const catatanSuffix = fresh.catatan && String(fresh.catatan).trim()
+        ? `\nCATATAN: ${String(fresh.catatan).trim()}`
+        : '';
       const finishText =
-        `🥳🏁 GIVEAWAY #${fresh.giveaway_num} SELESAI\n\n` +
-        `🎉 SELAMAT KEPADA PEMENANG 🎉\n\n` +
+        `🎉 GIVEAWAY #${fresh.giveaway_num} SELESAI\n\n` +
+        `SELAMAT KEPADA PEMENANG\n\n` +
         `${winnersLines.join('\n')}\n\n` +
         `TERIMAKASI SUDAH IKUTAN GIVEAWAY\n\n` +
-        `CLAIM HADIAH: ${fresh.claim}`;
+        `CLAIM HADIAH: ${fresh.claim}${catatanSuffix}`;
 
       let finishMsgId = null;
       try {
@@ -2836,12 +2836,9 @@ if (bot) {
           if (Number(fresh.mirror_message_id) > 0) {
             await bot.telegram.editMessageReplyMarkup(fresh.mirror_chat_id, Number(fresh.mirror_message_id), undefined, { inline_keyboard: [] }).catch(() => {});
           }
-          const mirrorFinishText = fresh.post_channel
-            ? `${finishText}\n\n📢 Channel Post: ${fresh.post_channel}`
-            : finishText;
           await bot.telegram.sendMessage(
             fresh.mirror_chat_id,
-            mirrorFinishText,
+            finishText,
             Number(fresh.mirror_message_id) > 0 ? { reply_to_message_id: Number(fresh.mirror_message_id) } : undefined
           );
         } catch (_) {}
@@ -2997,7 +2994,7 @@ if (bot) {
         return ctx.answerCbQuery('Giveaway ini sudah berakhir!', { show_alert: true });
       }
       if (result.notJoined) {
-        return ctx.answerCbQuery(`❌ GAGAL JOIN GIVEAWAY, SILAHKAN MASUK KE CHANNEL ${result.target} DULU`, { show_alert: true });
+        return ctx.answerCbQuery(`❌ GAGAL IKUT GIVEAWAY, SILAHKAN MASUK KE CHANNEL ${result.target} DULU`, { show_alert: true });
       }
       if (result.missingPdn) {
         return ctx.answerCbQuery(`⚠️ Wajib pakai PDN "${result.pdn}" di nama/bio profil Telegram kamu!`, { show_alert: true });
@@ -3446,10 +3443,10 @@ if (bot) {
     `/chpost - Tambah channel/grup tujuan post\n` +
     `/addclaim - Akun untuk claim hadiah\n` +
     `/addtime - Atur waktu / durasi giveaway\n` +
+    `/catatan - Tambah catatan giveaway (ketik "kosong" jika tidak ada)\n` +
     `/data - Refresh preview format lengkap\n` +
     `/post - Posting giveaway\n` +
     `/manualinfowin - Umumkan pemenang manual\n` +
-    `/catatan - Tambah catatan giveaway (ketik "kosong" jika tidak ada)\n` +
     `/cancel - Batalkan giveaway`;
 
   function buildGiveawayFormHeader(userId, draft) {
@@ -3477,18 +3474,16 @@ if (bot) {
       ? draft.hadiah.map((h, i) => `${i + 1}. ${h.name} (${h.winners} pemenang)`).join('\n')
       : '1. (belum diisi — klik /addhadiah)';
     const syaratBlock = draft.syarat
-      ? `SYARAT MENGIKUTI:\nWajib join channel: ${draft.syarat}\n\n`
+      ? `📌 SYARAT MENGIKUTI:\nWajib join channel: ${draft.syarat}\n\n`
       : '';
-    const catatanLine = draft.catatan ? `Catatan: ${draft.catatan}\n` : '';
     return (
       `📋 PREVIEW GIVEAWAY #${nextNum}:\n` +
       `🎉 GIVEAWAY #${nextNum} MULAI\n\n` +
-      `HADIAH:\n${hadiahLines}\n\n` +
+      `🎁 HADIAH:\n${hadiahLines}\n\n` +
       `${syaratBlock}` +
-      `Durasi: ${draft.duration_text || '(belum diisi — klik /addtime)'}\n` +
-      `Selesai: ${draft.end_time_str || '-'}\n` +
-      `${catatanLine}\n` +
-      `Total Peserta: 0 orang`
+      `⏰ Durasi: ${draft.duration_text || '(belum diisi — klik /addtime)'}\n` +
+      `🎊 Selesai: ${draft.end_time_str || '-'}\n\n` +
+      `👤 Total Peserta: 0 orang`
     );
   }
 
@@ -3978,7 +3973,7 @@ if (bot) {
           return ctx.reply(`⚠️ Giveaway #${joinRes.giveawayNum} ini sudah berakhir!`);
         }
         if (joinRes.notJoined) {
-          return ctx.reply(`❌ GAGAL JOIN GIVEAWAY, SILAHKAN MASUK KE CHANNEL ${joinRes.target} DULU`);
+          return ctx.reply(`❌ GAGAL IKUT GIVEAWAY, SILAHKAN MASUK KE CHANNEL ${joinRes.target} DULU`);
         }
         if (joinRes.missingPdn) {
           return ctx.reply(`⚠️ Wajib pakai PDN "${joinRes.pdn}" di nama/bio profil Telegram kamu!`);
