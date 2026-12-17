@@ -2795,14 +2795,15 @@ if (bot) {
       if (!claimedOk) return;
 
       const catatanSuffix = fresh.catatan && String(fresh.catatan).trim()
-        ? `\nCATATAN: ${String(fresh.catatan).trim()}`
+        ? `\n📝 CATATAN: ${String(fresh.catatan).trim()}`
         : '';
       const finishText =
         `🎉 GIVEAWAY #${fresh.giveaway_num} SELESAI\n\n` +
         `SELAMAT KEPADA PEMENANG\n\n` +
+        `🥳 WINNERS\n` +
         `${winnersLines.join('\n')}\n\n` +
         `TERIMAKASI SUDAH IKUTAN GIVEAWAY\n\n` +
-        `CLAIM HADIAH: ${fresh.claim}${catatanSuffix}`;
+        `💌 CLAIM HADIAH: ${fresh.claim}${catatanSuffix}`;
 
       let finishMsgId = null;
       try {
@@ -2926,7 +2927,7 @@ if (bot) {
         return { already: true, count: existingParticipants.length, giveawayNum: latestGw.giveaway_num };
       }
 
-      // Check required channel/group membership (Channel Syarat and/or Post Channel)
+      // Check required channel/group membership (Channel Syarat, Post Channel, and @giveawayspiderizbot)
       const checkTargets = [];
       if (latestGw.syarat && String(latestGw.syarat).trim()) {
         checkTargets.push({ query: String(latestGw.syarat).trim(), label: String(latestGw.syarat).trim() });
@@ -2936,20 +2937,36 @@ if (bot) {
       if (postQuery && !checkTargets.some((t) => t.query.toLowerCase() === postQuery.toLowerCase() || (postLabel && t.label.toLowerCase() === postLabel.toLowerCase()))) {
         checkTargets.push({ query: postQuery, label: postLabel || postQuery });
       }
+      const dirQuery = (latestGw.mirror_chat_id && String(latestGw.mirror_chat_id).trim()) || GIVEAWAY_DIRECTORY_CHANNEL;
+      if (!checkTargets.some((t) => t.query.toLowerCase() === dirQuery.toLowerCase() || t.label.toLowerCase() === GIVEAWAY_DIRECTORY_CHANNEL.toLowerCase())) {
+        checkTargets.push({ query: dirQuery, label: GIVEAWAY_DIRECTORY_CHANNEL });
+      }
 
+      const missingTargets = [];
       for (const target of checkTargets) {
         try {
           const member = await ctx.telegram.getChatMember(target.query, ctx.from.id);
           const st = member && member.status;
           if (['left', 'kicked', 'banned'].includes(st)) {
-            return { notJoined: true, target: target.label };
+            if (!missingTargets.includes(target.label)) {
+              missingTargets.push(target.label);
+            }
           }
         } catch (err) {
           const desc = String((err && (err.description || err.message)) || '').toLowerCase();
           if (/user not found|member not found|participant_id_invalid|user_not_participant/.test(desc)) {
-            return { notJoined: true, target: target.label };
+            if (!missingTargets.includes(target.label)) {
+              missingTargets.push(target.label);
+            }
           }
         }
+      }
+
+      if (missingTargets.length > 0) {
+        const missingLabel = missingTargets.length === 1
+          ? missingTargets[0]
+          : `${missingTargets.slice(0, -1).join(', ')} dan ${missingTargets[missingTargets.length - 1]}`;
+        return { notJoined: true, target: missingLabel };
       }
 
       // Check PDN ONLY if PDN is configured (legacy giveaways)
@@ -4506,7 +4523,7 @@ if (bot) {
             );
           }
 
-          setGiveawaySeq(gwNum);
+          setGiveawaySeq(gwNum, createdGw.created_at);
           updateGiveawayMessage(gwId, targetChatId, sentMsg.message_id);
 
           // Automatically unpin any previously pinned finished giveaway announcements in this chat/channel

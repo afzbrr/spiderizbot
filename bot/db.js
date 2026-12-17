@@ -949,11 +949,17 @@ function importDbSnapshot(snap) {
         VALUES (@key, @value, @updated_at)
         ON CONFLICT(key) DO UPDATE SET
           value = CASE
-            WHEN settings.key = 'giveaway_seq' THEN CAST(MAX(CAST(COALESCE(NULLIF(settings.value, ''), '0') AS INTEGER), CAST(COALESCE(NULLIF(excluded.value, ''), '0') AS INTEGER)) AS TEXT)
+            WHEN settings.key IN ('giveaway_seq', 'giveaway_seq_v2') THEN CAST(MAX(CAST(COALESCE(NULLIF(settings.value, ''), '0') AS INTEGER), CAST(COALESCE(NULLIF(excluded.value, ''), '0') AS INTEGER)) AS TEXT)
+            WHEN settings.key = 'giveaway_v2_reset_ts' THEN CASE
+              WHEN CAST(COALESCE(NULLIF(settings.value, ''), '0') AS INTEGER) > 0 AND CAST(COALESCE(NULLIF(excluded.value, ''), '0') AS INTEGER) > 0
+                THEN CAST(MIN(CAST(settings.value AS INTEGER), CAST(excluded.value AS INTEGER)) AS TEXT)
+              WHEN CAST(COALESCE(NULLIF(excluded.value, ''), '0') AS INTEGER) > 0 THEN excluded.value
+              ELSE settings.value
+            END
             ELSE excluded.value
           END,
           updated_at = MAX(settings.updated_at, excluded.updated_at)
-        WHERE excluded.updated_at >= settings.updated_at OR settings.key = 'giveaway_seq'
+        WHERE excluded.updated_at >= settings.updated_at OR settings.key IN ('giveaway_seq', 'giveaway_seq_v2', 'giveaway_v2_reset_ts')
       `);
       for (const s of snap.settings) {
         stmt.run({ key: String(s.key), value: String(s.value ?? ''), updated_at: Number(s.updated_at ?? Date.now()) });
@@ -1419,16 +1425,23 @@ function getUserGiveaways(userId) {
 }
 
 function getNextGiveawayNum() {
-  const seqVal = parseInt(getSetting('giveaway_seq', '0') || '0', 10) || 0;
-  const maxRow = db.prepare('SELECT COALESCE(MAX(giveaway_num), 0) AS m FROM giveaways').get();
-  const maxNum = maxRow ? Number(maxRow.m || 0) : 0;
+  const seqVal = parseInt(getSetting('giveaway_seq_v2', '0') || '0', 10) || 0;
+  const resetTs = parseInt(getSetting('giveaway_v2_reset_ts', '0') || '0', 10) || 0;
+  let maxNum = 0;
+  if (resetTs > 0) {
+    const maxRow = db.prepare('SELECT COALESCE(MAX(giveaway_num), 0) AS m FROM giveaways WHERE created_at >= ?').get(resetTs);
+    maxNum = maxRow ? Number(maxRow.m || 0) : 0;
+  }
   return Math.max(seqVal, maxNum) + 1;
 }
 
-function setGiveawaySeq(num) {
-  const current = parseInt(getSetting('giveaway_seq', '0') || '0', 10) || 0;
+function setGiveawaySeq(num, createdAtTs = 0) {
+  const current = parseInt(getSetting('giveaway_seq_v2', '0') || '0', 10) || 0;
   const next = Math.max(current, Number(num) || 0);
-  setSetting('giveaway_seq', String(next));
+  if (!getSetting('giveaway_v2_reset_ts', '')) {
+    setSetting('giveaway_v2_reset_ts', String(Number(createdAtTs) > 0 ? Number(createdAtTs) : Date.now()));
+  }
+  setSetting('giveaway_seq_v2', String(next));
   return next;
 }
 
