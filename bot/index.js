@@ -62,7 +62,7 @@ const express = require('express');
 const axios = require('axios');
 const sharp = require('sharp');
 const opentype = require('opentype.js');
-const { Telegraf, Markup } = require('telegraf');
+const { Telegraf, Telegram, Markup } = require('telegraf');
 const { GoogleGenAI, Type } = require('@google/genai');
 
 // Pure-JS TTF font outlines (100% immune to missing OS fonts / fontconfig on Vercel Lambda)
@@ -547,9 +547,9 @@ function injectWebpExifChunk(webpBuf, exifPayload) {
 const STICKER_MAX_DIMENSION = 512;     // Ukuran dimensi stiker (512x512 px)
 const STICKER_MAX_BYTES = 256 * 1024;  // Maksimal ukuran file stiker 256 KB
 const STICKER_QUEUE_DELAY_MS = 1000;   // Jeda 1 detik antar kirim stiker di antrian
-const STICKER_SEND_TIMEOUT_MS = 30000; // Timeout 30 detik untuk sendSticker
+const STICKER_SEND_TIMEOUT_MS = 10000; // Timeout 10 detik untuk sendSticker
 const STICKER_SEND_RETRIES = 2;        // Retry otomatis 2x saat ECONNRESET / socket hang up
-const STICKER_RETRY_DELAY_MS = 2000;   // Jeda 2 detik antar retry
+const STICKER_RETRY_DELAY_MS = 1000;   // Jeda 1 detik antar retry
 
 const stickerQueueStorage = new AsyncLocalStorage();
 let stickerQueueChain = Promise.resolve();
@@ -564,6 +564,23 @@ function runInStickerQueue(taskFn) {
   );
   stickerQueueChain = run.catch(() => {});
   return run;
+}
+
+function withStickerDeadline(taskFn, timeoutMs = 34000) {
+  let timer = null;
+  return Promise.race([
+    Promise.resolve().then(taskFn),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const err = new Error('Waktu pembuatan/kirim stiker habis (timeout)');
+        err.code = 'ETIMEDOUT';
+        err.isStickerApiTimeout = true;
+        reject(err);
+      }, timeoutMs);
+    })
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
 }
 
 async function applyStickerWatermark(webpBuffer, packName = DEFAULT_WM, authorName = 'faiz @istamina') {
@@ -656,11 +673,117 @@ async function normalizeStickerWebp512(inputBuffer, { lossless = false, maxBytes
   return out;
 }
 
+function uploadStickerNativeHttps(token, chatId, filePath, safeName, fileSize, replyParamsJson, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const boundary = `----SpiderizSticker${crypto.randomBytes(8).toString('hex')}`;
+    const mimeType = safeName.endsWith('.webm') ? 'video/webm' : 'image/webp';
+    const fields = [`--${boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n${String(chatId)}\r\n`];
+    if (replyParamsJson) {
+      fields.push(`--${boundary}\r\nContent-Disposition: form-data; name="reply_parameters"\r\n\r\n${replyParamsJson}\r\n`);
+    }
+    fields.push(`--${boundary}\r\nContent-Disposition: form-data; name="sticker"; filename="${safeName}"\r\nContent-Type: ${mimeType}\r\n\r\n`);
+    const headBuf = Buffer.from(fields.join(''), 'utf8');
+    const tailBuf = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
+    const totalLength = headBuf.length + fileSize + tailBuf.length;
+
+    let settled = false;
+    let stream = null;
+    let timer = null;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (stream && !stream.destroyed) {
+        try { stream.destroy(); } catch (_) {}
+      }
+      if (err) reject(err);
+      else resolve(val);
+    };
+
+    const req = https.request(
+      {
+        hostname: 'api.telegram.org',
+        port: 443,
+        path: `/bot${token}/sendSticker`,
+        method: 'POST',
+        agent: false,
+        headers: {
+          'Content-Type': `multipart/form-data; boundary=${boundary}`,
+          'Content-Length': String(totalLength),
+          Connection: 'close'
+        }
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8');
+          let parsed = null;
+          try { parsed = JSON.parse(raw); } catch (_) {}
+          if (res.statusCode >= 200 && res.statusCode < 300 && parsed && parsed.ok) {
+            return finish(null, parsed.result);
+          }
+          const desc = (parsed && parsed.description) || raw.slice(0, 180) || `HTTP ${res.statusCode}`;
+          const apiErr = new Error(desc);
+          apiErr.httpStatus = res.statusCode;
+          apiErr.description = desc;
+          apiErr.response = {
+            error_code: (parsed && parsed.error_code) || res.statusCode,
+            description: desc,
+            parameters: parsed && parsed.parameters ? parsed.parameters : undefined
+          };
+          finish(apiErr);
+        });
+      }
+    );
+
+    timer = setTimeout(() => {
+      const toErr = new Error(`STICKER_SEND_TIMEOUT: upload sendSticker melebihi ${timeoutMs}ms`);
+      toErr.code = 'ETIMEDOUT';
+      try { req.destroy(toErr); } catch (_) {}
+      finish(toErr);
+    }, timeoutMs);
+
+    req.on('error', (err) => finish(err));
+
+    try {
+      req.write(headBuf);
+      stream = fs.createReadStream(filePath, { highWaterMark: 32 * 1024, autoClose: true });
+      stream.on('error', (sErr) => {
+        try { req.destroy(sErr); } catch (_) {}
+        finish(sErr);
+      });
+      stream.on('end', () => {
+        if (!settled && !req.destroyed) {
+          req.end(tailBuf);
+        }
+      });
+      stream.pipe(req, { end: false });
+    } catch (writeErr) {
+      finish(writeErr);
+    }
+  });
+}
+
 async function sendStickerBufferViaStream(ctx, buf, targetFilename) {
   const tmpDir = ensureTempDir('sp_send_');
   const safeName = path.basename(String(targetFilename || 'sticker.webp')).replace(/[^a-zA-Z0-9._-]/g, '_') || 'sticker.webp';
   const tmpFile = path.join(tmpDir, safeName);
   fs.writeFileSync(tmpFile, buf);
+  const fileSize = fs.statSync(tmpFile).size;
+
+  const canUseNativeHttps = Boolean(
+    BOT_TOKEN &&
+    ctx &&
+    ctx.chat &&
+    ctx.chat.id &&
+    ctx.telegram &&
+    ctx.telegram.callApi === Telegram.prototype.callApi
+  );
+  const replyMsgId = isGroupChat(ctx) && ctx.message && ctx.message.message_id ? ctx.message.message_id : null;
+  let replyParamsJson = replyMsgId
+    ? JSON.stringify({ message_id: replyMsgId, allow_sending_without_reply: true })
+    : '';
 
   try {
     let lastErr = null;
@@ -671,37 +794,57 @@ async function sendStickerBufferViaStream(ctx, buf, targetFilename) {
         await new Promise((resolve) => setTimeout(resolve, STICKER_QUEUE_DELAY_MS - elapsedSinceLast));
       }
 
-      const stream = fs.createReadStream(tmpFile, { autoClose: true });
-      stream.on('error', () => {});
-      let timer = null;
-      const closeStreamSafe = () =>
-        new Promise((resolve) => {
-          if (stream.destroyed || stream.closed) return resolve();
-          const done = () => resolve();
-          stream.once('close', done);
-          try { stream.destroy(); } catch (_) { resolve(); }
-          setTimeout(resolve, 60);
-        });
-
       try {
-        const result = await Promise.race([
-          ctx.replyWithSticker({ source: stream, filename: safeName }),
-          new Promise((_, reject) => {
-            timer = setTimeout(() => {
-              const toErr = new Error(`STICKER_SEND_TIMEOUT: upload sendSticker melebihi ${STICKER_SEND_TIMEOUT_MS}ms`);
-              toErr.code = 'ETIMEDOUT';
-              try { stream.destroy(toErr); } catch (_) {}
-              reject(toErr);
-            }, STICKER_SEND_TIMEOUT_MS);
-          })
-        ]);
-        clearTimeout(timer);
-        await closeStreamSafe();
+        let result;
+        if (canUseNativeHttps) {
+          try {
+            result = await uploadStickerNativeHttps(BOT_TOKEN, ctx.chat.id, tmpFile, safeName, fileSize, replyParamsJson, STICKER_SEND_TIMEOUT_MS);
+          } catch (firstErr) {
+            const firstMsg = String((firstErr && (firstErr.description || firstErr.message)) || '');
+            const firstCode = firstErr && (firstErr.httpStatus || firstErr.response?.error_code);
+            if (replyParamsJson && firstCode === 400 && /message to (?:be )?repl(?:y|ied) not found|REPLY_MESSAGE_ID_INVALID|replied message not found|reply_parameters/i.test(firstMsg)) {
+              replyParamsJson = '';
+              result = await uploadStickerNativeHttps(BOT_TOKEN, ctx.chat.id, tmpFile, safeName, fileSize, '', STICKER_SEND_TIMEOUT_MS);
+            } else if (firstCode === 429 || /Too Many Requests|retry after/i.test(firstMsg)) {
+              const retrySec = Number(firstErr?.response?.parameters?.retry_after || 2);
+              const waitMs = Math.min(Math.max(1, retrySec) * 1000 + 250, 6000);
+              await new Promise((r) => setTimeout(r, waitMs));
+              result = await uploadStickerNativeHttps(BOT_TOKEN, ctx.chat.id, tmpFile, safeName, fileSize, replyParamsJson, STICKER_SEND_TIMEOUT_MS);
+            } else {
+              throw firstErr;
+            }
+          }
+        } else {
+          const stream = fs.createReadStream(tmpFile, { autoClose: true });
+          stream.on('error', () => {});
+          let timer = null;
+          const closeStreamSafe = () =>
+            new Promise((resolve) => {
+              if (stream.destroyed || stream.closed) return resolve();
+              stream.once('close', () => resolve());
+              try { stream.destroy(); } catch (_) { resolve(); }
+              setTimeout(resolve, 60);
+            });
+          try {
+            result = await Promise.race([
+              ctx.replyWithSticker({ source: stream, filename: safeName }),
+              new Promise((_, reject) => {
+                timer = setTimeout(() => {
+                  const toErr = new Error(`STICKER_SEND_TIMEOUT: upload sendSticker melebihi ${STICKER_SEND_TIMEOUT_MS}ms`);
+                  toErr.code = 'ETIMEDOUT';
+                  try { stream.destroy(toErr); } catch (_) {}
+                  reject(toErr);
+                }, STICKER_SEND_TIMEOUT_MS);
+              })
+            ]);
+          } finally {
+            clearTimeout(timer);
+            await closeStreamSafe();
+          }
+        }
         lastStickerSentAt = Date.now();
         return result;
       } catch (err) {
-        clearTimeout(timer);
-        await closeStreamSafe();
         lastStickerSentAt = Date.now();
         lastErr = err;
         console.error(
@@ -900,40 +1043,44 @@ async function fetchBratFromApi(text, isAnimated = false) {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
     Accept: 'image/*,*/*;q=0.8'
   };
-  let lastErr = null;
-  for (const endpoint of endpoints) {
-    try {
-      const params = isAnimated && endpoint.includes('siputzx') ? { text, isAnimated: 'true' } : { text };
-      const res = await axios.get(endpoint, {
-        params,
-        responseType: 'arraybuffer',
-        timeout: 12000,
-        headers
-      });
-      const ct = String(res.headers?.['content-type'] || '').toLowerCase();
-      const buf = Buffer.from(res.data || '');
-      if (ct.includes('application/json') || ct.includes('text/') || buf.length < 256) {
-        const snippet = serializeErrorBodySnippet(buf, 200);
-        const e = new Error(`Brat API (${endpoint}) returned invalid payload (${ct || 'unknown'}): ${snippet || 'empty body'}`);
-        e.httpStatus = res.status;
-        e.bodySnippet = snippet;
-        throw e;
+  const controllers = endpoints.map(() => new AbortController());
+  const abortAll = (skipIdx = -1) => {
+    controllers.forEach((c, idx) => {
+      if (idx !== skipIdx && !c.signal.aborted) {
+        try { c.abort(); } catch (_) {}
       }
-      return { buffer: buf, contentType: ct };
-    } catch (err) {
-      if (isStickerTimeoutError(err)) {
-        err.isStickerApiTimeout = true;
-      }
-      if (!err.httpStatus && err.response?.status) {
-        err.httpStatus = err.response.status;
-      }
-      if (!err.bodySnippet && err.response?.data) {
-        err.bodySnippet = serializeErrorBodySnippet(err.response.data, 200);
-      }
-      lastErr = err;
-    }
+    });
+  };
+  try {
+    return await Promise.any(
+      endpoints.map(async (endpoint, idx) => {
+        const params = isAnimated && endpoint.includes('siputzx') ? { text, isAnimated: 'true' } : { text };
+        const res = await axios.get(endpoint, {
+          params,
+          responseType: 'arraybuffer',
+          timeout: 3500,
+          signal: controllers[idx].signal,
+          headers
+        });
+        const ct = String(res.headers?.['content-type'] || '').toLowerCase();
+        const buf = Buffer.from(res.data || '');
+        if (ct.includes('application/json') || ct.includes('text/') || buf.length < 256) {
+          const snippet = serializeErrorBodySnippet(buf, 200);
+          const e = new Error(`Brat API (${endpoint}) returned invalid payload (${ct || 'unknown'}): ${snippet || 'empty body'}`);
+          e.httpStatus = res.status;
+          e.bodySnippet = snippet;
+          throw e;
+        }
+        abortAll(idx);
+        return { buffer: buf, contentType: ct };
+      })
+    );
+  } catch (aggErr) {
+    abortAll(-1);
+    const firstErr = (aggErr && Array.isArray(aggErr.errors) && aggErr.errors[0]) || aggErr;
+    if (firstErr && isStickerTimeoutError(firstErr)) firstErr.isStickerApiTimeout = true;
+    throw firstErr || new Error('Semua API publik brat gagal merespons');
   }
-  throw lastErr || new Error('Semua API publik brat gagal merespons');
 }
 
 async function fetchQcFromApi(text, senderName, colorKey, _user, _avatarPngBuffer = null) {
@@ -958,27 +1105,34 @@ async function fetchQcFromApi(text, senderName, colorKey, _user, _avatarPngBuffe
     }]
   };
 
-  let lastErr = null;
-  for (const endpoint of QC_PUBLIC_APIS) {
-    try {
-      const res = await axios.post(endpoint, body, { headers, timeout: 10000 });
-      const b64 = res.data?.result?.image || res.data?.image || res.data?.data?.image;
-      if (b64 && typeof b64 === 'string') {
-        return Buffer.from(b64.replace(/^data:image\/\w+;base64,/, ''), 'base64');
+  const controllers = QC_PUBLIC_APIS.map(() => new AbortController());
+  const abortAll = (skipIdx = -1) => {
+    controllers.forEach((c, idx) => {
+      if (idx !== skipIdx && !c.signal.aborted) {
+        try { c.abort(); } catch (_) {}
       }
-      const e = new Error(`QC API (${endpoint}) returned no image: ${serializeErrorBodySnippet(res.data, 180)}`);
-      e.httpStatus = res.status;
-      throw e;
-    } catch (err) {
-      if (isStickerTimeoutError(err)) {
-        err.isStickerApiTimeout = true;
-      }
-      if (!err.httpStatus && err.response?.status) err.httpStatus = err.response.status;
-      if (!err.bodySnippet && err.response?.data) err.bodySnippet = serializeErrorBodySnippet(err.response.data, 180);
-      lastErr = err;
-    }
+    });
+  };
+  try {
+    return await Promise.any(
+      QC_PUBLIC_APIS.map(async (endpoint, idx) => {
+        const res = await axios.post(endpoint, body, { headers, timeout: 3500, signal: controllers[idx].signal });
+        const b64 = res.data?.result?.image || res.data?.image || res.data?.data?.image;
+        if (b64 && typeof b64 === 'string') {
+          abortAll(idx);
+          return Buffer.from(b64.replace(/^data:image\/\w+;base64,/, ''), 'base64');
+        }
+        const e = new Error(`QC API (${endpoint}) returned no image: ${serializeErrorBodySnippet(res.data, 180)}`);
+        e.httpStatus = res.status;
+        throw e;
+      })
+    );
+  } catch (aggErr) {
+    abortAll(-1);
+    const firstErr = (aggErr && Array.isArray(aggErr.errors) && aggErr.errors[0]) || aggErr;
+    if (firstErr && isStickerTimeoutError(firstErr)) firstErr.isStickerApiTimeout = true;
+    throw firstErr || new Error('Semua API publik qc gagal merespons');
   }
-  throw lastErr || new Error('Semua API publik qc gagal merespons');
 }
 
 async function fetchTtpFromApi(text, isAnimated = false) {
@@ -987,28 +1141,40 @@ async function fetchTtpFromApi(text, isAnimated = false) {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
     Accept: 'image/*,*/*;q=0.8'
   };
-  let lastErr = null;
-  for (const endpoint of endpoints) {
-    try {
-      const res = await axios.get(endpoint, {
-        params: { text },
-        responseType: 'arraybuffer',
-        timeout: 4500,
-        headers
-      });
-      const ct = String(res.headers?.['content-type'] || '').toLowerCase();
-      const buf = Buffer.from(res.data || '');
-      if (ct.includes('application/json') || ct.includes('text/') || buf.length < 256) {
-        const e = new Error(`TTP API (${endpoint}) returned invalid payload (${ct || 'unknown'})`);
-        e.httpStatus = res.status;
-        throw e;
+  const controllers = endpoints.map(() => new AbortController());
+  const abortAll = (skipIdx = -1) => {
+    controllers.forEach((c, idx) => {
+      if (idx !== skipIdx && !c.signal.aborted) {
+        try { c.abort(); } catch (_) {}
       }
-      return { buffer: buf, contentType: ct };
-    } catch (err) {
-      lastErr = err;
-    }
+    });
+  };
+  try {
+    return await Promise.any(
+      endpoints.map(async (endpoint, idx) => {
+        const res = await axios.get(endpoint, {
+          params: { text },
+          responseType: 'arraybuffer',
+          timeout: 3200,
+          signal: controllers[idx].signal,
+          headers
+        });
+        const ct = String(res.headers?.['content-type'] || '').toLowerCase();
+        const buf = Buffer.from(res.data || '');
+        if (ct.includes('application/json') || ct.includes('text/') || buf.length < 256) {
+          const e = new Error(`TTP API (${endpoint}) returned invalid payload (${ct || 'unknown'})`);
+          e.httpStatus = res.status;
+          throw e;
+        }
+        abortAll(idx);
+        return { buffer: buf, contentType: ct };
+      })
+    );
+  } catch (aggErr) {
+    abortAll(-1);
+    const firstErr = (aggErr && Array.isArray(aggErr.errors) && aggErr.errors[0]) || aggErr;
+    throw firstErr || new Error('API publik ttp/attp tidak tersedia');
   }
-  throw lastErr || new Error('API publik ttp/attp tidak tersedia');
 }
 
 async function createBratSticker(text, user) {
@@ -2460,6 +2626,59 @@ const groupMetaSyncCache = new Map();
 const groupNoticeCooldown = new Map();
 const memberTrackCache = new Map();
 const gameWrongCooldown = new Map();
+const infoChannelJoinCache = new Map();
+const INFO_CHANNEL_USERNAME = '@spiderizbotinfo';
+const GROUP_WELCOME_BOT_TEXT =
+  `HALO SPIDERIZ BOT DISINI, ketik .menu untuk melihat semua menu\n` +
+  `jangan lupa masuk ke channel info bot:\n` +
+  `@spiderizbotinfo\n` +
+  `dan channel list giveaway:\n` +
+  `@giveawayspiderizbot`;
+
+async function isJoinedInfoChannel(ctx, userId, bypassCache = false) {
+  const uid = String(userId || '').trim();
+  if (!uid || uid === OWNER_ID) return true;
+  if (!bypassCache) {
+    const cached = infoChannelJoinCache.get(uid);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.value;
+    }
+  }
+  try {
+    const member = await Promise.race([
+      ctx.telegram.getChatMember(INFO_CHANNEL_USERNAME, Number(uid)),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 4000))
+    ]);
+    const st = member && member.status;
+    let joined = false;
+    if (st === 'creator' || st === 'administrator' || st === 'member') {
+      joined = true;
+    } else if (st === 'restricted') {
+      joined = member.is_member !== false;
+    }
+    infoChannelJoinCache.set(uid, { value: joined, expiresAt: Date.now() + (joined ? 60000 : 5000) });
+    return joined;
+  } catch (err) {
+    const desc = String((err && (err.description || err.message)) || '').toLowerCase();
+    if (/user not found|member not found|participant_id_invalid|user_not_participant/.test(desc)) {
+      infoChannelJoinCache.set(uid, { value: false, expiresAt: Date.now() + 5000 });
+      return false;
+    }
+    return true;
+  }
+}
+
+async function replyMustJoinInfoChannel(ctx) {
+  const kb = Markup.inlineKeyboard([
+    [Markup.button.url('📢 Masuk Channel Info Bot', 'https://t.me/spiderizbotinfo')],
+    [Markup.button.callback('✅ Saya Sudah Masuk, Cek Sekarang', 'check_join_info')]
+  ]);
+  return ctx.reply(
+    `⚠️ Wajib join channel info bot dulu sebelum memakai SPIDERIZ BOT!\n\n` +
+    `Silahkan masuk ke ${INFO_CHANNEL_USERNAME} dulu, lalu klik tombol cek di bawah atau ketik ulang perintahmu.`,
+    kb
+  );
+}
 
 // Concurrency semaphore for heavy commands (downloads/ffmpeg/AI) with timeout safety so hung tasks never leak slots
 const MAX_HEAVY_CONCURRENT = 5;
@@ -2609,23 +2828,11 @@ async function ensureGroupReady(ctx) {
   if (!isGroupChat(ctx)) return { ok: true, group: null };
   const chatId = String(ctx.chat.id);
   let grp = getGroup(chatId, ctx.chat.title || 'Grup Telegram');
-  if (grp.is_approved === 1) {
-    return { ok: true, group: grp };
-  }
-  const reqRow = db.prepare('SELECT status FROM group_requests WHERE group_id = ? ORDER BY created_at DESC LIMIT 1').get(chatId);
-  if (reqRow && reqRow.status === 'rejected' && !isOwner(ctx)) {
-    return { ok: false, group: grp, status: 'rejected' };
-  }
-  if (isOwner(ctx)) {
+  if (grp.is_approved !== 1) {
     setGroupApproved(chatId, true);
-    return { ok: true, group: getGroup(chatId) };
+    grp = getGroup(chatId);
   }
-  const botAdmin = await isBotAdminInGroup(ctx);
-  if (botAdmin || !reqRow || reqRow.status === 'approved') {
-    setGroupApproved(chatId, true);
-    return { ok: true, group: getGroup(chatId) };
-  }
-  return { ok: false, group: grp, status: reqRow ? reqRow.status : 'pending' };
+  return { ok: true, group: grp };
 }
 
 async function findGroupTargetUser(ctx, argText = '', options = {}) {
@@ -2867,7 +3074,196 @@ if (bot) {
     return ctx.reply(WELCOME_TEXT);
   });
 
-  // Group Add / Admin Promotion Approval Flow (Popup only, ZERO chat in group)
+  bot.action('check_join_info', async (ctx) => {
+    try {
+      infoChannelJoinCache.delete(String(ctx.from.id));
+      const joined = await isJoinedInfoChannel(ctx, ctx.from.id, true);
+      if (!joined) {
+        return ctx.answerCbQuery('Kamu belum masuk ke @spiderizbotinfo! Masuk dulu lalu tekan cek lagi.', { show_alert: true });
+      }
+      await ctx.answerCbQuery('✅ Berhasil! Kamu sudah masuk @spiderizbotinfo.', { show_alert: false });
+      const freshUser = getUser(ctx.from.id, ctx.from);
+      try {
+        await ctx.editMessageText(`✅ Terima kasih sudah masuk ${INFO_CHANNEL_USERNAME}! Bot sekarang siap digunakan.\n\nKetik .menu untuk melihat semua daftar menu.`);
+      } catch (_) {
+        await ctx.reply(getMainMenu(freshUser, isOwner(ctx))).catch(() => {});
+      }
+    } catch (e) {
+      console.error(`[${formatWib()}] check_join_info error:`, e.message);
+    }
+  });
+
+  function buildLeaderboardPaginationKeyboard(prefix, page, totalPages) {
+    const nav = [];
+    if (page > 1) nav.push(Markup.button.callback('⬅️ Sebelumnya', `${prefix}:${page - 1}`));
+    if (page < totalPages) nav.push(Markup.button.callback('Selanjutnya ➡️', `${prefix}:${page + 1}`));
+    return nav.length > 0 ? Markup.inlineKeyboard([nav]) : {};
+  }
+
+  function renderLeaderboardUserPage(requestedPage = 1) {
+    const perPage = 10;
+    const allReal = getAllUsers().sort((a, b) => {
+      const ownDiff = Number(String(b.id) === OWNER_ID || b.is_owner === 1) - Number(String(a.id) === OWNER_ID || a.is_owner === 1);
+      if (ownDiff !== 0) return ownDiff;
+      const coinDiff = Number(b.coin || 0) - Number(a.coin || 0);
+      if (coinDiff !== 0) return coinDiff;
+      const postDiff = Number(b.total_postingan || 0) - Number(a.total_postingan || 0);
+      if (postDiff !== 0) return postDiff;
+      return Number(b.level || 1) - Number(a.level || 1);
+    });
+    if (allReal.length === 0) return null;
+    const totalPages = Math.max(1, Math.ceil(allReal.length / perPage));
+    const page = Math.max(1, Math.min(totalPages, Number(requestedPage) || 1));
+    const startIdx = (page - 1) * perPage;
+    const slice = allReal.slice(startIdx, startIdx + perPage);
+    const header =
+      `👥 <b>User List</b>\n\n` +
+      `Total: <b>${allReal.length.toLocaleString('id-ID')} Users</b>\n` +
+      `Halaman: <b>${page} dari ${totalPages}</b>`;
+    const rows = slice.map((u, idx) => {
+      const rank = startIdx + idx + 1;
+      const isOwn = String(u.id) === OWNER_ID || u.is_owner === 1;
+      const cleanName = escapeHtml(u.name || (isOwn ? 'Faiz' : 'Pengguna'));
+      const uname = u.push_name ? ` (@${escapeHtml(String(u.push_name).replace(/^@+/, ''))})` : '';
+      const lvlVal = Number(u.level ?? 1);
+      if (isOwn) {
+        return (
+          `<b>${rank}. ${cleanName} [OWNER]</b>${uname}\n` +
+          `   ├── 💰 Coin: Unlimited\n` +
+          `   ├── ⭐ Lv: ${lvlVal}\n` +
+          `   └── 🔥 Limit: Unlimited`
+        );
+      }
+      const coinVal = Number(u.coin ?? 0).toLocaleString('id-ID');
+      const limitVal = Number(u.limit_count ?? 0).toLocaleString('id-ID');
+      return (
+        `<b>${rank}. ${cleanName}</b>${uname}\n` +
+        `   ├── 💰 Coin: ${coinVal}\n` +
+        `   ├── ⭐ Lv: ${lvlVal}\n` +
+        `   └── 🔥 Limit: ${limitVal}`
+      );
+    });
+    return {
+      text: `${header}\n\n${rows.join('\n\n')}`,
+      extra: { parse_mode: 'HTML', ...buildLeaderboardPaginationKeyboard('lb_user', page, totalPages) }
+    };
+  }
+
+  async function renderLeaderboardGroupPage(ctx, requestedPage = 1) {
+    const perPage = 10;
+    const allGroups = getAllGroups().sort((a, b) => {
+      const mDiff = Number(b.member_count || 0) - Number(a.member_count || 0);
+      if (mDiff !== 0) return mDiff;
+      return Number(a.created_at || 0) - Number(b.created_at || 0);
+    });
+    if (allGroups.length === 0) return null;
+    const totalPages = Math.max(1, Math.ceil(allGroups.length / perPage));
+    const page = Math.max(1, Math.min(totalPages, Number(requestedPage) || 1));
+    const startIdx = (page - 1) * perPage;
+    const pageSlice = allGroups.slice(startIdx, startIdx + perPage);
+
+    const refreshedSlice = (await Promise.all(
+      pageSlice.map(async (g) => {
+        let link = g.link || '';
+        let name = g.name || 'Grup Telegram';
+        let memberCount = Number(g.member_count || 0);
+        try {
+          const chatInfo = await Promise.race([
+            ctx.telegram.getChat(g.id),
+            new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 1500))
+          ]);
+          if (chatInfo && chatInfo.type === 'channel') {
+            deleteGroupRecord(g.id);
+            return null;
+          }
+          if (chatInfo && chatInfo.title) name = chatInfo.title;
+          if (chatInfo && chatInfo.username) {
+            link = `https://t.me/${chatInfo.username}`;
+          } else if (!link) {
+            try {
+              link = await Promise.race([
+                ctx.telegram.exportChatInviteLink(g.id),
+                new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 1500))
+              ]);
+            } catch (_) {}
+          }
+          try {
+            memberCount = await Promise.race([
+              ctx.telegram.getChatMembersCount(g.id),
+              new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 1500))
+            ]);
+          } catch (_) {}
+          getGroup(g.id, name, link, memberCount);
+        } catch (_) {}
+        return { id: g.id, name, link, memberCount };
+      })
+    )).filter(Boolean);
+
+    const displayGroups = refreshedSlice.length > 0 ? refreshedSlice : pageSlice.map((g) => ({
+      id: g.id,
+      name: g.name || 'Grup Telegram',
+      link: g.link || '',
+      memberCount: Number(g.member_count || 0)
+    }));
+    const currentTotal = getAllGroups().length || allGroups.length;
+    const finalTotalPages = Math.max(1, Math.ceil(currentTotal / perPage));
+    const finalPage = Math.max(1, Math.min(finalTotalPages, page));
+    const header =
+      `👥 <b>Group List</b>\n\n` +
+      `Total: <b>${currentTotal.toLocaleString('id-ID')} Groups</b>\n` +
+      `Halaman: <b>${finalPage} dari ${finalTotalPages}</b>`;
+    const blocks = displayGroups.map((g, idx) => {
+      const rank = startIdx + idx + 1;
+      const safeTitle = escapeHtml(g.name || 'Grup Telegram');
+      const safeCount = Number(g.memberCount || 0).toLocaleString('id-ID');
+      const linkLine = g.link ? `🔗 ${escapeHtml(g.link)}` : `🔒 <i>Grup Privat</i>`;
+      return (
+        `<b>${rank}. ${safeTitle}</b>\n` +
+        `   ├── 👥 ${safeCount} members\n` +
+        `   └── ${linkLine}`
+      );
+    });
+    return {
+      text: `${header}\n\n${blocks.join('\n\n')}`,
+      extra: {
+        parse_mode: 'HTML',
+        link_preview_options: { is_disabled: true },
+        ...buildLeaderboardPaginationKeyboard('lb_grup', finalPage, finalTotalPages)
+      }
+    };
+  }
+
+  bot.action(/^lb_user:(\d+)$/, async (ctx) => {
+    if (!isOwner(ctx)) {
+      return ctx.answerCbQuery('Khusus owner!', { show_alert: true });
+    }
+    const page = parseInt(ctx.match[1], 10) || 1;
+    const rendered = renderLeaderboardUserPage(page);
+    if (!rendered) {
+      return ctx.answerCbQuery('Belum ada data user Telegram.', { show_alert: true });
+    }
+    await ctx.answerCbQuery().catch(() => {});
+    try {
+      await ctx.editMessageText(rendered.text, rendered.extra);
+    } catch (_) {}
+  });
+
+  bot.action(/^lb_grup:(\d+)$/, async (ctx) => {
+    if (!isOwner(ctx)) {
+      return ctx.answerCbQuery('Khusus owner!', { show_alert: true });
+    }
+    const page = parseInt(ctx.match[1], 10) || 1;
+    const rendered = await renderLeaderboardGroupPage(ctx, page);
+    if (!rendered) {
+      return ctx.answerCbQuery('Belum ada data grup.', { show_alert: true });
+    }
+    await ctx.answerCbQuery().catch(() => {});
+    try {
+      await ctx.editMessageText(rendered.text, rendered.extra);
+    } catch (_) {}
+  });
+
+  // Group Add / Admin Promotion: Auto-approve immediately and send group welcome on fresh join
   bot.on('my_chat_member', async (ctx) => {
     try {
       const update = ctx.myChatMember;
@@ -2875,51 +3271,24 @@ if (bot) {
       const chat = update.chat;
       if (chat.type !== 'group' && chat.type !== 'supergroup') return;
 
+      const oldStatus = update.old_chat_member && update.old_chat_member.status;
       const newStatus = update.new_chat_member && update.new_chat_member.status;
-      const fromUser = update.from;
       invalidateGroupCaches(chat.id);
 
       if (!newStatus || newStatus === 'left' || newStatus === 'kicked') return;
 
-      const groupRow = getGroup(chat.id, chat.title || 'Grup Telegram');
-      const botIsAdmin = newStatus === 'administrator' || newStatus === 'creator';
+      getGroup(chat.id, chat.title || 'Grup Telegram');
+      setGroupApproved(chat.id, true);
+      updateGroupRequestStatus(chat.id, 'approved');
 
-      // Owner Faiz adds bot -> auto-approve silently (no chat in group)
-      if (fromUser && String(fromUser.id) === OWNER_ID) {
-        setGroupApproved(chat.id, true);
-        return;
-      }
-
-      // Already approved earlier -> stay silent on status change
-      if (groupRow.is_approved === 1) {
-        return;
-      }
-
-      // Pending Owner Faiz approval: stay completely silent in group, notify Owner Faiz privately
-      const reqId = fromUser ? String(fromUser.id) : '0';
-      const reqName = fromUser
-        ? ([fromUser.first_name, fromUser.last_name].filter(Boolean).join(' ') || fromUser.username || 'Pengguna')
-        : 'Pengguna';
-      const reqUsername = fromUser && fromUser.username ? fromUser.username : '';
-
-      createGroupRequest(chat.id, chat.title || 'Grup Telegram', reqId, reqName, reqUsername, botIsAdmin);
-
-      const unameLabel = reqUsername ? `@${reqUsername}` : `ID: ${reqId}`;
-      const notifText = `📩 PERMINTAAN MASUKIN BOT KE GRUP\n\nGrup: ${chat.title || 'Grup Telegram'}\nID Grup: ${chat.id}\nPengaju: ${reqName} (${unameLabel})\nStatus Bot: ${botIsAdmin ? '✅ Sudah Admin' : '⚠️ Belum Admin'}\nWaktu: ${formatWib()}\n\nSetujui bot aktif di grup ini?`;
-
-      try {
-        await ctx.telegram.sendMessage(
-          OWNER_ID,
-          notifText,
-          Markup.inlineKeyboard([
-            [
-              Markup.button.callback('✅ Setuju', `approve_grp:${chat.id}:${reqId}`),
-              Markup.button.callback('❌ Tolak', `reject_grp:${chat.id}:${reqId}`)
-            ]
-          ])
-        );
-      } catch (err) {
-        console.error(`[${formatWib()}] Gagal kirim notif persetujuan ke owner:`, err.message);
+      const isFreshJoin = !oldStatus || oldStatus === 'left' || oldStatus === 'kicked';
+      if (isFreshJoin) {
+        const noticeKey = `grp_join_welcome:${chat.id}`;
+        const lastSent = groupNoticeCooldown.get(noticeKey) || 0;
+        if (Date.now() - lastSent > 10000) {
+          groupNoticeCooldown.set(noticeKey, Date.now());
+          await ctx.telegram.sendMessage(chat.id, GROUP_WELCOME_BOT_TEXT).catch(() => {});
+        }
       }
     } catch (e) {
       console.error(`[${formatWib()}] my_chat_member error:`, e.message);
@@ -3565,13 +3934,17 @@ if (bot) {
     const caption = (ctx.message.caption || '').trim().toLowerCase();
     const isStickerCaption = /^[./](stiker|sticker|s)(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption);
     if (isStickerCaption) {
+      if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
+        return replyMustJoinInfoChannel(ctx);
+      }
       const limitCheck = useLimit(ctx.from.id, 1);
       if (!limitCheck.ok) {
         return ctx.reply(LIMIT_EXHAUSTED_TEXT);
       }
       const user = getUser(ctx.from.id, ctx.from);
+      ctx.sendChatAction('choose_sticker').catch(() => {});
       try {
-        await runInStickerQueue(async () => {
+        await withStickerDeadline(async () => {
           const photos = ctx.message.photo;
           const largest = photos[photos.length - 1];
           const wmWebp = await withHeavyLock(async () => {
@@ -3743,10 +4116,14 @@ if (bot) {
 
       const caption = (ctx.message.caption || '').trim().toLowerCase();
       if (/^[./](stiker|sticker|s)(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption)) {
+        if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
+          return replyMustJoinInfoChannel(ctx);
+        }
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+        ctx.sendChatAction('choose_sticker').catch(() => {});
         try {
-          await runInStickerQueue(async () => {
+          await withStickerDeadline(async () => {
             const webmBuf = await withHeavyLock(async () => {
               const link = await ctx.telegram.getFileLink(ctx.message.video.file_id);
               const res = await axios.get(link.href, { responseType: 'arraybuffer', timeout: 25000, maxContentLength: 20 * 1024 * 1024 });
@@ -3767,6 +4144,9 @@ if (bot) {
       }
 
       if (/^[./]toaudio(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption)) {
+        if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
+          return replyMustJoinInfoChannel(ctx);
+        }
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         try {
@@ -3814,10 +4194,14 @@ if (bot) {
       }
       const caption = (ctx.message.caption || '').trim().toLowerCase();
       if (/^[./](stiker|sticker|s)(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption)) {
+        if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
+          return replyMustJoinInfoChannel(ctx);
+        }
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+        ctx.sendChatAction('choose_sticker').catch(() => {});
         try {
-          await runInStickerQueue(async () => {
+          await withStickerDeadline(async () => {
             const webmBuf = await withHeavyLock(async () => {
               const link = await ctx.telegram.getFileLink(ctx.message.animation.file_id);
               const res = await axios.get(link.href, { responseType: 'arraybuffer', timeout: 25000, maxContentLength: 20 * 1024 * 1024 });
@@ -3860,11 +4244,15 @@ if (bot) {
       const mime = String((doc && doc.mime_type) || '').toLowerCase();
       const caption = (ctx.message.caption || '').trim().toLowerCase();
       if (doc && /^[./](stiker|sticker|s)(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption) && (mime.startsWith('image/') || mime.startsWith('video/'))) {
+        if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
+          return replyMustJoinInfoChannel(ctx);
+        }
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         const user = getUser(ctx.from.id, ctx.from);
+        ctx.sendChatAction('choose_sticker').catch(() => {});
         try {
-          await runInStickerQueue(async () => {
+          await withStickerDeadline(async () => {
             const out = await withHeavyLock(async () => {
               const link = await ctx.telegram.getFileLink(doc.file_id);
               const res = await axios.get(link.href, { responseType: 'arraybuffer', timeout: 25000, maxContentLength: 20 * 1024 * 1024 });
@@ -4324,12 +4712,9 @@ if (bot) {
         }
       }
 
-      const isDotCmd = text.startsWith('.');
       let groupReady = { ok: true, group: null };
       if (isGroupChat(ctx)) {
         groupReady = await ensureGroupReady(ctx);
-        if (!groupReady.ok && groupReady.status === 'rejected' && !isOwner(ctx)) return;
-        if (!groupReady.ok && !isDotCmd && text.toLowerCase() !== 'bot') return;
       }
 
       if (isPrivateBotBlocked(ctx)) {
@@ -4338,15 +4723,6 @@ if (bot) {
 
       // 1. PRIORITY HANDLER: "bot" (Group & Private, checks OWNER_ID first)
       if (text.toLowerCase().trim() === 'bot') {
-        if (isGroupChat(ctx) && !groupReady.ok) {
-          if (groupReady.status === 'rejected') return;
-          const lastWarn = groupNoticeCooldown.get(`unapp:${ctx.chat.id}`) || 0;
-          if (Date.now() - lastWarn > 15000) {
-            groupNoticeCooldown.set(`unapp:${ctx.chat.id}`, Date.now());
-            return ctx.reply('⏳ Grup ini menunggu persetujuan Owner Faiz (@istamina). Jadikan bot Admin grup atau tunggu ACC Owner.');
-          }
-          return;
-        }
         if (isOwner(ctx)) {
           return ctx.reply('HALO FAIZ GANTENG, BOT ONLINE YA ABANGKU 🔥');
         } else {
@@ -4494,21 +4870,16 @@ if (bot) {
         args = argsText ? argsText.split(/\s+/) : [];
       }
 
-      // Group guard: pending/rejected groups require Owner ACC; only admin-moderation commands strictly require bot admin status
+      if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
+        return replyMustJoinInfoChannel(ctx);
+      }
+
+      // Group guard: only admin-moderation commands require bot admin status
       const botAdminRequiredCmds = new Set([
         'open', 'close', 'pinchat', 'unpinchat', 'add', 'acc',
         'antilink', 'antibadword', 'addbadword', 'antifoto', 'antistiker', 'antivideo', 'antitagsw', 'welcome'
       ]);
       if (isGroupChat(ctx) && !isOwner(ctx)) {
-        if (!groupReady.ok) {
-          if (groupReady.status === 'rejected') return;
-          const lastWarn = groupNoticeCooldown.get(`unapp:${ctx.chat.id}`) || 0;
-          if (Date.now() - lastWarn > 15000) {
-            groupNoticeCooldown.set(`unapp:${ctx.chat.id}`, Date.now());
-            return ctx.reply('⏳ Grup ini belum mendapat persetujuan Owner Faiz (@istamina). Jadikan bot Admin grup atau tunggu ACC Owner.');
-          }
-          return;
-        }
         if (botAdminRequiredCmds.has(cmd) && !(await isBotAdminInGroup(ctx))) {
           return ctx.reply('⚠️ Bot wajib dijadikan Admin grup dulu agar bisa menjalankan fitur pengaturan/moderasi grup ini!');
         }
@@ -4550,6 +4921,8 @@ if (bot) {
         if (isGroupChat(ctx)) {
           return ctx.reply(getMainMenu(freshUser, isOwner(ctx)));
         }
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         return handleAnonymousStart(ctx);
       }
 
@@ -4561,6 +4934,8 @@ if (bot) {
         if (isGroupChat(ctx)) {
           return ctx.reply('Fitur anonymous hanya bisa dipakai di chat pribadi dengan bot!');
         }
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         await handleAnonymousStop(ctx, true);
         return handleAnonymousStart(ctx);
       }
@@ -5168,30 +5543,9 @@ if (bot) {
         };
 
         if (cmd === 'leaderboarduser') {
-          const allReal = getAllUsers();
-          const top = getTopUsers(50);
-          if (top.length === 0) return ctx.reply('Belum ada data user Telegram.');
-          const privateCount = allReal.filter(u => Number(u.used_private) === 1).length;
-          const header =
-            `🏆 <b>LEADERBOARD USER SPIDERIZ BOT</b>\n` +
-            `👥 Total User: <b>${allReal.length}</b>  •  💬 Pakai di Pribadi: <b>${privateCount}</b>\n` +
-            `━━━━━━━━━━━━━━━━━━`;
-          const rows = top.map((u, idx) => {
-            const isOwn = String(u.id) === OWNER_ID || u.is_owner === 1;
-            const cleanName = escapeHtml(u.name || (isOwn ? 'Faiz' : 'Pengguna'));
-            const uname = u.push_name ? ` (@${escapeHtml(String(u.push_name).replace(/^@+/, ''))})` : '';
-            if (isOwn) {
-              return `👑 <b>${idx + 1}. ${cleanName} [OWNER]</b>${uname}\n     🪙 Unlimited Coin  •  🔥 Unlimited Limit`;
-            }
-            const coinVal = Number(u.coin ?? 0).toLocaleString('id-ID');
-            const limitVal = Number(u.limit_count ?? 0).toLocaleString('id-ID');
-            const lvlVal = Number(u.level ?? 1);
-            const scopeTag = Number(u.used_private) === 1 && Number(u.used_group) === 1
-              ? 'Pribadi & Grup'
-              : (Number(u.used_private) === 1 ? 'Pribadi' : 'Grup');
-            return `${rankBadge(idx)} <b>${idx + 1}. ${cleanName}</b>${uname}\n     🪙 ${coinVal} Coin  •  🔥 ${limitVal} Limit  •  ⭐ Lv ${lvlVal}  •  📍 ${scopeTag}`;
-          });
-          return sendHtmlBlockChunks(header, rows);
+          const rendered = renderLeaderboardUserPage(1);
+          if (!rendered) return ctx.reply('Belum ada data user Telegram.');
+          return ctx.reply(rendered.text, rendered.extra);
         }
 
         if (cmd === 'leaderboardlimit') {
@@ -5221,68 +5575,9 @@ if (bot) {
         }
 
         if (cmd === 'leaderboardgrup') {
-          const candidates = getTopGroups(30);
-          if (candidates.length === 0) return ctx.reply('Belum ada data grup.');
-
-          const refreshed = [];
-          const concurrency = 5;
-          for (let start = 0; start < candidates.length; start += concurrency) {
-            const batch = candidates.slice(start, start + concurrency);
-            const settled = await Promise.all(batch.map(async (g) => {
-              let link = g.link || '';
-              let name = g.name || 'Grup Telegram';
-              let memberCount = Number(g.member_count || 0);
-              try {
-                const chatInfo = await Promise.race([
-                  ctx.telegram.getChat(g.id),
-                  new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 2500))
-                ]);
-                if (chatInfo && chatInfo.type === 'channel') {
-                  deleteGroupRecord(g.id);
-                  return null;
-                }
-                if (chatInfo && chatInfo.title) name = chatInfo.title;
-                if (chatInfo && chatInfo.username) {
-                  link = `https://t.me/${chatInfo.username}`;
-                } else if (!link) {
-                  try {
-                    link = await Promise.race([
-                      ctx.telegram.exportChatInviteLink(g.id),
-                      new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 2000))
-                    ]);
-                  } catch (_) {}
-                }
-                try {
-                  memberCount = await Promise.race([
-                    ctx.telegram.getChatMembersCount(g.id),
-                    new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 2000))
-                  ]);
-                } catch (_) {}
-                getGroup(g.id, name, link, memberCount);
-              } catch (_) {}
-              return { id: g.id, name, link, memberCount };
-            }));
-            for (const item of settled) {
-              if (item) refreshed.push(item);
-            }
-          }
-
-          if (refreshed.length === 0) return ctx.reply('Belum ada data grup aktif.');
-          refreshed.sort((a, b) => (b.memberCount || 0) - (a.memberCount || 0));
-
-          const header =
-            `🏆 <b>LEADERBOARD GRUP SPIDERIZ BOT</b>\n` +
-            `🏘️ Total Grup: <b>${refreshed.length}</b>\n` +
-            `━━━━━━━━━━━━━━━━━━`;
-          const blocks = refreshed.map((g, idx) => {
-            const safeTitle = escapeHtml(g.name || 'Grup Telegram');
-            const safeCount = Number(g.memberCount || 0).toLocaleString('id-ID');
-            const linkLine = g.link
-              ? `🔗 ${escapeHtml(g.link)}`
-              : `🔒 <i>Grup Privat</i>`;
-            return `${rankBadge(idx)} <b>${idx + 1}. ${safeTitle}</b>\n     👥 ${safeCount} Member\n     ${linkLine}`;
-          });
-          return sendHtmlBlockChunks(header, blocks, { link_preview_options: { is_disabled: true } });
+          const rendered = await renderLeaderboardGroupPage(ctx, 1);
+          if (!rendered) return ctx.reply('Belum ada data grup.');
+          return ctx.reply(rendered.text, rendered.extra);
         }
       }
 
@@ -5345,7 +5640,7 @@ if (bot) {
               `Error: ${message.slice(0, 160)}\n` +
               (bodySnippet ? `Body: ${bodySnippet.slice(0, 160)}\n` : '') +
               `URL: ${url.slice(0, 180)}`;
-            await ctx.telegram.sendMessage(OWNER_ID, ownerMsg).catch(() => {});
+            ctx.telegram.sendMessage(OWNER_ID, ownerMsg).catch(() => {});
           }
 
           addLimit(ctx.from.id, 1);
@@ -5370,9 +5665,25 @@ if (bot) {
         };
 
         await ctx.reply('⏳ Sedang mengunduh tanpa watermark...');
+        const dlDeadlineAt = Date.now() + 36000;
+        const remainingDlMs = () => Math.max(1000, dlDeadlineAt - Date.now());
+        const withDlCap = (promise) => {
+          let t = null;
+          return Promise.race([
+            promise,
+            new Promise((_, rej) => {
+              t = setTimeout(() => {
+                const e = new Error('Download timeout (melebihi batas waktu respon)');
+                e.code = 'ETIMEDOUT';
+                rej(e);
+              }, remainingDlMs());
+            })
+          ]).finally(() => { if (t) clearTimeout(t); });
+        };
+
         let result;
         try {
-          result = await withHeavyLock(() => downloadMedia(platform, url));
+          result = await withDlCap(withHeavyLock(() => downloadMedia(platform, url), Math.min(26000, remainingDlMs())));
         } catch (err) {
           return await reportDownloaderFailure('extract', {
             httpStatus: err?.httpStatus || err?.response?.status || null,
@@ -5388,6 +5699,7 @@ if (bot) {
         }
 
         try {
+          await withDlCap((async () => {
           const remuxHlsToMp4Buffer = async (hlsUrl, allowFfmpeg = true) => {
             const parsedUrl = new URL(hlsUrl);
             if (!['https:', 'http:'].includes(parsedUrl.protocol)) {
@@ -5569,6 +5881,8 @@ if (bot) {
             }
           }
           throw lastMediaErr || new Error('No playable media URL');
+          })());
+          return;
         } catch (sendErr) {
           return await reportDownloaderFailure('transfer', {
             httpStatus: sendErr?.httpStatus || sendErr?.response?.status || null,
@@ -5596,9 +5910,25 @@ if (bot) {
           () => ctx.reply(`🎵 Sedang mencari lagu resmi "${songQuery}"...`)
         ).catch(() => {});
 
+        const songDeadlineAt = Date.now() + 36000;
+        const remainingSongMs = () => Math.max(1000, songDeadlineAt - Date.now());
+        const withSongCap = (promise) => {
+          let t = null;
+          return Promise.race([
+            promise,
+            new Promise((_, rej) => {
+              t = setTimeout(() => {
+                const e = new Error('Pencarian/pengiriman lagu timeout');
+                e.code = 'ETIMEDOUT';
+                rej(e);
+              }, remainingSongMs());
+            })
+          ]).finally(() => { if (t) clearTimeout(t); });
+        };
+
         let result;
         try {
-          result = await withHeavyLock(() => downloadSongByTitle(songQuery), 30000);
+          result = await withSongCap(withHeavyLock(() => downloadSongByTitle(songQuery), Math.min(22000, remainingSongMs())));
         } catch (err) {
           console.error(`[${formatWib()}] downloadSongByTitle error:`, err.message);
           result = { success: false };
@@ -5611,49 +5941,51 @@ if (bot) {
         }
 
         try {
-          let buffer = result.buffer || null;
-          let contentType = String(result.contentType || '').toLowerCase();
-          if (!buffer) {
-            const dl = await withHeavyLock(() =>
-              downloadUrlWithMeta(result.url, result.headers || {}, 48 * 1024 * 1024)
+          return await withSongCap((async () => {
+            let buffer = result.buffer || null;
+            let contentType = String(result.contentType || '').toLowerCase();
+            if (!buffer) {
+              const dl = await withHeavyLock(() =>
+                downloadUrlWithMeta(result.url, result.headers || {}, 48 * 1024 * 1024),
+                Math.min(20000, remainingSongMs())
+              );
+              buffer = dl.buffer;
+              contentType = String(dl.contentType || '').toLowerCase();
+            }
+            if (!buffer || buffer.length < 4096) {
+              throw new Error('Empty audio buffer');
+            }
+
+            let thumbBuf = null;
+            if (result.thumbnailUrl) {
+              try {
+                const tRes = await axios.get(result.thumbnailUrl, { responseType: 'arraybuffer', timeout: 3500 });
+                if (tRes.data && Buffer.byteLength(tRes.data) > 512) {
+                  thumbBuf = await sharp(Buffer.from(tRes.data))
+                    .resize(320, 320, { fit: 'cover' })
+                    .jpeg({ quality: 82 })
+                    .toBuffer();
+                }
+              } catch (_) {}
+            }
+
+            const songTitle = String(result.title || songQuery).trim();
+            const songArtist = String(result.artist || 'Original Artist').trim();
+            const safeBase = `${songArtist} - ${songTitle}`.replace(/[\\/:*?"<>|]/g, '').trim().slice(0, 72) || 'lagu';
+            const ext = contentType.includes('mpeg') ? 'mp3' : (contentType.includes('ogg') ? 'ogg' : 'm4a');
+            const audioExtra = {
+              title: songTitle,
+              performer: songArtist,
+              caption: `🎵 ${songTitle} — ${songArtist}\n\nSPIDERIZ BOT`,
+              ...(result.duration > 0 ? { duration: Math.round(result.duration) } : {}),
+              ...(thumbBuf ? { thumbnail: { source: thumbBuf } } : {})
+            };
+
+            return await safeTelegramCall(
+              () => ctx.replyWithAudio({ source: buffer, filename: `${safeBase}.${ext}` }, { ...audioExtra, reply_to_message_id: ctx.message.message_id }),
+              () => ctx.replyWithAudio({ source: buffer, filename: `${safeBase}.${ext}` }, audioExtra)
             );
-            buffer = dl.buffer;
-            contentType = String(dl.contentType || '').toLowerCase();
-          }
-          if (!buffer || buffer.length < 4096) {
-            throw new Error('Empty audio buffer');
-          }
-
-          let thumbBuf = null;
-          if (result.thumbnailUrl) {
-            try {
-              const tRes = await axios.get(result.thumbnailUrl, { responseType: 'arraybuffer', timeout: 4000 });
-              if (tRes.data && Buffer.byteLength(tRes.data) > 512) {
-                thumbBuf = await sharp(Buffer.from(tRes.data))
-                  .resize(320, 320, { fit: 'cover' })
-                  .jpeg({ quality: 82 })
-                  .toBuffer();
-              }
-            } catch (_) {}
-          }
-
-          const songTitle = String(result.title || songQuery).trim();
-          const songArtist = String(result.artist || 'Original Artist').trim();
-          const safeBase = `${songArtist} - ${songTitle}`.replace(/[\\/:*?"<>|]/g, '').trim().slice(0, 72) || 'lagu';
-          const ext = contentType.includes('mpeg') ? 'mp3' : (contentType.includes('ogg') ? 'ogg' : 'm4a');
-          const audioExtra = {
-            title: songTitle,
-            performer: songArtist,
-            caption: `🎵 ${songTitle} — ${songArtist}\n\nSPIDERIZ BOT`,
-            ...(result.duration > 0 ? { duration: Math.round(result.duration) } : {}),
-            ...(thumbBuf ? { thumbnail: { source: thumbBuf } } : {})
-          };
-
-          await safeTelegramCall(
-            () => ctx.replyWithAudio({ source: buffer, filename: `${safeBase}.${ext}` }, { ...audioExtra, reply_to_message_id: ctx.message.message_id }),
-            () => ctx.replyWithAudio({ source: buffer, filename: `${safeBase}.${ext}` }, audioExtra)
-          );
-          return;
+          })());
         } catch (sendErr) {
           console.error(`[${formatWib()}] .lagu send error:`, sendErr.message);
           addLimit(ctx.from.id, 1);
@@ -5704,17 +6036,23 @@ if (bot) {
 
       // --- GAME COMMANDS (All playable in private & group EXCEPT .ww which is group-only) ---
       if (cmd === 'truthordare' || cmd === 'truth' || cmd === 'dare') {
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         const modeArg = cmd === 'truth' ? 'truth' : (cmd === 'dare' ? 'dare' : (args[0] || ''));
-        const td = getTruthOrDare(modeArg);
+        const td = getTruthOrDare(modeArg, ctx.chat.id);
         return ctx.reply(`🎲 TRUTH OR DARE (${td.mode})\n\n${td.text}`);
       }
 
       if (ALL_PLAYABLE_GAMES.has(cmd)) {
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         const res = startGameSession(ctx.chat.id, cmd, ctx.from.id, isGroupChat(ctx));
         if (res.groupOnly) {
+          addLimit(ctx.from.id, 1);
           return ctx.reply('Game .ww (Werewolf) hanya bisa dimainkan di dalam grup!');
         }
         if (res.conflict) {
+          addLimit(ctx.from.id, 1);
           const active = res.existing || res.session || getActiveGame(ctx.chat.id);
           if (!active) {
             return ctx.reply('Masih ada game yang sedang berjalan. Ketik .nyerah untuk menghentikan game tersebut.');
@@ -5726,6 +6064,7 @@ if (bot) {
           );
         }
         if (!res.session) {
+          addLimit(ctx.from.id, 1);
           return ctx.reply('Maaf, soal game gagal dibuat. Silakan coba lagi.');
         }
         gameWrongCooldown.delete(String(ctx.chat.id));
@@ -5775,13 +6114,22 @@ if (bot) {
                 `WM Stiker kamu saat ini:\nPack: ${freshUser.wm_pack || DEFAULT_WM}\nAuthor: ${freshUser.wm_author || 'faiz @istamina'}\n\nUbah dengan: .wm NamaPack|Author\nReset default: .wm reset`
               );
             }
-            if (argsText.toLowerCase() === 'reset') {
-              setUserWm(ctx.from.id, DEFAULT_WM, 'faiz @istamina');
-              return ctx.reply(`WM stiker direset ke default: ${DEFAULT_WM}`);
+            const limitCheck = useLimit(ctx.from.id, 1);
+            if (!limitCheck.ok) {
+              return ctx.reply(LIMIT_EXHAUSTED_TEXT);
             }
-            const [pack, author] = argsText.split('|').map(s => s.trim());
-            setUserWm(ctx.from.id, pack || DEFAULT_WM, author || 'faiz @istamina');
-            return ctx.reply(`✅ WM Stiker diperbarui!\nPack: ${pack || DEFAULT_WM}\nAuthor: ${author || 'faiz @istamina'}`);
+            try {
+              if (argsText.toLowerCase() === 'reset') {
+                setUserWm(ctx.from.id, DEFAULT_WM, 'faiz @istamina');
+                return ctx.reply(`WM stiker direset ke default: ${DEFAULT_WM}`);
+              }
+              const [pack, author] = argsText.split('|').map(s => s.trim());
+              setUserWm(ctx.from.id, pack || DEFAULT_WM, author || 'faiz @istamina');
+              return ctx.reply(`✅ WM Stiker diperbarui!\nPack: ${pack || DEFAULT_WM}\nAuthor: ${author || 'faiz @istamina'}`);
+            } catch (wmErr) {
+              addLimit(ctx.from.id, 1);
+              throw wmErr;
+            }
           }
 
           if (cmd === 'stiker' || cmd === 'sticker') {
@@ -5805,8 +6153,9 @@ if (bot) {
             if (!limitCheck.ok) {
               return ctx.reply(LIMIT_EXHAUSTED_TEXT);
             }
+            ctx.sendChatAction('choose_sticker').catch(() => {});
             try {
-              return await runInStickerQueue(async () => {
+              return await withStickerDeadline(async () => {
                 const isAnimatedMedia = Boolean(video || isDocVideo || (sticker && sticker.is_video));
                 const fileId = photo
                   ? photo.file_id
@@ -5814,7 +6163,7 @@ if (bot) {
 
                 const out = await withHeavyLock(async () => {
                   const fileLink = await ctx.telegram.getFileLink(fileId);
-                  const res = await axios.get(fileLink.href, { responseType: 'arraybuffer', timeout: 25000, maxContentLength: 20 * 1024 * 1024 });
+                  const res = await axios.get(fileLink.href, { responseType: 'arraybuffer', timeout: 15000, maxContentLength: 20 * 1024 * 1024 });
                   const rawBuf = Buffer.from(res.data);
                   if (isAnimatedMedia) {
                     return { buffer: await convertVideoBufferToWebmSticker(rawBuf), filename: 'stiker.webm' };
@@ -5826,7 +6175,7 @@ if (bot) {
                   };
                 });
                 return await sendStickerSafe(ctx, out.buffer, out.filename);
-              });
+              }, 34000);
             } catch (err) {
               console.error(`[${formatWib()}] .stiker error:`, formatDetailedError(err), err?.stack || '');
               addLimit(ctx.from.id, 1);
@@ -5851,28 +6200,31 @@ if (bot) {
             if (!limitCheck.ok) {
               return ctx.reply(LIMIT_EXHAUSTED_TEXT);
             }
+            ctx.sendChatAction('upload_photo').catch(() => {});
             try {
-              let targetFileId = docWebp ? docWebp.file_id : sticker.file_id;
-              let treatAsVideo = Boolean(sticker && sticker.is_video);
-              if (sticker && sticker.is_animated && sticker.thumbnail && sticker.thumbnail.file_id) {
-                targetFileId = sticker.thumbnail.file_id;
-                treatAsVideo = false;
-              }
-              const fileLink = await ctx.telegram.getFileLink(targetFileId);
-              const res = await axios.get(fileLink.href, { responseType: 'arraybuffer', timeout: 25000 });
-              let png;
-              try {
-                png = await convertStickerToFullImage(Buffer.from(res.data), treatAsVideo);
-              } catch (vidErr) {
-                if (treatAsVideo && sticker && sticker.thumbnail && sticker.thumbnail.file_id) {
-                  const tLink = await ctx.telegram.getFileLink(sticker.thumbnail.file_id);
-                  const tRes = await axios.get(tLink.href, { responseType: 'arraybuffer', timeout: 15000 });
-                  png = await convertStickerToFullImage(Buffer.from(tRes.data), false);
-                } else {
-                  throw vidErr;
+              return await withStickerDeadline(async () => {
+                let targetFileId = docWebp ? docWebp.file_id : sticker.file_id;
+                let treatAsVideo = Boolean(sticker && sticker.is_video);
+                if (sticker && sticker.is_animated && sticker.thumbnail && sticker.thumbnail.file_id) {
+                  targetFileId = sticker.thumbnail.file_id;
+                  treatAsVideo = false;
                 }
-              }
-              return await ctx.replyWithPhoto({ source: png, filename: 'toimage.png' }, { caption: 'SPIDERIZ BOT ON TELEGRAM @spideriz_bot' });
+                const fileLink = await ctx.telegram.getFileLink(targetFileId);
+                const res = await axios.get(fileLink.href, { responseType: 'arraybuffer', timeout: 15000 });
+                let png;
+                try {
+                  png = await convertStickerToFullImage(Buffer.from(res.data), treatAsVideo);
+                } catch (vidErr) {
+                  if (treatAsVideo && sticker && sticker.thumbnail && sticker.thumbnail.file_id) {
+                    const tLink = await ctx.telegram.getFileLink(sticker.thumbnail.file_id);
+                    const tRes = await axios.get(tLink.href, { responseType: 'arraybuffer', timeout: 12000 });
+                    png = await convertStickerToFullImage(Buffer.from(tRes.data), false);
+                  } else {
+                    throw vidErr;
+                  }
+                }
+                return await ctx.replyWithPhoto({ source: png, filename: 'toimage.png' }, { caption: 'SPIDERIZ BOT ON TELEGRAM @spideriz_bot' });
+              }, 34000);
             } catch (err) {
               console.error(`[${formatWib()}] .toimage error:`, formatDetailedError(err), err?.stack || '');
               addLimit(ctx.from.id, 1);
@@ -5884,88 +6236,83 @@ if (bot) {
             if (!argsText) return ctx.reply('Contoh: .brat aku ganteng');
             const limitCheck = useLimit(ctx.from.id, 1);
             if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-            return await runInStickerQueue(async () => {
-              let wmWebp = null;
-              let apiErr = null;
-              try {
-                const apiRes = await fetchBratFromApi(argsText, false);
-                const normalized = await normalizeStickerWebp512(apiRes.buffer);
-                wmWebp = await applyStickerWatermark(normalized, freshUser.wm_pack || DEFAULT_WM, freshUser.wm_author || 'faiz @istamina');
-              } catch (err) {
-                apiErr = err;
-                console.error(`[${formatWib()}] .brat API error:`, formatDetailedError(err), err?.bodySnippet || '');
+            ctx.sendChatAction('choose_sticker').catch(() => {});
+            try {
+              return await withStickerDeadline(async () => {
+                let wmWebp = null;
+                let apiErr = null;
                 try {
-                  wmWebp = await createBratSticker(argsText, freshUser);
-                } catch (localErr) {
-                  addLimit(ctx.from.id, 1);
-                  console.error(`[${formatWib()}] .brat local fallback error:`, formatDetailedError(localErr), localErr?.stack || '');
-                  return ctx.reply(
-                    `Gagal membuat stiker brat: API (${formatDetailedError(apiErr)}) | Lokal (${formatDetailedError(localErr)}). (Limit dikembalikan)`
-                  );
+                  const apiRes = await fetchBratFromApi(argsText, false);
+                  const normalized = await normalizeStickerWebp512(apiRes.buffer);
+                  wmWebp = await applyStickerWatermark(normalized, freshUser.wm_pack || DEFAULT_WM, freshUser.wm_author || 'faiz @istamina');
+                } catch (err) {
+                  apiErr = err;
+                  console.error(`[${formatWib()}] .brat API error:`, formatDetailedError(err), err?.bodySnippet || '');
+                  try {
+                    wmWebp = await createBratSticker(argsText, freshUser);
+                  } catch (localErr) {
+                    throw new Error(`API (${formatDetailedError(apiErr)}) | Lokal (${formatDetailedError(localErr)})`);
+                  }
                 }
-              }
-              try {
                 return await sendStickerSafe(ctx, wmWebp, 'brat.webp');
-              } catch (sendErr) {
-                addLimit(ctx.from.id, 1);
-                console.error(`[${formatWib()}] .brat sendSticker error:`, formatDetailedError(sendErr), sendErr?.stack || '');
-                if (sendErr && sendErr.isTelegramNetworkError) {
-                  return ctx.reply('Gagal mengirim stiker, jaringan ke Telegram putus, coba lagi');
-                }
-                return ctx.reply(`Gagal mengirim stiker brat: ${formatDetailedError(sendErr)}. (Limit dikembalikan)`);
+              }, 34000);
+            } catch (sendErr) {
+              addLimit(ctx.from.id, 1);
+              console.error(`[${formatWib()}] .brat error:`, formatDetailedError(sendErr), sendErr?.stack || '');
+              if (sendErr && sendErr.isTelegramNetworkError) {
+                return ctx.reply('Gagal mengirim stiker, jaringan ke Telegram putus, coba lagi');
               }
-            });
+              return ctx.reply(`Gagal membuat stiker brat: ${formatDetailedError(sendErr)}. (Limit dikembalikan)`);
+            }
           }
 
           if (cmd === 'bratvid') {
             if (!argsText) return ctx.reply('Contoh: .bratvid spideriz bot keren');
             const limitCheck = useLimit(ctx.from.id, 1);
             if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-            return await runInStickerQueue(async () => {
-              let mediaOut = null;
-              let apiErr = null;
-              try {
-                mediaOut = await withHeavyLock(async () => {
-                  const fetched = await fetchBratFromApi(argsText, true);
-                  const ext = fetched.contentType.includes('webm') ? 'webm' : (fetched.contentType.includes('mp4') ? 'mp4' : 'gif');
-                  const webmBuf = await convertVideoBufferToWebmSticker(fetched.buffer, false, ext);
-                  return { buffer: webmBuf, filename: 'bratvid.webm' };
-                });
-              } catch (err) {
-                apiErr = err;
-                console.error(`[${formatWib()}] .bratvid API error:`, formatDetailedError(err), err?.bodySnippet || '');
+            ctx.sendChatAction('choose_sticker').catch(() => {});
+            try {
+              return await withStickerDeadline(async () => {
+                let mediaOut = null;
+                let apiErr = null;
                 try {
-                  mediaOut = await withHeavyLock(() => createBratVidSticker(argsText, freshUser));
-                } catch (localErr) {
-                  addLimit(ctx.from.id, 1);
-                  console.error(`[${formatWib()}] .bratvid local fallback error:`, formatDetailedError(localErr), localErr?.stack || '');
-                  return ctx.reply(
-                    `Gagal membuat stiker bratvid: API (${formatDetailedError(apiErr)}) | Lokal (${formatDetailedError(localErr)}). (Limit dikembalikan)`
-                  );
+                  mediaOut = await withHeavyLock(async () => {
+                    const fetched = await fetchBratFromApi(argsText, true);
+                    const ext = fetched.contentType.includes('webm') ? 'webm' : (fetched.contentType.includes('mp4') ? 'mp4' : 'gif');
+                    const webmBuf = await convertVideoBufferToWebmSticker(fetched.buffer, false, ext);
+                    return { buffer: webmBuf, filename: 'bratvid.webm' };
+                  });
+                } catch (err) {
+                  apiErr = err;
+                  console.error(`[${formatWib()}] .bratvid API error:`, formatDetailedError(err), err?.bodySnippet || '');
+                  try {
+                    mediaOut = await withHeavyLock(() => createBratVidSticker(argsText, freshUser));
+                  } catch (localErr) {
+                    throw new Error(`API (${formatDetailedError(apiErr)}) | Lokal (${formatDetailedError(localErr)})`);
+                  }
                 }
-              }
-              try {
                 return await sendStickerSafe(ctx, mediaOut.buffer, mediaOut.filename, async () => ({
                   buffer: await createBratSticker(argsText, freshUser),
                   filename: 'brat.webp'
                 }));
-              } catch (sendErr) {
-                addLimit(ctx.from.id, 1);
-                console.error(`[${formatWib()}] .bratvid sendSticker error:`, formatDetailedError(sendErr), sendErr?.stack || '');
-                if (sendErr && sendErr.isTelegramNetworkError) {
-                  return ctx.reply('Gagal mengirim stiker, jaringan ke Telegram putus, coba lagi');
-                }
-                return ctx.reply(`Gagal mengirim stiker bratvid: ${formatDetailedError(sendErr)}. (Limit dikembalikan)`);
+              }, 34000);
+            } catch (sendErr) {
+              addLimit(ctx.from.id, 1);
+              console.error(`[${formatWib()}] .bratvid error:`, formatDetailedError(sendErr), sendErr?.stack || '');
+              if (sendErr && sendErr.isTelegramNetworkError) {
+                return ctx.reply('Gagal mengirim stiker, jaringan ke Telegram putus, coba lagi');
               }
-            });
+              return ctx.reply(`Gagal membuat stiker bratvid: ${formatDetailedError(sendErr)}. (Limit dikembalikan)`);
+            }
           }
 
           if (cmd === 'ttp') {
             if (!argsText) return ctx.reply('Contoh: .ttp halo dunia');
             const limitCheck = useLimit(ctx.from.id, 1);
             if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+            ctx.sendChatAction('choose_sticker').catch(() => {});
             try {
-              return await runInStickerQueue(async () => {
+              return await withStickerDeadline(async () => {
                 let res = null;
                 try {
                   const apiRes = await fetchTtpFromApi(argsText, false);
@@ -5976,7 +6323,7 @@ if (bot) {
                   res = await createTtpSticker(argsText, freshUser, false);
                 }
                 return await sendStickerSafe(ctx, res.buffer, res.filename);
-              });
+              }, 34000);
             } catch (err) {
               addLimit(ctx.from.id, 1);
               console.error(`[${formatWib()}] .ttp error:`, formatDetailedError(err), err?.stack || '');
@@ -5991,8 +6338,9 @@ if (bot) {
             if (!argsText) return ctx.reply('Contoh: .attp spideriz bot');
             const limitCheck = useLimit(ctx.from.id, 1);
             if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+            ctx.sendChatAction('choose_sticker').catch(() => {});
             try {
-              return await runInStickerQueue(async () => {
+              return await withStickerDeadline(async () => {
                 let res = null;
                 try {
                   const apiRes = await fetchTtpFromApi(argsText, true);
@@ -6003,7 +6351,7 @@ if (bot) {
                   res = await withHeavyLock(() => createTtpSticker(argsText, freshUser, true));
                 }
                 return await sendStickerSafe(ctx, res.buffer, res.filename, () => createTtpSticker(argsText, freshUser, false));
-              });
+              }, 34000);
             } catch (err) {
               addLimit(ctx.from.id, 1);
               console.error(`[${formatWib()}] .attp error:`, formatDetailedError(err), err?.stack || '');
@@ -6025,41 +6373,39 @@ if (bot) {
             }
             const limitCheck = useLimit(ctx.from.id, 1);
             if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-            return await runInStickerQueue(async () => {
-              let qcApiErr = null;
-              const targetUser = replyMsg && replyMsg.from ? replyMsg.from : ctx.from;
-              const sender = plainTelegramName(targetUser);
-              const avatarPng = await fetchTelegramAvatarPng(ctx, targetUser.id, 160);
-              try {
-                const qcImg = await fetchQcFromApi(parsed.text, sender, parsed.colorKey, freshUser, avatarPng);
-                if (qcImg) {
-                  const normalized = await normalizeStickerWebp512(qcImg);
-                  const wmWebp = await applyStickerWatermark(normalized, freshUser.wm_pack || DEFAULT_WM, freshUser.wm_author || 'faiz @istamina');
-                  return await sendStickerSafe(ctx, wmWebp, 'qc.webp');
+            ctx.sendChatAction('choose_sticker').catch(() => {});
+            let qcApiErr = null;
+            try {
+              return await withStickerDeadline(async () => {
+                const targetUser = replyMsg && replyMsg.from ? replyMsg.from : ctx.from;
+                const sender = plainTelegramName(targetUser);
+                const avatarPng = await fetchTelegramAvatarPng(ctx, targetUser.id, 160);
+                try {
+                  const qcImg = await fetchQcFromApi(parsed.text, sender, parsed.colorKey, freshUser, avatarPng);
+                  if (qcImg) {
+                    const normalized = await normalizeStickerWebp512(qcImg);
+                    const wmWebp = await applyStickerWatermark(normalized, freshUser.wm_pack || DEFAULT_WM, freshUser.wm_author || 'faiz @istamina');
+                    return await sendStickerSafe(ctx, wmWebp, 'qc.webp');
+                  }
+                } catch (err) {
+                  if (err && err.isTelegramNetworkError) throw err;
+                  qcApiErr = err;
+                  console.error(`[${formatWib()}] .qc API error:`, formatDetailedError(err), err?.bodySnippet || '');
                 }
-              } catch (err) {
-                if (err && err.isTelegramNetworkError) {
-                  addLimit(ctx.from.id, 1);
-                  return ctx.reply('Gagal mengirim stiker, jaringan ke Telegram putus, coba lagi');
-                }
-                qcApiErr = err;
-                console.error(`[${formatWib()}] .qc API error:`, formatDetailedError(err), err?.bodySnippet || '');
-              }
-              try {
                 const webp = await createQcSticker(parsed.text, sender, parsed.colorKey, freshUser, avatarPng);
                 return await sendStickerSafe(ctx, webp, 'qc.webp');
-              } catch (err) {
-                addLimit(ctx.from.id, 1);
-                console.error(`[${formatWib()}] .qc error:`, formatDetailedError(err), err?.stack || '');
-                if (err && err.isTelegramNetworkError) {
-                  return ctx.reply('Gagal mengirim stiker, jaringan ke Telegram putus, coba lagi');
-                }
-                const reason = qcApiErr
-                  ? `API (${formatDetailedError(qcApiErr)}) | Lokal (${formatDetailedError(err)})`
-                  : formatDetailedError(err);
-                return ctx.reply(`Gagal membuat stiker qc: ${reason}. (Limit dikembalikan)`);
+              }, 34000);
+            } catch (err) {
+              addLimit(ctx.from.id, 1);
+              console.error(`[${formatWib()}] .qc error:`, formatDetailedError(err), err?.stack || '');
+              if (err && err.isTelegramNetworkError) {
+                return ctx.reply('Gagal mengirim stiker, jaringan ke Telegram putus, coba lagi');
               }
-            });
+              const reason = qcApiErr
+                ? `API (${formatDetailedError(qcApiErr)}) | Lokal (${formatDetailedError(err)})`
+                : formatDetailedError(err);
+              return ctx.reply(`Gagal membuat stiker qc: ${reason}. (Limit dikembalikan)`);
+            }
           }
 
           if (cmd === 'stikerteksip') {
@@ -6071,13 +6417,14 @@ if (bot) {
             }
             const limitCheck = useLimit(ctx.from.id, 1);
             if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+            ctx.sendChatAction('choose_sticker').catch(() => {});
             try {
-              return await runInStickerQueue(async () => {
+              return await withStickerDeadline(async () => {
                 const targetUser = replyMsg && replyMsg.from ? replyMsg.from : ctx.from;
                 const sender = plainTelegramName(targetUser);
                 const webp = await createIphoneTextSticker(targetText, sender, freshUser);
                 return await sendStickerSafe(ctx, webp, 'stikerteksip.webp');
-              });
+              }, 34000);
             } catch (err) {
               addLimit(ctx.from.id, 1);
               console.error(`[${formatWib()}] .stikerteksip error:`, formatDetailedError(err), err?.stack || '');
@@ -6097,13 +6444,14 @@ if (bot) {
             }
             const limitCheck = useLimit(ctx.from.id, 1);
             if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+            ctx.sendChatAction('choose_sticker').catch(() => {});
             try {
-              return await runInStickerQueue(async () => {
+              return await withStickerDeadline(async () => {
                 const targetUser = replyMsg && replyMsg.from ? replyMsg.from : ctx.from;
                 const sender = plainTelegramName(targetUser);
                 const webp = await createIphoneChatQuoteSticker(targetText, sender, freshUser);
                 return await sendStickerSafe(ctx, webp, 'stikerteksip2.webp');
-              });
+              }, 34000);
             } catch (err) {
               addLimit(ctx.from.id, 1);
               console.error(`[${formatWib()}] .stikerteksip2 error:`, formatDetailedError(err), err?.stack || '');
@@ -6119,11 +6467,12 @@ if (bot) {
             if (!pair) return ctx.reply('Contoh: .emojimix 😭+😂 atau .emojimix 😭 😂');
             const limitCheck = useLimit(ctx.from.id, 1);
             if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+            ctx.sendChatAction('choose_sticker').catch(() => {});
             try {
-              return await runInStickerQueue(async () => {
+              return await withStickerDeadline(async () => {
                 const webp = await createEmojiMixSticker(pair[0], pair[1], freshUser);
                 return await sendStickerSafe(ctx, webp, 'emojimix.webp');
-              });
+              }, 34000);
             } catch (err) {
               addLimit(ctx.from.id, 1);
               console.error(`[${formatWib()}] .emojimix error:`, formatDetailedError(err), err?.stack || '');
@@ -6146,6 +6495,8 @@ if (bot) {
         if (!ai) {
           return ctx.reply('GEMINI_API_KEY belum diisi oleh owner di .env server.');
         }
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         try {
           const response = await withHeavyLock(() => generateGeminiWithFallback(ai, {
             contents: argsText,
@@ -6156,8 +6507,9 @@ if (bot) {
           const outText = String(response.text || 'AI tidak mengembalikan jawaban.').slice(0, 4000);
           return ctx.reply(outText);
         } catch (err) {
+          addLimit(ctx.from.id, 1);
           console.error(`[${formatWib()}] Gemini .ngobrolai error:`, err.message);
-          return ctx.reply('Maaf, layanan AI sedang sibuk atau API key tidak valid.');
+          return ctx.reply('Maaf, layanan AI sedang sibuk atau API key tidak valid. (Limit dikembalikan)');
         }
       }
 
@@ -6167,6 +6519,8 @@ if (bot) {
         if (!ai) {
           return ctx.reply('GEMINI_API_KEY belum diisi oleh owner di .env server.');
         }
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         try {
           const response = await withHeavyLock(() => generateGeminiWithFallback(ai, {
             contents: `Buatkan lirik lagu lengkap (Judul, Chord saran, Verse 1, Chorus, Verse 2, Bridge, Outro) dengan tema: ${argsText}`,
@@ -6177,8 +6531,9 @@ if (bot) {
           const outText = String(response.text || 'Gagal membuat lirik lagu.').slice(0, 4000);
           return ctx.reply(outText);
         } catch (err) {
+          addLimit(ctx.from.id, 1);
           console.error(`[${formatWib()}] Gemini .buatlagu error:`, err.message);
-          return ctx.reply('Maaf, layanan AI pembuat lagu sedang sibuk.');
+          return ctx.reply('Maaf, layanan AI pembuat lagu sedang sibuk. (Limit dikembalikan)');
         }
       }
 
@@ -6191,6 +6546,8 @@ if (bot) {
         if (String(target.id) === String(ctx.from.id)) {
           return ctx.reply('Tidak bisa mengirim gift ke diri sendiri.');
         }
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         db.prepare(`
           INSERT INTO gifts (sender_id, sender_name, receiver_id, receiver_name, amount, message, created_at)
           VALUES (?, ?, ?, ?, 1, ?, ?)
@@ -6201,12 +6558,16 @@ if (bot) {
 
       // --- GROUP COMMANDS ---
       if (cmd === 'afk') {
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         const reason = argsText || 'Tanpa alasan';
         setUserAfk(ctx.from.id, reason);
         return ctx.reply(`💤 ${displayNameWithOwner(freshUser)} sekarang AFK.\nAlasan: ${reason}\nWaktu: ${formatWib()}`);
       }
 
       if (cmd === 'tagme') {
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         const label = displayNameWithOwner(freshUser);
         return ctx.reply(`<a href="tg://user?id=${ctx.from.id}">${escapeHtml(label)}</a>`, { parse_mode: 'HTML' });
       }
@@ -6248,6 +6609,9 @@ if (bot) {
           return ctx.reply('Format salah! Cukup tanggal & bulan.\nContoh: .daftarhbd 18 maret');
         }
 
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+
         const ddmm = `${String(dd).padStart(2, '0')}-${String(mm).padStart(2, '0')}`;
         const prettyDate = `${dd} ${monthNames[mm]}`;
 
@@ -6264,6 +6628,8 @@ if (bot) {
 
       if (cmd === 'listdaftarhbd') {
         if (!isGroupChat(ctx)) return ctx.reply('Perintah ini hanya bisa dipakai di dalam grup.');
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         const list = db.prepare('SELECT * FROM hbd WHERE group_id = ? ORDER BY birth_date ASC').all(String(ctx.chat.id));
         if (list.length === 0) return ctx.reply('Belum ada yang daftar HBD di grup ini. Ketik .daftarhbd 18 maret');
         const monthNames = ['', 'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
@@ -6281,6 +6647,8 @@ if (bot) {
 
       if (cmd === 'hapushbd') {
         if (!isGroupChat(ctx)) return ctx.reply('Perintah ini hanya bisa dipakai di dalam grup.');
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         const adminOrOwner = isOwner(ctx) || (await isGroupAdmin(ctx));
         if (adminOrOwner) {
           const info = db.prepare('DELETE FROM hbd WHERE group_id = ?').run(String(ctx.chat.id));
@@ -6295,6 +6663,8 @@ if (bot) {
 
       if (cmd === 'hapusabsen') {
         if (!isGroupChat(ctx)) return ctx.reply('Perintah ini hanya bisa dipakai di dalam grup.');
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         const adminOrOwner = isOwner(ctx) || (await isGroupAdmin(ctx));
         if (adminOrOwner) {
           const info = db.prepare('DELETE FROM absen WHERE group_id = ?').run(String(ctx.chat.id));
@@ -6312,6 +6682,8 @@ if (bot) {
         if (!isGroupChat(ctx)) return ctx.reply('Perintah ini hanya bisa dipakai di dalam grup.');
         const session = db.prepare('SELECT * FROM absen_sessions WHERE group_id = ?').get(String(ctx.chat.id));
         if (!session) return ctx.reply('Belum ada sesi absen aktif. Admin bisa ketik .mulaiabsen');
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         if (cmd === 'absen') {
           db.prepare(`
             INSERT INTO absen (group_id, user_id, user_name, is_owner, note, created_at)
@@ -6328,17 +6700,22 @@ if (bot) {
 
       if (cmd === 'totalmember') {
         if (!isGroupChat(ctx)) return ctx.reply('Perintah ini hanya bisa dipakai di dalam grup.');
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         try {
           const count = await ctx.telegram.getChatMembersCount(ctx.chat.id);
           updateGroupField(ctx.chat.id, 'member_count', count);
           return ctx.reply(`👥 Total member di ${ctx.chat.title}: ${count} Member`);
         } catch (_) {
+          addLimit(ctx.from.id, 1);
           return ctx.reply('Gagal mengambil jumlah member grup.');
         }
       }
 
       if (cmd === 'listadmin') {
         if (!isGroupChat(ctx)) return ctx.reply('Perintah ini hanya bisa dipakai di dalam grup.');
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         try {
           const admins = await ctx.telegram.getChatAdministrators(ctx.chat.id);
           const lines = admins.map((a, i) => {
@@ -6349,23 +6726,29 @@ if (bot) {
           });
           return ctx.reply(`🛡️ LIST ADMIN GRUP\n\n${lines.join('\n')}`);
         } catch (_) {
+          addLimit(ctx.from.id, 1);
           return ctx.reply('Gagal mengambil daftar admin.');
         }
       }
 
       if (cmd === 'linkgrup') {
         if (!isGroupChat(ctx)) return ctx.reply('Perintah ini hanya bisa dipakai di dalam grup.');
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         try {
           const link = ctx.chat.username ? `https://t.me/${ctx.chat.username}` : await ctx.telegram.exportChatInviteLink(ctx.chat.id);
           updateGroupField(ctx.chat.id, 'link', link);
           return ctx.reply(`🔗 Link Grup ${ctx.chat.title}:\n${link}`);
         } catch (_) {
+          addLimit(ctx.from.id, 1);
           return ctx.reply('Bot harus jadi admin untuk mengambil link invite grup.');
         }
       }
 
       if (cmd === 'sider') {
         if (!isGroupChat(ctx)) return ctx.reply('Perintah ini hanya bisa dipakai di dalam grup.');
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         const members = getGroupMembers(ctx.chat.id);
         if (members.length === 0) return ctx.reply('Belum ada aktivitas member yang tercatat di grup ini.');
         const inactive = [...members].sort((a, b) => a.last_seen - b.last_seen).slice(0, 15);
@@ -6391,6 +6774,8 @@ if (bot) {
         }
 
         if (cmd === 'open') {
+          const limitCheck = useLimit(ctx.from.id, 1);
+          if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
           try {
             await ctx.telegram.setChatPermissions(ctx.chat.id, {
               can_send_messages: true,
@@ -6408,22 +6793,28 @@ if (bot) {
             updateGroupField(ctx.chat.id, 'close_on', 0);
             return ctx.reply(`🔓 Grup dibuka oleh ${displayNameWithOwner(freshUser)} pada ${formatWib()}`);
           } catch (_) {
+            addLimit(ctx.from.id, 1);
             return ctx.reply('Bot harus jadi admin dengan izin kelola grup untuk membuka grup.');
           }
         }
 
         if (cmd === 'close') {
+          const limitCheck = useLimit(ctx.from.id, 1);
+          if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
           try {
             await ctx.telegram.setChatPermissions(ctx.chat.id, { can_send_messages: false });
             updateGroupField(ctx.chat.id, 'close_on', 1);
             updateGroupField(ctx.chat.id, 'open_on', 0);
             return ctx.reply(`🔒 Grup ditutup oleh ${displayNameWithOwner(freshUser)} pada ${formatWib()}`);
           } catch (_) {
+            addLimit(ctx.from.id, 1);
             return ctx.reply('Bot harus jadi admin dengan izin kelola grup untuk menutup grup.');
           }
         }
 
         if (cmd === 'mulaiabsen') {
+          const limitCheck = useLimit(ctx.from.id, 1);
+          if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
           const title = argsText || `Absen ${getWibParts().ddmmyyyy}`;
           db.prepare('DELETE FROM absen WHERE group_id = ?').run(String(ctx.chat.id));
           db.prepare(`
@@ -6435,6 +6826,8 @@ if (bot) {
         }
 
         if (cmd === 'hidetag') {
+          const limitCheck = useLimit(ctx.from.id, 1);
+          if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
           const msg = argsText || 'Perhatian semuanya!';
           try {
             const admins = await ctx.telegram.getChatAdministrators(ctx.chat.id);
@@ -6450,15 +6843,20 @@ if (bot) {
         if (cmd === 'pinchat') {
           const reply = ctx.message.reply_to_message;
           if (!reply) return ctx.reply('Reply pesan yang mau di-pin dengan .pinchat');
+          const limitCheck = useLimit(ctx.from.id, 1);
+          if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
           try {
             await ctx.telegram.pinChatMessage(ctx.chat.id, reply.message_id);
             return ctx.reply('📌 Pesan berhasil di-pin!');
           } catch (_) {
+            addLimit(ctx.from.id, 1);
             return ctx.reply('Bot butuh izin pin pesan untuk melakukan ini.');
           }
         }
 
         if (cmd === 'unpinchat') {
+          const limitCheck = useLimit(ctx.from.id, 1);
+          if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
           try {
             if (ctx.message.reply_to_message) {
               await ctx.telegram.unpinChatMessage(ctx.chat.id, ctx.message.reply_to_message.message_id);
@@ -6467,15 +6865,19 @@ if (bot) {
             }
             return ctx.reply('📌 Pin pesan dilepas!');
           } catch (_) {
+            addLimit(ctx.from.id, 1);
             return ctx.reply('Bot butuh izin pin pesan untuk melakukan ini.');
           }
         }
 
         if (cmd === 'add') {
+          const limitCheck = useLimit(ctx.from.id, 1);
+          if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
           try {
             const link = ctx.chat.username ? `https://t.me/${ctx.chat.username}` : await ctx.telegram.exportChatInviteLink(ctx.chat.id);
             return ctx.reply(`Telegram membatasi add paksa lewat bot. Bagikan link undangan ini ke user ${argsText || ''}:\n${link}`);
           } catch (_) {
+            addLimit(ctx.from.id, 1);
             return ctx.reply('Bot harus jadi admin untuk membuat link undangan grup.');
           }
         }
@@ -6483,10 +6885,13 @@ if (bot) {
         if (cmd === 'acc') {
           const target = await findGroupTargetUser(ctx, argsText);
           if (!target) return ctx.reply('Masukkan user ID atau reply pesan user yang mau di-ACC.');
+          const limitCheck = useLimit(ctx.from.id, 1);
+          if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
           try {
             await ctx.telegram.approveChatJoinRequest(ctx.chat.id, Number(target.id));
             return ctx.reply(`✅ Permintaan gabung ${displayNameWithOwner(target)} disetujui!`);
           } catch (_) {
+            addLimit(ctx.from.id, 1);
             return ctx.reply('Tidak ada join request tertunda untuk user tersebut atau bot belum punya izin.');
           }
         }
@@ -6496,6 +6901,8 @@ if (bot) {
           if (val !== 'on' && val !== 'off') {
             return ctx.reply(`Contoh: .${cmd} on atau .${cmd} off`);
           }
+          const limitCheck = useLimit(ctx.from.id, 1);
+          if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
           const field = cmd === 'welcome' ? 'welcome_on' : cmd;
           updateGroupField(ctx.chat.id, field, val === 'on' ? 1 : 0);
           return ctx.reply(`✅ Fitur ${cmd} sekarang ${val.toUpperCase()}.`);
@@ -6503,6 +6910,8 @@ if (bot) {
 
         if (cmd === 'addbadword') {
           if (!argsText) return ctx.reply('Contoh: .addbadword katakasar');
+          const limitCheck = useLimit(ctx.from.id, 1);
+          if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
           const g = getGroup(ctx.chat.id);
           let list = [];
           try { list = JSON.parse(g.badwords || '[]'); } catch (_) {}
@@ -6528,6 +6937,9 @@ if (bot) {
         if (members.length < 2) {
           return ctx.reply('Minimal harus ada 2 member yang terdata di grup ini untuk dijodohkan! Ajak member lain chat sebentar di grup agar terdata.');
         }
+
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
 
         // Uniform Fisher-Yates shuffle across ALL known group members (not biased to recent joiners/chatters)
         const pool = [...members];
@@ -6576,6 +6988,8 @@ if (bot) {
         if (String(target.id) === String(ctx.from.id) || (myUname && targetUname && myUname === targetUname)) {
           return ctx.reply('Waduh jomblo amat, masa couple sama diri sendiri? Tag orang lain dong!');
         }
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         const wibDate = getWibParts().ddmmyyyy;
         const senderLabel = displayNameWithOwner(freshUser);
         const targetLabel = target.is_username_only ? `@${targetUname}` : displayNameWithOwner(target);
@@ -6603,6 +7017,8 @@ if (bot) {
 
       if (cmd === 'listcouplegc') {
         if (!isGroupChat(ctx)) return ctx.reply('Perintah ini hanya bisa dipakai di dalam grup.');
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         const list = db.prepare('SELECT * FROM couples WHERE group_id = ? ORDER BY created_at DESC LIMIT 15').all(String(ctx.chat.id));
         if (list.length === 0) return ctx.reply('Belum ada daftar couple di grup ini.');
         const lines = list.map((c, i) => `${i + 1}. ${c.user1_name} ❤️ ${c.user2_name} (${c.date_wib})`);
@@ -6625,6 +7041,8 @@ if (bot) {
       };
 
       if (cmd === 'cekkhodam') {
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         const nama = argsText || displayNameWithOwner(freshUser);
         const khodams = [
           'Macan Putih Salto', 'Tuyul S3 Manajemen', 'Naga Indosiar', 'Kucing Oren Pemalas',
@@ -6637,6 +7055,8 @@ if (bot) {
       }
 
       if (cmd === 'santet') {
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         const replyMsg = ctx.message.reply_to_message;
         const target = argsText ||
           (replyMsg && replyMsg.from ? displayNameWithOwner(getUser(replyMsg.from.id, replyMsg.from)) : 'Si Dia');
@@ -6672,6 +7092,8 @@ if (bot) {
       }
 
       if (cmd === 'siapakahaku') {
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         const roles = [
           'Orang paling random tapi kalau gak ada kamu grup langsung sepi kayak kuburan',
           'Admin bayangan yang munculnya cuma jam 1 pagi sambil kirim stiker gajelas',
@@ -6706,6 +7128,8 @@ if (bot) {
 
       if (cmd === 'alaykata') {
         if (!argsText) return ctx.reply('Contoh: .alaykata aku keren banget');
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         const map = { a: '4', e: '3', i: '1', o: '0', s: '5', g: '9' };
         const converted = argsText
           .split('')
@@ -6719,6 +7143,8 @@ if (bot) {
       }
 
       if (cmd === 'alay') {
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         const replyMsg = ctx.message.reply_to_message;
         const targetLabel = argsText ||
           (replyMsg && replyMsg.from ? displayNameWithOwner(getUser(replyMsg.from.id, replyMsg.from)) : displayNameWithOwner(freshUser));
@@ -6732,6 +7158,8 @@ if (bot) {
       }
 
       if (cmd === 'tarot') {
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         const cards = [
           'The Fool — Nekat tapi hoki! Awas aja pas jalan ke warung malah salah ambil sandal orang.',
           'The Magician — Skill tersembunyimu bakal muncul pas lagi mepet deadline, mendadak jadi jenius!',
@@ -6765,6 +7193,8 @@ if (bot) {
       }
 
       if (cmd === 'artinama') {
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         const nama = argsText || displayNameWithOwner(freshUser);
         const traits = [
           'Pribadi yang cerdas dan berwibawa, tapi gampang goyah kalau ditawarin bakso urat gratis.',
@@ -6807,6 +7237,8 @@ if (bot) {
         if (!pairText) {
           return ctx.reply(`Contoh: .${cmd} Budi & Ani atau .${cmd} @pasangan`);
         }
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         if (!pairText.includes('&') && !pairText.includes('dan') && !pairText.includes('+')) {
           pairText = `${displayNameWithOwner(freshUser)} & ${pairText}`;
         }
@@ -6972,6 +7404,8 @@ if (bot) {
         if (!z || !ramalan[z]) {
           return ctx.reply('Contoh: .zodiak leo\nDaftar: aries, taurus, gemini, cancer, leo, virgo, libra, scorpio, sagitarius, capricorn, aquarius, pisces');
         }
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         const fortune = pickFunRandom(`zodiak_${z}`, ramalan[z]);
         const luckyColors = ['Biru Langit', 'Hitam Elegan', 'Pink Gemoy', 'Hijau Mint', 'Ungu Galaxy', 'Kuning Cerah'];
         const financeMoods = ['Aman terkendali', 'Rada rawan jajan', 'Ada peluang rezeki kecil', 'Tahan godaan diskon!'];
@@ -7292,6 +7726,7 @@ function pruneBotCaches() {
   pruneExpiring(userAdminCache);
   pruneExpiring(botAdminCache);
   pruneExpiring(memberTrackCache);
+  pruneExpiring(infoChannelJoinCache);
   pruneExpiring(avatarPngCache, 500);
   if (groupMetaSyncCache.size > 2000) groupMetaSyncCache.clear();
   if (groupNoticeCooldown.size > 2000) groupNoticeCooldown.clear();

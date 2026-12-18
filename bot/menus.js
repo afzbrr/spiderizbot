@@ -1,5 +1,7 @@
-const WELCOME_TEXT = `halo selamat datang di SPIDERIZ BOT, ketik ".menu" untuk melihat semua menu
-bot dibuat oleh faiz @istamina`;
+const WELCOME_TEXT = `HALO SPIDERIZ BOT DISINI, ketik .menu untuk melihat semua menu
+tapi sebelum itu wajib masuk ke channel info bot:
+@spiderizbotinfo
+kalo ga masuk bot gabakal bisa di gunakan, sekian dan terimakasi, enjoyyy`;
 
 const LIMIT_EXHAUSTED_TEXT = 'maaf limit kamu sudah habis, tunggu 24 jam untuk riset limit atau beli limit ke owner faiz @istamina';
 
