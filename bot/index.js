@@ -294,6 +294,8 @@ const { downloadMedia, downloadUrlAsBuffer, downloadUrlWithMeta, downloadSongByT
 
 const DEFAULT_WM = 'SPIDERIZ BOT ON TELEGRAM @spideriz_bot';
 const GROUP_REJECT_TEXT = 'halo kak maaf permintaan masukin bot ke grup di tolak, silahkan kirim permintaan masukin bot lagi';
+const MENU_MAINTENANCE_TEXT = 'menu ini di tutup sementara oleh faiz karna lagi perbaikan';
+const DOWNLOAD_STICKER_MAINTENANCE = true;
 const QRIS_IMAGE_PATH = path.join(__dirname, '..', 'public', 'assets', 'aistudio', 'IMG_20260920_210457_246_ab87caf4.png');
 const PORT = Number(process.env.PORT || 3000);
 const BOT_TOKEN = (process.env.BOT_TOKEN || '').trim();
@@ -3263,32 +3265,136 @@ if (bot) {
     } catch (_) {}
   });
 
-  // Group Add / Admin Promotion: Auto-approve immediately and send group welcome on fresh join
+  // Group & Channel Add / Admin Promotion: Auto-approve groups immediately and notify Owner Faiz with link (including private)
   bot.on('my_chat_member', async (ctx) => {
     try {
       const update = ctx.myChatMember;
       if (!update || !update.chat) return;
       const chat = update.chat;
-      if (chat.type !== 'group' && chat.type !== 'supergroup') return;
+      const isGroupOrSupergroup = chat.type === 'group' || chat.type === 'supergroup';
+      const isChannel = chat.type === 'channel';
+      if (!isGroupOrSupergroup && !isChannel) return;
 
       const oldStatus = update.old_chat_member && update.old_chat_member.status;
       const newStatus = update.new_chat_member && update.new_chat_member.status;
-      invalidateGroupCaches(chat.id);
+      if (isGroupOrSupergroup) {
+        invalidateGroupCaches(chat.id);
+      }
 
       if (!newStatus || newStatus === 'left' || newStatus === 'kicked') return;
 
-      getGroup(chat.id, chat.title || 'Grup Telegram');
-      setGroupApproved(chat.id, true);
-      updateGroupRequestStatus(chat.id, 'approved');
+      const resolveChatInviteLink = async (existingDbLink = '') => {
+        if (chat.username) {
+          return `https://t.me/${chat.username}`;
+        }
+        if (update.invite_link && update.invite_link.invite_link) {
+          return update.invite_link.invite_link;
+        }
+        try {
+          const chatInfo = await ctx.telegram.getChat(chat.id);
+          if (chatInfo && chatInfo.invite_link) return chatInfo.invite_link;
+        } catch (_) {}
+        try {
+          const exported = await ctx.telegram.exportChatInviteLink(chat.id);
+          if (exported) return exported;
+        } catch (_) {}
+        try {
+          const created = await ctx.telegram.createChatInviteLink(chat.id);
+          if (created && created.invite_link) return created.invite_link;
+        } catch (_) {}
+        return existingDbLink || '';
+      };
+
+      let memberCount = null;
+      try {
+        memberCount = await ctx.telegram.getChatMembersCount(chat.id);
+      } catch (_) {}
+
+      let existingLink = '';
+      if (isGroupOrSupergroup) {
+        const existingGroup = getGroup(chat.id, chat.title || 'Grup Telegram');
+        existingLink = (existingGroup && existingGroup.link) || '';
+      }
+      const resolvedLink = await resolveChatInviteLink(existingLink);
+
+      if (isGroupOrSupergroup) {
+        getGroup(chat.id, chat.title || 'Grup Telegram', resolvedLink || null, memberCount);
+        setGroupApproved(chat.id, true);
+        updateGroupRequestStatus(chat.id, 'approved');
+        if (resolvedLink) {
+          updateGroupField(chat.id, 'link', resolvedLink);
+        }
+      }
 
       const isFreshJoin = !oldStatus || oldStatus === 'left' || oldStatus === 'kicked';
-      if (isFreshJoin) {
+      if (isFreshJoin && isGroupOrSupergroup) {
         const noticeKey = `grp_join_welcome:${chat.id}`;
         const lastSent = groupNoticeCooldown.get(noticeKey) || 0;
         if (Date.now() - lastSent > 10000) {
           groupNoticeCooldown.set(noticeKey, Date.now());
           await ctx.telegram.sendMessage(chat.id, GROUP_WELCOME_BOT_TEXT).catch(() => {});
         }
+      }
+
+      const typeLabel = isChannel ? 'CHANNEL' : (chat.type === 'supergroup' ? 'SUPERGROUP' : 'GRUP');
+      const visibilityLabel = chat.username ? 'Public' : 'Private';
+      const titleText = escapeHtml(chat.title || (isChannel ? 'Channel Telegram' : 'Grup Telegram'));
+      const botStatusLabel = (newStatus === 'administrator' || newStatus === 'creator') ? 'Admin' : 'Member';
+      const linkDisplay = resolvedLink
+        ? escapeHtml(resolvedLink)
+        : '<i>Tidak tersedia (bot belum menjadi admin / tidak memiliki izin buat link)</i>';
+      const memberCountText = memberCount !== null && memberCount !== undefined
+        ? `${Number(memberCount).toLocaleString('id-ID')} member`
+        : '-';
+      const adder = update.from;
+      const adderName = adder
+        ? ([adder.first_name, adder.last_name].filter(Boolean).join(' ') || adder.username || 'Pengguna')
+        : 'Tidak diketahui';
+      const adderUname = adder && adder.username ? ` (@${adder.username})` : '';
+      const adderId = adder && adder.id ? adder.id : '-';
+      const adderDisplay = `${escapeHtml(adderName)}${escapeHtml(adderUname)} [ID: <code>${escapeHtml(adderId)}</code>]`;
+
+      const ownerNotifKey = `owner_join_notif:${chat.id}`;
+      const ownerLinkStateKey = `owner_join_has_link:${chat.id}`;
+
+      if (isFreshJoin) {
+        const lastOwnerSent = groupNoticeCooldown.get(ownerNotifKey) || 0;
+        if (Date.now() - lastOwnerSent > 10000) {
+          groupNoticeCooldown.set(ownerNotifKey, Date.now());
+          groupNoticeCooldown.set(ownerLinkStateKey, resolvedLink ? 1 : 0);
+          const notifText =
+            `📢 <b>NOTIFIKASI BOT DIMASUKKAN KE ${typeLabel}</b>\n\n` +
+            `• Tipe: ${typeLabel} (${visibilityLabel})\n` +
+            `• Nama: <b>${titleText}</b>\n` +
+            `• ID Chat: <code>${escapeHtml(chat.id)}</code>\n` +
+            `• Link: ${linkDisplay}\n` +
+            `• Jumlah Member: ${memberCountText}\n` +
+            `• Status Bot: ${botStatusLabel} (Langsung aktif otomatis tanpa persetujuan)\n` +
+            `• Dimasukkan Oleh: ${adderDisplay}\n` +
+            `• Waktu: ${escapeHtml(formatWib())}`;
+          await ctx.telegram.sendMessage(OWNER_ID, notifText, {
+            parse_mode: 'HTML',
+            link_preview_options: { is_disabled: true }
+          }).catch(() => {});
+        }
+      } else if (
+        !chat.username &&
+        resolvedLink &&
+        groupNoticeCooldown.get(ownerLinkStateKey) === 0 &&
+        (newStatus === 'administrator' || newStatus === 'creator')
+      ) {
+        groupNoticeCooldown.set(ownerLinkStateKey, 1);
+        const linkUpdateText =
+          `🔗 <b>UPDATE LINK ${typeLabel} PRIVATE</b>\n\n` +
+          `• Nama: <b>${titleText}</b>\n` +
+          `• ID Chat: <code>${escapeHtml(chat.id)}</code>\n` +
+          `• Link: ${escapeHtml(resolvedLink)}\n` +
+          `• Status Bot: ${botStatusLabel}\n` +
+          `• Waktu: ${escapeHtml(formatWib())}`;
+        await ctx.telegram.sendMessage(OWNER_ID, linkUpdateText, {
+          parse_mode: 'HTML',
+          link_preview_options: { is_disabled: true }
+        }).catch(() => {});
       }
     } catch (e) {
       console.error(`[${formatWib()}] my_chat_member error:`, e.message);
@@ -3934,6 +4040,9 @@ if (bot) {
     const caption = (ctx.message.caption || '').trim().toLowerCase();
     const isStickerCaption = /^[./](stiker|sticker|s)(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption);
     if (isStickerCaption) {
+      if (DOWNLOAD_STICKER_MAINTENANCE) {
+        return ctx.reply(MENU_MAINTENANCE_TEXT);
+      }
       if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
         return replyMustJoinInfoChannel(ctx);
       }
@@ -4116,6 +4225,9 @@ if (bot) {
 
       const caption = (ctx.message.caption || '').trim().toLowerCase();
       if (/^[./](stiker|sticker|s)(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption)) {
+        if (DOWNLOAD_STICKER_MAINTENANCE) {
+          return ctx.reply(MENU_MAINTENANCE_TEXT);
+        }
         if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
           return replyMustJoinInfoChannel(ctx);
         }
@@ -4144,6 +4256,9 @@ if (bot) {
       }
 
       if (/^[./]toaudio(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption)) {
+        if (DOWNLOAD_STICKER_MAINTENANCE) {
+          return ctx.reply(MENU_MAINTENANCE_TEXT);
+        }
         if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
           return replyMustJoinInfoChannel(ctx);
         }
@@ -4194,6 +4309,9 @@ if (bot) {
       }
       const caption = (ctx.message.caption || '').trim().toLowerCase();
       if (/^[./](stiker|sticker|s)(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption)) {
+        if (DOWNLOAD_STICKER_MAINTENANCE) {
+          return ctx.reply(MENU_MAINTENANCE_TEXT);
+        }
         if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
           return replyMustJoinInfoChannel(ctx);
         }
@@ -4243,6 +4361,12 @@ if (bot) {
       const doc = ctx.message.document;
       const mime = String((doc && doc.mime_type) || '').toLowerCase();
       const caption = (ctx.message.caption || '').trim().toLowerCase();
+      if (doc && DOWNLOAD_STICKER_MAINTENANCE && (
+        (/^[./](stiker|sticker|s)(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption) && (mime.startsWith('image/') || mime.startsWith('video/'))) ||
+        (/^[./]toaudio(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption) && mime.startsWith('video/'))
+      )) {
+        return ctx.reply(MENU_MAINTENANCE_TEXT);
+      }
       if (doc && /^[./](stiker|sticker|s)(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption) && (mime.startsWith('image/') || mime.startsWith('video/'))) {
         if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
           return replyMustJoinInfoChannel(ctx);
@@ -4685,10 +4809,12 @@ if (bot) {
       // Support /cmd@spideriz_bot and /cmd aliases for menu, sticker, giveaway, and main commands
       const cleanBotUname = botUsername.replace(/^@/, '').toLowerCase();
       const slashAllowedCmds = new Set([
-        'menu', 'me', 'help', 'pasangantoday', 'jadian', 'couplegc', 'lagu',
-        'menustiker', 'stiker', 'sticker', 's', 'brat', 'bratvid', 'ttp', 'attp',
+        'menu', 'me', 'help', 'pasangantoday', 'jadian', 'couplegc', 'lagu', 'play', 'song', 'mp3',
+        'menudownload', 'menustiker', 'menusticker', 'stiker', 'sticker', 's', 'brat', 'bratvid', 'ttp', 'attp',
         'qc', 'qc2', 'stikergc', 'stikerteks', 'stikerssip', 'stikercampuran',
         'stikerteksip', 'stikerteksip2', 'emojimix', 'toimage', 'toimg', 'wm',
+        'instagram', 'ig', 'tiktok', 'tt', 'spotify', 'youtube', 'yt', 'facebook', 'fb',
+        'threads', 'x', 'twitter', 'capcut', 'am', 'pinterest', 'pin', 'toaudio',
         'buatgiveaway', 'new', 'addhadiah', 'delhadiah', 'addsyarat', 'delsyarat',
         'chpost', 'channelbuat', 'addpost', 'addclaim', 'addtime', 'addwaktu', 'data', 'post',
         'mygiveaway', 'cancel', 'manualinfowin', 'catatan', 'menurandom'
@@ -4895,22 +5021,22 @@ if (bot) {
       if (cmd === 'menu') {
         const sub = (args[0] || '').toLowerCase();
         if (!sub) return ctx.reply(getMainMenu(freshUser, isOwner(ctx)));
-        if (sub === 'download') return ctx.reply(MENU_DOWNLOAD);
+        if (sub === 'download') return ctx.reply(DOWNLOAD_STICKER_MAINTENANCE ? MENU_MAINTENANCE_TEXT : MENU_DOWNLOAD);
         if (sub === 'game') return ctx.reply(MENU_GAME);
         if (sub === 'grup') return ctx.reply(MENU_GRUP);
         if (sub === 'fun') return ctx.reply(MENU_FUN);
-        if (sub === 'stiker') return ctx.reply(MENU_STIKER);
+        if (sub === 'stiker' || sub === 'sticker') return ctx.reply(DOWNLOAD_STICKER_MAINTENANCE ? MENU_MAINTENANCE_TEXT : MENU_STIKER);
         if (sub === 'anonymous' || sub === 'anon') return ctx.reply(MENU_ANONYMOUS);
         if (sub === 'random') return ctx.reply(MENU_RANDOM);
         if (sub === 'ai') return ctx.reply(MENU_AI);
         if (sub === 'owner') return ctx.reply(MENU_OWNER);
         return ctx.reply(getMainMenu(freshUser, isOwner(ctx)));
       }
-      if (cmd === 'menudownload') return ctx.reply(MENU_DOWNLOAD);
+      if (cmd === 'menudownload') return ctx.reply(DOWNLOAD_STICKER_MAINTENANCE ? MENU_MAINTENANCE_TEXT : MENU_DOWNLOAD);
       if (cmd === 'menugame') return ctx.reply(MENU_GAME);
       if (cmd === 'menugrup') return ctx.reply(MENU_GRUP);
       if (cmd === 'menufun') return ctx.reply(MENU_FUN);
-      if (cmd === 'menustiker') return ctx.reply(MENU_STIKER);
+      if (cmd === 'menustiker' || cmd === 'menusticker') return ctx.reply(DOWNLOAD_STICKER_MAINTENANCE ? MENU_MAINTENANCE_TEXT : MENU_STIKER);
       if (cmd === 'menuanonymous' || cmd === 'menuanon') return ctx.reply(MENU_ANONYMOUS);
       if (cmd === 'menurandom') return ctx.reply(MENU_RANDOM);
       if (cmd === 'menuai') return ctx.reply(MENU_AI);
@@ -5602,6 +5728,9 @@ if (bot) {
       };
 
       if (downloaderMap[cmd]) {
+        if (DOWNLOAD_STICKER_MAINTENANCE) {
+          return ctx.reply(MENU_MAINTENANCE_TEXT);
+        }
         const platform = downloaderMap[cmd];
         const urlMatch = String(argsText || '').match(/https?:\/\/\S+/i);
         const url = urlMatch ? urlMatch[0] : args[0];
@@ -5895,6 +6024,9 @@ if (bot) {
       }
 
       if (cmd === 'lagu' || cmd === 'play' || cmd === 'song') {
+        if (DOWNLOAD_STICKER_MAINTENANCE) {
+          return ctx.reply(MENU_MAINTENANCE_TEXT);
+        }
         const songQuery = String(argsText || '').trim();
         if (!songQuery) {
           return ctx.reply('Masukkan judul lagunya!\nContoh: .lagu Komang Raim Laode\nAtau: .lagu Gone Gone Gone Phillip Phillips');
@@ -5994,6 +6126,9 @@ if (bot) {
       }
 
       if (cmd === 'toaudio') {
+        if (DOWNLOAD_STICKER_MAINTENANCE) {
+          return ctx.reply(MENU_MAINTENANCE_TEXT);
+        }
         const reply = ctx.message.reply_to_message;
         const media = reply && (reply.video || reply.document || reply.video_note || reply.audio);
         if (!media) {
@@ -6107,6 +6242,9 @@ if (bot) {
         'ttp', 'attp', 'qc', 'stikerteksip', 'stikerteksip2', 'emojimix'
       ]);
       if (stickerCommands.has(cmd)) {
+        if (DOWNLOAD_STICKER_MAINTENANCE) {
+          return ctx.reply(MENU_MAINTENANCE_TEXT);
+        }
         try {
           if (cmd === 'wm') {
             if (!argsText) {
@@ -7509,6 +7647,10 @@ if (bot) {
       }
       // Do NOT send welcome message while a game is running
       return;
+    }
+
+    if (DOWNLOAD_STICKER_MAINTENANCE && /^(?:menu\s+(?:download|stiker|sticker)|menudownload|menustiker|menusticker)$/i.test(text)) {
+      return ctx.reply(MENU_MAINTENANCE_TEXT);
     }
 
     // 5. Non-command text in Private: Anonymous Paired Chat
