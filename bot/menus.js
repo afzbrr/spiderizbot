@@ -191,8 +191,14 @@ const MENU_AI = `MENU AI
 const MENU_OWNER = `MENU OWNER
 .broadcastbot
 .broadcastgrup
+.event
+.eventon
+.eventoff
+.eventbc
 .leaderboarduser
+.leaderboardgc
 .leaderboardgrup
+.leaderboardinvite
 .leaderboardlimit
 .leaderboardcoin
 .tflimit

@@ -243,6 +243,16 @@ function initDb() {
       verified_by TEXT DEFAULT '',
       created_at INTEGER
     );
+
+    CREATE TABLE IF NOT EXISTS event_invites (
+      invited_id TEXT PRIMARY KEY,
+      inviter_id TEXT NOT NULL,
+      invited_name TEXT,
+      invited_username TEXT,
+      created_at INTEGER
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_event_invites_inviter ON event_invites(inviter_id);
   `);
 
   const ensureColumn = (table, col, def) => {
@@ -694,6 +704,84 @@ function getTopCoinUsers(limit = 20) {
   return rows.filter(u => isRealTelegramUser(u.id, u)).slice(0, limit);
 }
 
+function getAllPrivateUsers() {
+  return getAllUsers().filter(u => Number(u.used_private || 0) === 1);
+}
+
+function getAllGroupUsers() {
+  return getAllUsers().filter(u => Number(u.used_group || 0) === 1);
+}
+
+function getInviteCountByUser(userId) {
+  const uid = normalizeScalarId(userId);
+  if (!uid) return 0;
+  const row = db.prepare('SELECT COUNT(*) AS cnt FROM event_invites WHERE inviter_id = ?').get(uid);
+  return Number((row && row.cnt) || 0);
+}
+
+function getTotalEventInvites() {
+  const row = db.prepare('SELECT COUNT(*) AS cnt FROM event_invites').get();
+  return Number((row && row.cnt) || 0);
+}
+
+function recordEventInvite(inviterId, invitedId, invitedProfile = {}) {
+  const fromId = normalizeScalarId(inviterId);
+  const toId = normalizeScalarId(invitedId);
+  if (!fromId || !toId) return { ok: false, reason: 'invalid_id' };
+  if (fromId === toId) return { ok: false, reason: 'self_invite' };
+  if (!isRealTelegramUser(fromId)) return { ok: false, reason: 'invalid_inviter' };
+  if (!isRealTelegramUser(toId, invitedProfile)) return { ok: false, reason: 'invalid_invitee' };
+
+  const inviterRow = db.prepare('SELECT id FROM users WHERE id = ?').get(fromId);
+  if (!inviterRow) return { ok: false, reason: 'inviter_not_found' };
+
+  const existing = db.prepare('SELECT invited_id FROM event_invites WHERE invited_id = ?').get(toId);
+  if (existing) return { ok: false, reason: 'already_invited' };
+
+  const inviteeName = (
+    invitedProfile.name ||
+    [invitedProfile.first_name, invitedProfile.last_name].filter(Boolean).join(' ') ||
+    invitedProfile.username ||
+    'Pengguna'
+  ).trim();
+  const inviteeUsername = String(invitedProfile.username || invitedProfile.push_name || '').replace(/^@+/, '').trim();
+
+  const res = db.prepare(`
+    INSERT OR IGNORE INTO event_invites (invited_id, inviter_id, invited_name, invited_username, created_at)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(toId, fromId, inviteeName, inviteeUsername, Date.now());
+
+  if (res.changes === 0) {
+    return { ok: false, reason: 'already_invited' };
+  }
+
+  return {
+    ok: true,
+    count: getInviteCountByUser(fromId),
+    total: getTotalEventInvites()
+  };
+}
+
+function getInviteLeaderboard() {
+  const rows = db.prepare(`
+    SELECT
+      ei.inviter_id AS id,
+      COALESCE(u.name, 'Pengguna') AS name,
+      COALESCE(u.push_name, '') AS push_name,
+      COALESCE(u.level, 1) AS level,
+      COALESCE(u.coin, 0) AS coin,
+      COALESCE(u.limit_count, 100) AS limit_count,
+      COALESCE(u.is_owner, 0) AS is_owner,
+      COUNT(ei.invited_id) AS invite_count,
+      MAX(ei.created_at) AS last_invite_at
+    FROM event_invites ei
+    LEFT JOIN users u ON u.id = ei.inviter_id
+    GROUP BY ei.inviter_id
+    ORDER BY invite_count DESC, last_invite_at ASC
+  `).all();
+  return rows.filter(u => isRealTelegramUser(u.id, u));
+}
+
 function createOrder(userId, userName, username, itemType, amount, price) {
   const res = db.prepare(`
     INSERT INTO orders (user_id, user_name, username, item_type, amount, price, status, created_at)
@@ -818,7 +906,8 @@ function exportDbSnapshot() {
     anonymous_sessions: db.prepare('SELECT * FROM anonymous_sessions').all(),
     giveaway_drafts: db.prepare('SELECT * FROM giveaway_drafts').all(),
     giveaways: db.prepare('SELECT * FROM giveaways').all(),
-    giveaway_participants: db.prepare('SELECT * FROM giveaway_participants').all()
+    giveaway_participants: db.prepare('SELECT * FROM giveaway_participants').all(),
+    event_invites: db.prepare('SELECT * FROM event_invites').all()
   };
 }
 
@@ -1120,6 +1209,23 @@ function importDbSnapshot(snap) {
           user_name: p.user_name || 'User',
           username: p.username || '',
           joined_at: Number(p.joined_at ?? Date.now())
+        });
+      }
+    }
+
+    if (Array.isArray(snap.event_invites)) {
+      const stmt = db.prepare(`
+        INSERT OR IGNORE INTO event_invites (invited_id, inviter_id, invited_name, invited_username, created_at)
+        VALUES (@invited_id, @inviter_id, @invited_name, @invited_username, @created_at)
+      `);
+      for (const inv of snap.event_invites) {
+        if (!inv || !inv.invited_id || !inv.inviter_id) continue;
+        stmt.run({
+          invited_id: String(inv.invited_id),
+          inviter_id: String(inv.inviter_id),
+          invited_name: inv.invited_name || 'Pengguna',
+          invited_username: String(inv.invited_username || '').replace(/^@+/, '').trim(),
+          created_at: Number(inv.created_at ?? Date.now())
         });
       }
     }
@@ -1494,10 +1600,16 @@ module.exports = {
   getGroupMembers,
   getAllDiscoverableGroupMembers,
   getAllUsers,
+  getAllPrivateUsers,
+  getAllGroupUsers,
   getAllGroups,
   getTopUsers,
   getTopLimitUsers,
   getTopCoinUsers,
+  getInviteCountByUser,
+  getTotalEventInvites,
+  recordEventInvite,
+  getInviteLeaderboard,
   createOrder,
   getOrder,
   getLatestPendingOrder,

@@ -222,10 +222,16 @@ const {
   getGroupMembers,
   getAllDiscoverableGroupMembers,
   getAllUsers,
+  getAllPrivateUsers,
+  getAllGroupUsers,
   getAllGroups,
   getTopUsers,
   getTopLimitUsers,
   getTopCoinUsers,
+  getInviteCountByUser,
+  getTotalEventInvites,
+  recordEventInvite,
+  getInviteLeaderboard,
   createOrder,
   getOrder,
   getLatestPendingOrder,
@@ -3056,9 +3062,14 @@ if (bot) {
           senderChat && (senderChat.type === 'channel' || [136817688, 1087968824, 777000].includes(Number(ctx.from.id)))
         );
         if (!isChannelOrAnonSender && isRealTelegramUser(ctx.from.id, ctx.from)) {
+          const prevUser = db.prepare('SELECT id, used_private, used_group FROM users WHERE id = ?').get(String(ctx.from.id));
+          ctx.state.isNewUser = !prevUser;
+          ctx.state.wasUsedPrivateBefore = Boolean(prevUser && Number(prevUser.used_private || 0) === 1);
           const chatType = ctx.chat && ctx.chat.type ? ctx.chat.type : 'private';
           ctx.state.dbUser = markUserChatUsage(ctx.from.id, chatType, ctx.from, Boolean(ctx.message));
         } else {
+          ctx.state.isNewUser = false;
+          ctx.state.wasUsedPrivateBefore = true;
           ctx.state.dbUser = getUser(ctx.from.id, ctx.from);
         }
         if (ctx.message) {
@@ -3106,7 +3117,7 @@ if (bot) {
       return ctx.reply(PRIVATE_BOT_BLOCKED_TEXT);
     }
     const payload = String(ctx.startPayload || '').trim();
-    if (/^gw_\d+$/i.test(payload)) {
+    if (/^(gw|ref)_\d+$/i.test(payload)) {
       return next();
     }
     return ctx.reply(WELCOME_TEXT, { link_preview_options: { is_disabled: true } });
@@ -3141,9 +3152,40 @@ if (bot) {
     return nav.length > 0 ? Markup.inlineKeyboard([nav]) : {};
   }
 
-  function renderLeaderboardUserPage(requestedPage = 1) {
-    const perPage = 10;
-    const allReal = getAllUsers().sort((a, b) => {
+  const DEFAULT_EVENT_DESC =
+    `🎉 EVENT UNDANG TEMAN SPIDERIZ BOT\n\n` +
+    `Ajak teman sebanyak-banyaknya untuk bergabung dan mulai pakai SPIDERIZ BOT lewat link undangan pribadi kamu!\n` +
+    `Semakin banyak teman yang klik link & start bot, semakin tinggi peringkatmu di .leaderboardinvite dan peluang jadi pemenang! 🏆`;
+
+  function getBotReferralLink(userId) {
+    const cleanUname = String(botUsername || '@spideriz_bot').replace(/^@+/, '').trim() || 'spideriz_bot';
+    return `https://t.me/${cleanUname}?start=ref_${String(userId)}`;
+  }
+
+  function isEventActive() {
+    return getSetting('event_active', '0') === '1';
+  }
+
+  function getEventDescription() {
+    const custom = String(getSetting('event_text', '') || '').trim();
+    return custom || DEFAULT_EVENT_DESC;
+  }
+
+  function buildEventBroadcastMessage(targetUserId) {
+    const refLink = getBotReferralLink(targetUserId);
+    return (
+      `📢 ${getEventDescription()}\n\n` +
+      `🔗 Link undangan pribadi kamu:\n${refLink}\n\n` +
+      `📌 Cara ikut:\n` +
+      `1. Bagikan link di atas ke teman atau grup kamu\n` +
+      `2. Setiap 1 teman baru yang klik link & start bot otomatis masuk +1 undangan ke kamu\n` +
+      `3. Cek link kamu kapan saja dengan .invite\n` +
+      `4. Cek klasemen sementara dengan .leaderboardinvite`
+    );
+  }
+
+  function sortLeaderboardUsers(list) {
+    return list.sort((a, b) => {
       const ownDiff = Number(String(b.id) === OWNER_ID || b.is_owner === 1) - Number(String(a.id) === OWNER_ID || a.is_owner === 1);
       if (ownDiff !== 0) return ownDiff;
       const coinDiff = Number(b.coin || 0) - Number(a.coin || 0);
@@ -3152,31 +3194,120 @@ if (bot) {
       if (postDiff !== 0) return postDiff;
       return Number(b.level || 1) - Number(a.level || 1);
     });
+  }
+
+  function formatLeaderboardUserTreeRow(rank, u) {
+    const isOwn = String(u.id) === OWNER_ID || u.is_owner === 1;
+    const cleanName = escapeHtml(u.name || (isOwn ? 'Faiz' : 'Pengguna'));
+    const uname = u.push_name ? ` (@${escapeHtml(String(u.push_name).replace(/^@+/, ''))})` : '';
+    const lvlVal = Number(u.level ?? 1);
+    if (isOwn) {
+      return (
+        `<b>${rank}. ${cleanName} [OWNER]</b>${uname}\n` +
+        `   ├── 💰 Coin: Unlimited\n` +
+        `   ├── ⭐ Lv: ${lvlVal}\n` +
+        `   └── 🔥 Limit: Unlimited`
+      );
+    }
+    const coinVal = Number(u.coin ?? 0).toLocaleString('id-ID');
+    const limitVal = Number(u.limit_count ?? 0).toLocaleString('id-ID');
+    return (
+      `<b>${rank}. ${cleanName}</b>${uname}\n` +
+      `   ├── 💰 Coin: ${coinVal}\n` +
+      `   ├── ⭐ Lv: ${lvlVal}\n` +
+      `   └── 🔥 Limit: ${limitVal}`
+    );
+  }
+
+  function renderLeaderboardUserPage(requestedPage = 1) {
+    const perPage = 10;
+    const allReal = sortLeaderboardUsers(getAllPrivateUsers());
     if (allReal.length === 0) return null;
     const totalPages = Math.max(1, Math.ceil(allReal.length / perPage));
     const page = Math.max(1, Math.min(totalPages, Number(requestedPage) || 1));
     const startIdx = (page - 1) * perPage;
     const slice = allReal.slice(startIdx, startIdx + perPage);
     const header =
-      `👥 <b>User List</b>\n\n` +
+      `👤 <b>User List (Chat Pribadi)</b>\n\n` +
+      `Total: <b>${allReal.length.toLocaleString('id-ID')} Users</b>\n` +
+      `Halaman: <b>${page} dari ${totalPages}</b>`;
+    const rows = slice.map((u, idx) => formatLeaderboardUserTreeRow(startIdx + idx + 1, u));
+    return {
+      text: `${header}\n\n${rows.join('\n\n')}`,
+      extra: { parse_mode: 'HTML', ...buildLeaderboardPaginationKeyboard('lb_user', page, totalPages) }
+    };
+  }
+
+  function renderLeaderboardGcUserPage(requestedPage = 1) {
+    const perPage = 10;
+    const allReal = sortLeaderboardUsers(getAllGroupUsers());
+    if (allReal.length === 0) return null;
+    const totalPages = Math.max(1, Math.ceil(allReal.length / perPage));
+    const page = Math.max(1, Math.min(totalPages, Number(requestedPage) || 1));
+    const startIdx = (page - 1) * perPage;
+    const slice = allReal.slice(startIdx, startIdx + perPage);
+    const header =
+      `👥 <b>User List (Grup)</b>\n\n` +
+      `Total: <b>${allReal.length.toLocaleString('id-ID')} Users</b>\n` +
+      `Halaman: <b>${page} dari ${totalPages}</b>`;
+    const rows = slice.map((u, idx) => formatLeaderboardUserTreeRow(startIdx + idx + 1, u));
+    return {
+      text: `${header}\n\n${rows.join('\n\n')}`,
+      extra: { parse_mode: 'HTML', ...buildLeaderboardPaginationKeyboard('lb_gc', page, totalPages) }
+    };
+  }
+
+  function renderLeaderboardLimitPage(requestedPage = 1) {
+    const perPage = 10;
+    const allReal = getTopLimitUsers(500);
+    if (allReal.length === 0) return null;
+    const totalPages = Math.max(1, Math.ceil(allReal.length / perPage));
+    const page = Math.max(1, Math.min(totalPages, Number(requestedPage) || 1));
+    const startIdx = (page - 1) * perPage;
+    const slice = allReal.slice(startIdx, startIdx + perPage);
+    const header =
+      `🔥 <b>Leaderboard Limit</b>\n\n` +
       `Total: <b>${allReal.length.toLocaleString('id-ID')} Users</b>\n` +
       `Halaman: <b>${page} dari ${totalPages}</b>`;
     const rows = slice.map((u, idx) => {
       const rank = startIdx + idx + 1;
-      const isOwn = String(u.id) === OWNER_ID || u.is_owner === 1;
-      const cleanName = escapeHtml(u.name || (isOwn ? 'Faiz' : 'Pengguna'));
+      const cleanName = escapeHtml(u.name || 'Pengguna');
       const uname = u.push_name ? ` (@${escapeHtml(String(u.push_name).replace(/^@+/, ''))})` : '';
+      const limitVal = Number(u.limit_count ?? 0).toLocaleString('id-ID');
+      const coinVal = Number(u.coin ?? 0).toLocaleString('id-ID');
       const lvlVal = Number(u.level ?? 1);
-      if (isOwn) {
-        return (
-          `<b>${rank}. ${cleanName} [OWNER]</b>${uname}\n` +
-          `   ├── 💰 Coin: Unlimited\n` +
-          `   ├── ⭐ Lv: ${lvlVal}\n` +
-          `   └── 🔥 Limit: Unlimited`
-        );
-      }
+      return (
+        `<b>${rank}. ${cleanName}</b>${uname}\n` +
+        `   ├── 🔥 Limit: ${limitVal}\n` +
+        `   ├── ⭐ Lv: ${lvlVal}\n` +
+        `   └── 💰 Coin: ${coinVal}`
+      );
+    });
+    return {
+      text: `${header}\n\n${rows.join('\n\n')}`,
+      extra: { parse_mode: 'HTML', ...buildLeaderboardPaginationKeyboard('lb_limit', page, totalPages) }
+    };
+  }
+
+  function renderLeaderboardCoinPage(requestedPage = 1) {
+    const perPage = 10;
+    const allReal = getTopCoinUsers(500);
+    if (allReal.length === 0) return null;
+    const totalPages = Math.max(1, Math.ceil(allReal.length / perPage));
+    const page = Math.max(1, Math.min(totalPages, Number(requestedPage) || 1));
+    const startIdx = (page - 1) * perPage;
+    const slice = allReal.slice(startIdx, startIdx + perPage);
+    const header =
+      `💰 <b>Leaderboard Coin</b>\n\n` +
+      `Total: <b>${allReal.length.toLocaleString('id-ID')} Users</b>\n` +
+      `Halaman: <b>${page} dari ${totalPages}</b>`;
+    const rows = slice.map((u, idx) => {
+      const rank = startIdx + idx + 1;
+      const cleanName = escapeHtml(u.name || 'Pengguna');
+      const uname = u.push_name ? ` (@${escapeHtml(String(u.push_name).replace(/^@+/, ''))})` : '';
       const coinVal = Number(u.coin ?? 0).toLocaleString('id-ID');
       const limitVal = Number(u.limit_count ?? 0).toLocaleString('id-ID');
+      const lvlVal = Number(u.level ?? 1);
       return (
         `<b>${rank}. ${cleanName}</b>${uname}\n` +
         `   ├── 💰 Coin: ${coinVal}\n` +
@@ -3186,7 +3317,41 @@ if (bot) {
     });
     return {
       text: `${header}\n\n${rows.join('\n\n')}`,
-      extra: { parse_mode: 'HTML', ...buildLeaderboardPaginationKeyboard('lb_user', page, totalPages) }
+      extra: { parse_mode: 'HTML', ...buildLeaderboardPaginationKeyboard('lb_coin', page, totalPages) }
+    };
+  }
+
+  function renderLeaderboardInvitePage(requestedPage = 1) {
+    const perPage = 10;
+    const allReal = getInviteLeaderboard();
+    if (allReal.length === 0) return null;
+    const totalInvites = getTotalEventInvites();
+    const totalPages = Math.max(1, Math.ceil(allReal.length / perPage));
+    const page = Math.max(1, Math.min(totalPages, Number(requestedPage) || 1));
+    const startIdx = (page - 1) * perPage;
+    const slice = allReal.slice(startIdx, startIdx + perPage);
+    const header =
+      `🎉 <b>Leaderboard Invite Event</b>\n\n` +
+      `Total: <b>${totalInvites.toLocaleString('id-ID')} Undangan</b> (${allReal.length.toLocaleString('id-ID')} Pengundang)\n` +
+      `Halaman: <b>${page} dari ${totalPages}</b>`;
+    const rows = slice.map((u, idx) => {
+      const rank = startIdx + idx + 1;
+      const isOwn = String(u.id) === OWNER_ID || u.is_owner === 1;
+      const cleanName = escapeHtml(u.name || (isOwn ? 'Faiz' : 'Pengguna'));
+      const uname = u.push_name ? ` (@${escapeHtml(String(u.push_name).replace(/^@+/, ''))})` : '';
+      const invVal = Number(u.invite_count ?? 0).toLocaleString('id-ID');
+      const lvlVal = Number(u.level ?? 1);
+      const coinText = isOwn ? 'Unlimited' : Number(u.coin ?? 0).toLocaleString('id-ID');
+      return (
+        `<b>${rank}. ${cleanName}${isOwn ? ' [OWNER]' : ''}</b>${uname}\n` +
+        `   ├── 👥 Undangan: ${invVal} teman\n` +
+        `   ├── ⭐ Lv: ${lvlVal}\n` +
+        `   └── 💰 Coin: ${coinText}`
+      );
+    });
+    return {
+      text: `${header}\n\n${rows.join('\n\n')}`,
+      extra: { parse_mode: 'HTML', ...buildLeaderboardPaginationKeyboard('lb_invite', page, totalPages) }
     };
   }
 
@@ -3281,7 +3446,22 @@ if (bot) {
     const page = parseInt(ctx.match[1], 10) || 1;
     const rendered = renderLeaderboardUserPage(page);
     if (!rendered) {
-      return ctx.answerCbQuery('Belum ada data user Telegram.', { show_alert: true });
+      return ctx.answerCbQuery('Belum ada data user chat pribadi.', { show_alert: true });
+    }
+    await ctx.answerCbQuery().catch(() => {});
+    try {
+      await ctx.editMessageText(rendered.text, rendered.extra);
+    } catch (_) {}
+  });
+
+  bot.action(/^lb_gc:(\d+)$/, async (ctx) => {
+    if (!isOwner(ctx)) {
+      return ctx.answerCbQuery('Khusus owner!', { show_alert: true });
+    }
+    const page = parseInt(ctx.match[1], 10) || 1;
+    const rendered = renderLeaderboardGcUserPage(page);
+    if (!rendered) {
+      return ctx.answerCbQuery('Belum ada data user grup.', { show_alert: true });
     }
     await ctx.answerCbQuery().catch(() => {});
     try {
@@ -3297,6 +3477,51 @@ if (bot) {
     const rendered = await renderLeaderboardGroupPage(ctx, page);
     if (!rendered) {
       return ctx.answerCbQuery('Belum ada data grup.', { show_alert: true });
+    }
+    await ctx.answerCbQuery().catch(() => {});
+    try {
+      await ctx.editMessageText(rendered.text, rendered.extra);
+    } catch (_) {}
+  });
+
+  bot.action(/^lb_limit:(\d+)$/, async (ctx) => {
+    if (!isOwner(ctx)) {
+      return ctx.answerCbQuery('Khusus owner!', { show_alert: true });
+    }
+    const page = parseInt(ctx.match[1], 10) || 1;
+    const rendered = renderLeaderboardLimitPage(page);
+    if (!rendered) {
+      return ctx.answerCbQuery('Belum ada data member.', { show_alert: true });
+    }
+    await ctx.answerCbQuery().catch(() => {});
+    try {
+      await ctx.editMessageText(rendered.text, rendered.extra);
+    } catch (_) {}
+  });
+
+  bot.action(/^lb_coin:(\d+)$/, async (ctx) => {
+    if (!isOwner(ctx)) {
+      return ctx.answerCbQuery('Khusus owner!', { show_alert: true });
+    }
+    const page = parseInt(ctx.match[1], 10) || 1;
+    const rendered = renderLeaderboardCoinPage(page);
+    if (!rendered) {
+      return ctx.answerCbQuery('Belum ada data member.', { show_alert: true });
+    }
+    await ctx.answerCbQuery().catch(() => {});
+    try {
+      await ctx.editMessageText(rendered.text, rendered.extra);
+    } catch (_) {}
+  });
+
+  bot.action(/^lb_invite:(\d+)$/, async (ctx) => {
+    if (!isOwner(ctx) && !isEventActive()) {
+      return ctx.answerCbQuery('Belum ada event yang aktif!', { show_alert: true });
+    }
+    const page = parseInt(ctx.match[1], 10) || 1;
+    const rendered = renderLeaderboardInvitePage(page);
+    if (!rendered) {
+      return ctx.answerCbQuery('Belum ada data undangan event.', { show_alert: true });
     }
     await ctx.answerCbQuery().catch(() => {});
     try {
@@ -4861,7 +5086,10 @@ if (bot) {
         'threads', 'x', 'twitter', 'capcut', 'am', 'pinterest', 'pin', 'toaudio',
         'buatgiveaway', 'new', 'addhadiah', 'delhadiah', 'addsyarat', 'delsyarat',
         'chpost', 'channelbuat', 'addpost', 'addclaim', 'addtime', 'addwaktu', 'data', 'post',
-        'mygiveaway', 'cancel', 'manualinfowin', 'catatan', 'menurandom'
+        'mygiveaway', 'cancel', 'manualinfowin', 'catatan', 'menurandom',
+        'event', 'eventon', 'eventoff', 'eventbc', 'invite', 'undang', 'ref',
+        'leaderboarduser', 'leaderboardgc', 'leaderboardgrup', 'leaderboardinvite',
+        'leaderboardlimit', 'leaderboardcoin'
       ]);
       let text = rawText;
       if (rawText.startsWith('/')) {
@@ -4992,6 +5220,28 @@ if (bot) {
           scheduleRemoteSync();
         }
         return;
+      }
+      const refDeepMatch = startPayload.match(/^ref_(\d+)$/i);
+      if (refDeepMatch && !isGroupChat(ctx) && isEventActive()) {
+        const inviterId = refDeepMatch[1];
+        if (String(inviterId) !== String(ctx.from.id) && !ctx.state.wasUsedPrivateBefore) {
+          const invRes = recordEventInvite(inviterId, ctx.from.id, ctx.from);
+          if (invRes.ok) {
+            const inviteeName = plainTelegramName(ctx.from);
+            const inviteeTag = ctx.from.username ? ` (@${ctx.from.username})` : '';
+            ctx.telegram.sendMessage(
+              inviterId,
+              `🎉 Selamat! Kamu berhasil mengundang 1 teman baru: ${inviteeName}${inviteeTag}\n` +
+              `Total undangan kamu sekarang: ${invRes.count} teman.\n` +
+              `Cek klasemen dengan .leaderboardinvite`
+            ).catch(() => {});
+            if (isRemoteStoreConfigured()) {
+              await flushDbToRemote().catch(() => {});
+            } else {
+              scheduleRemoteSync();
+            }
+          }
+        }
       }
       return ctx.reply(WELCOME_TEXT, { link_preview_options: { is_disabled: true } });
     }
@@ -5604,14 +5854,114 @@ if (bot) {
         }
       }
 
+      // --- EVENT INVITE USER COMMANDS ---
+      if (cmd === 'invite' || cmd === 'undang' || cmd === 'ref' || cmd === 'linkinvite') {
+        if (!isEventActive() && !isOwner(ctx)) {
+          return ctx.reply('Saat ini belum ada event undang teman yang aktif.');
+        }
+        const refLink = getBotReferralLink(ctx.from.id);
+        const myInvites = getInviteCountByUser(ctx.from.id);
+        return ctx.reply(
+          `🔗 LINK UNDANGAN EVENT KAMU\n\n` +
+          `${refLink}\n\n` +
+          `👥 Total undangan kamu: ${myInvites} teman\n` +
+          `Bagikan link di atas! Setiap teman baru yang klik & start bot langsung masuk +1 undangan ke kamu.\n` +
+          `Cek peringkat dengan .leaderboardinvite`,
+          { link_preview_options: { is_disabled: true } }
+        );
+      }
+
+      if (cmd === 'leaderboardinvite' && !isOwner(ctx)) {
+        if (!isEventActive()) {
+          return ctx.reply('Saat ini belum ada event undang teman yang aktif.');
+        }
+        const rendered = renderLeaderboardInvitePage(1);
+        if (!rendered) {
+          return ctx.reply('Belum ada data undangan event.');
+        }
+        return ctx.reply(rendered.text, rendered.extra);
+      }
+
       // --- OWNER COMMANDS ---
 
       if ([
-        'broadcastbot', 'broadcastgrup', 'leaderboarduser', 'leaderboardgrup',
+        'broadcastbot', 'broadcastgrup',
+        'event', 'eventon', 'eventoff', 'eventbc',
+        'leaderboarduser', 'leaderboardgc', 'leaderboardgrup', 'leaderboardinvite',
         'leaderboardlimit', 'leaderboardcoin', 'pribadibot', 'publicbot', 'delete', 'del'
       ].includes(cmd)) {
         if (!isOwner(ctx)) {
           return ctx.reply('Kamu bukan owner!');
+        }
+
+        if (cmd === 'event') {
+          if (argsText) {
+            setSetting('event_text', argsText);
+          }
+          const active = isEventActive();
+          const totalInv = getTotalEventInvites();
+          const inviters = getInviteLeaderboard().length;
+          const previewMsg = buildEventBroadcastMessage(OWNER_ID);
+          return ctx.reply(
+            `🎪 <b>PANEL EVENT UNDANG TEMAN (OWNER ONLY)</b>\n\n` +
+            `• Status Event: <b>${active ? 'AKTIF (ON)' : 'NONAKTIF (OFF)'}</b>\n` +
+            `• Total Undangan Masuk: <b>${totalInv.toLocaleString('id-ID')} teman</b>\n` +
+            `• Jumlah Pengundang: <b>${inviters.toLocaleString('id-ID')} user</b>\n\n` +
+            `📋 <b>Preview Broadcast Event:</b>\n` +
+            `━━━━━━━━━━━━━━━━━━\n` +
+            `${escapeHtml(previewMsg)}\n` +
+            `━━━━━━━━━━━━━━━━━━\n\n` +
+            `⚙️ <b>Kontrol Owner:</b>\n` +
+            `• .eventon — Aktifkan event (hitung undangan masuk)\n` +
+            `• .eventoff — Matikan event\n` +
+            `• .eventbc — Broadcast event + link unik ke semua user\n` +
+            `• .event &lt;teks&gt; — Ubah teks pengumuman event\n` +
+            `• .leaderboardinvite — Cek klasemen pemenang undang teman`,
+            { parse_mode: 'HTML', link_preview_options: { is_disabled: true } }
+          );
+        }
+
+        if (cmd === 'eventon') {
+          setSetting('event_active', '1');
+          return ctx.reply(
+            `✅ Event undang teman sekarang <b>AKTIF (ON)</b>!\n\n` +
+            `Bot mulai menghitung setiap teman baru yang klik link undangan & start bot.\n` +
+            `Cek preview dengan .event atau kirim pengumuman ke semua user dengan .eventbc.`,
+            { parse_mode: 'HTML' }
+          );
+        }
+
+        if (cmd === 'eventoff') {
+          setSetting('event_active', '0');
+          const totalInv = getTotalEventInvites();
+          return ctx.reply(
+            `🛑 Event undang teman sekarang <b>NONAKTIF (OFF)</b>.\n\n` +
+            `Total undangan terkumpul: <b>${totalInv.toLocaleString('id-ID')} teman</b>.\n` +
+            `Data klasemen tetap tersimpan — cek pemenang dengan .leaderboardinvite.`,
+            { parse_mode: 'HTML' }
+          );
+        }
+
+        if (cmd === 'eventbc') {
+          if (!isEventActive()) {
+            return ctx.reply('⚠️ Event masih OFF! Ketik .eventon dulu sebelum menjalankan .eventbc agar link undangan langsung terhitung.');
+          }
+          const users = getAllUsers();
+          let ok = 0;
+          let fail = 0;
+          await ctx.reply(`Mengirim broadcast event undang teman ke ${users.length} user...`);
+          for (const u of users) {
+            try {
+              await ctx.telegram.sendMessage(u.id, buildEventBroadcastMessage(u.id), {
+                link_preview_options: { is_disabled: true }
+              });
+              ok++;
+            } catch (_) {
+              fail++;
+            }
+            await new Promise(r => setTimeout(r, 40));
+          }
+          return ctx.reply(`Broadcast event selesai.\nBerhasil: ${ok}\nGagal: ${fail}`);
         }
 
         if (cmd === 'pribadibot') {
@@ -5679,61 +6029,34 @@ if (bot) {
           return ctx.reply(`Broadcast grup selesai.\nBerhasil: ${ok}\nGagal: ${fail}`);
         }
 
-        const sendHtmlBlockChunks = async (header, entries, extra = {}) => {
-          const chunks = [];
-          let current = header;
-          for (const entry of entries) {
-            const candidate = current ? `${current}\n\n${entry}` : entry;
-            if (candidate.length > 3600 && current) {
-              chunks.push(current);
-              current = entry;
-            } else {
-              current = candidate;
-            }
-          }
-          if (current) chunks.push(current);
-          for (const chunk of chunks) {
-            await ctx.reply(chunk, { parse_mode: 'HTML', ...extra });
-          }
-        };
-
-        const rankBadge = (idx) => {
-          if (idx === 0) return '🥇';
-          if (idx === 1) return '🥈';
-          if (idx === 2) return '🥉';
-          return '▫️';
-        };
-
         if (cmd === 'leaderboarduser') {
           const rendered = renderLeaderboardUserPage(1);
-          if (!rendered) return ctx.reply('Belum ada data user Telegram.');
+          if (!rendered) return ctx.reply('Belum ada data user chat pribadi.');
+          return ctx.reply(rendered.text, rendered.extra);
+        }
+
+        if (cmd === 'leaderboardgc') {
+          const rendered = renderLeaderboardGcUserPage(1);
+          if (!rendered) return ctx.reply('Belum ada data user grup.');
           return ctx.reply(rendered.text, rendered.extra);
         }
 
         if (cmd === 'leaderboardlimit') {
-          const top = getTopLimitUsers(30);
-          if (top.length === 0) return ctx.reply('Belum ada data member.');
-          const header = `🔥 <b>LEADERBOARD LIMIT SPIDERIZ BOT</b>\n━━━━━━━━━━━━━━━━━━`;
-          const rows = top.map((u, idx) => {
-            const cleanName = escapeHtml(u.name || 'Pengguna');
-            const uname = u.push_name ? ` (@${escapeHtml(String(u.push_name).replace(/^@+/, ''))})` : '';
-            const limitVal = Number(u.limit_count ?? 0).toLocaleString('id-ID');
-            return `${rankBadge(idx)} <b>${idx + 1}. ${cleanName}</b>${uname}\n     🔥 ${limitVal} Limit  •  ⭐ Lv ${Number(u.level ?? 1)}`;
-          });
-          return sendHtmlBlockChunks(header, rows);
+          const rendered = renderLeaderboardLimitPage(1);
+          if (!rendered) return ctx.reply('Belum ada data member.');
+          return ctx.reply(rendered.text, rendered.extra);
         }
 
         if (cmd === 'leaderboardcoin') {
-          const top = getTopCoinUsers(30);
-          if (top.length === 0) return ctx.reply('Belum ada data member.');
-          const header = `🪙 <b>LEADERBOARD COIN SPIDERIZ BOT</b>\n━━━━━━━━━━━━━━━━━━`;
-          const rows = top.map((u, idx) => {
-            const cleanName = escapeHtml(u.name || 'Pengguna');
-            const uname = u.push_name ? ` (@${escapeHtml(String(u.push_name).replace(/^@+/, ''))})` : '';
-            const coinVal = Number(u.coin ?? 0).toLocaleString('id-ID');
-            return `${rankBadge(idx)} <b>${idx + 1}. ${cleanName}</b>${uname}\n     🪙 ${coinVal} Coin  •  ⭐ Lv ${Number(u.level ?? 1)}`;
-          });
-          return sendHtmlBlockChunks(header, rows);
+          const rendered = renderLeaderboardCoinPage(1);
+          if (!rendered) return ctx.reply('Belum ada data member.');
+          return ctx.reply(rendered.text, rendered.extra);
+        }
+
+        if (cmd === 'leaderboardinvite') {
+          const rendered = renderLeaderboardInvitePage(1);
+          if (!rendered) return ctx.reply('Belum ada data undangan event.');
+          return ctx.reply(rendered.text, rendered.extra);
         }
 
         if (cmd === 'leaderboardgrup') {
