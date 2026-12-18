@@ -2633,11 +2633,13 @@ const INFO_CHANNEL_USERNAME = '@spiderizbotinfo';
 const GROUP_WELCOME_BOT_TEXT =
   `HALO SPIDERIZ BOT DISINI, ketik .menu untuk melihat semua menu\n` +
   `jangan lupa masuk ke channel info bot:\n` +
-  `@spiderizbotinfo\n` +
-  `dan channel list giveaway:\n` +
-  `@giveawayspiderizbot`;
+  `https://t.me/spiderizbotinfo\n` +
+  `dan channel daftar giveaway:\n` +
+  `https://t.me/giveawayspiderizbot\n` +
+  `kalo bot error atau ga respon langsung hubungi owner @istamina atau lewat bot @faizdisinibot`;
 
 async function isJoinedInfoChannel(ctx, userId, bypassCache = false) {
+  if (ctx && isGroupChat(ctx)) return true;
   const uid = String(userId || '').trim();
   if (!uid || uid === OWNER_ID) return true;
   if (!bypassCache) {
@@ -2658,12 +2660,16 @@ async function isJoinedInfoChannel(ctx, userId, bypassCache = false) {
     } else if (st === 'restricted') {
       joined = member.is_member !== false;
     }
-    infoChannelJoinCache.set(uid, { value: joined, expiresAt: Date.now() + (joined ? 60000 : 5000) });
+    if (joined) {
+      infoChannelJoinCache.set(uid, { value: true, expiresAt: Date.now() + 30000 });
+    } else {
+      infoChannelJoinCache.delete(uid);
+    }
     return joined;
   } catch (err) {
     const desc = String((err && (err.description || err.message)) || '').toLowerCase();
     if (/user not found|member not found|participant_id_invalid|user_not_participant/.test(desc)) {
-      infoChannelJoinCache.set(uid, { value: false, expiresAt: Date.now() + 5000 });
+      infoChannelJoinCache.delete(uid);
       return false;
     }
     return true;
@@ -2676,9 +2682,9 @@ async function replyMustJoinInfoChannel(ctx) {
     [Markup.button.callback('✅ Saya Sudah Masuk, Cek Sekarang', 'check_join_info')]
   ]);
   return ctx.reply(
-    `⚠️ Wajib join channel info bot dulu sebelum memakai SPIDERIZ BOT!\n\n` +
-    `Silahkan masuk ke ${INFO_CHANNEL_USERNAME} dulu, lalu klik tombol cek di bawah atau ketik ulang perintahmu.`,
-    kb
+    `⚠️ Wajib masuk ke channel info bot dulu sebelum memakai SPIDERIZ BOT!\n\n` +
+    `Silahkan masuk ke https://t.me/spiderizbotinfo dulu, lalu klik tombol cek di bawah atau ketik .menu lagi.`,
+    { ...kb, link_preview_options: { is_disabled: true } }
   );
 }
 
@@ -3073,7 +3079,7 @@ if (bot) {
     if (/^gw_\d+$/i.test(payload)) {
       return next();
     }
-    return ctx.reply(WELCOME_TEXT);
+    return ctx.reply(WELCOME_TEXT, { link_preview_options: { is_disabled: true } });
   });
 
   bot.action('check_join_info', async (ctx) => {
@@ -3085,10 +3091,13 @@ if (bot) {
       }
       await ctx.answerCbQuery('✅ Berhasil! Kamu sudah masuk @spiderizbotinfo.', { show_alert: false });
       const freshUser = getUser(ctx.from.id, ctx.from);
+      const menuText = getMainMenu(freshUser, isOwner(ctx));
       try {
-        await ctx.editMessageText(`✅ Terima kasih sudah masuk ${INFO_CHANNEL_USERNAME}! Bot sekarang siap digunakan.\n\nKetik .menu untuk melihat semua daftar menu.`);
+        await ctx.editMessageText(`✅ Berhasil! Kamu sudah masuk https://t.me/spiderizbotinfo.\n\n${menuText}`, {
+          link_preview_options: { is_disabled: true }
+        });
       } catch (_) {
-        await ctx.reply(getMainMenu(freshUser, isOwner(ctx))).catch(() => {});
+        await ctx.reply(menuText).catch(() => {});
       }
     } catch (e) {
       console.error(`[${formatWib()}] check_join_info error:`, e.message);
@@ -3332,7 +3341,9 @@ if (bot) {
         const lastSent = groupNoticeCooldown.get(noticeKey) || 0;
         if (Date.now() - lastSent > 10000) {
           groupNoticeCooldown.set(noticeKey, Date.now());
-          await ctx.telegram.sendMessage(chat.id, GROUP_WELCOME_BOT_TEXT).catch(() => {});
+          await ctx.telegram.sendMessage(chat.id, GROUP_WELCOME_BOT_TEXT, {
+            link_preview_options: { is_disabled: true }
+          }).catch(() => {});
         }
       }
 
@@ -4957,7 +4968,7 @@ if (bot) {
         }
         return;
       }
-      return ctx.reply(WELCOME_TEXT);
+      return ctx.reply(WELCOME_TEXT, { link_preview_options: { is_disabled: true } });
     }
 
     // 3. Dot Commands
@@ -7650,6 +7661,9 @@ if (bot) {
     }
 
     if (DOWNLOAD_STICKER_MAINTENANCE && /^(?:menu\s+(?:download|stiker|sticker)|menudownload|menustiker|menusticker)$/i.test(text)) {
+      if (!isGroupChat(ctx) && !(await isJoinedInfoChannel(ctx, ctx.from.id))) {
+        return replyMustJoinInfoChannel(ctx);
+      }
       return ctx.reply(MENU_MAINTENANCE_TEXT);
     }
 
@@ -7670,7 +7684,10 @@ if (bot) {
       if (isGroupChat(ctx)) {
         return;
       }
-      return ctx.reply(WELCOME_TEXT);
+      if (/^menu$/i.test(text) && !(await isJoinedInfoChannel(ctx, ctx.from.id))) {
+        return replyMustJoinInfoChannel(ctx);
+      }
+      return ctx.reply(WELCOME_TEXT, { link_preview_options: { is_disabled: true } });
     } catch (err) {
       console.error(`[${formatWib()}] bot.on(text) error:`, err && err.stack ? err.stack : err);
       try {

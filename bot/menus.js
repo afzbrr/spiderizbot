@@ -1,6 +1,6 @@
 const WELCOME_TEXT = `HALO SPIDERIZ BOT DISINI, ketik .menu untuk melihat semua menu
-tapi sebelum itu wajib masuk ke channel info bot:
-@spiderizbotinfo
+tapi sebelum itu wajib masuk ke channel info bot dulu:
+https://t.me/spiderizbotinfo
 kalo ga masuk bot gabakal bisa di gunakan, sekian dan terimakasi, enjoyyy`;
 
 const LIMIT_EXHAUSTED_TEXT = 'maaf limit kamu sudah habis, tunggu 24 jam untuk riset limit atau beli limit ke owner faiz @istamina';
