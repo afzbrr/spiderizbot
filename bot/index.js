@@ -3146,10 +3146,10 @@ if (bot) {
       console.log(`[${formatWib()}] Referral ignored (self_invite): user=${ctx.from.id}`);
       return false;
     }
-    if (String(inviterId) === String(OWNER_ID) || String(ctx.from.id) === String(OWNER_ID)) {
+    if (String(inviterId) === String(OWNER_ID)) {
       console.log(`[${formatWib()}] Referral ignored (owner_excluded): inviter=${inviterId}, invited=${ctx.from.id}`);
       if (isOwner(ctx)) {
-        await ctx.reply('ℹ️ Owner tidak dihitung dalam event undang teman. Gunakan 2 akun member biasa untuk tes link undangan.').catch(() => {});
+        await ctx.reply('ℹ️ Link undangan owner tidak dihitung (owner hanya bisa klik link user lain untuk membantu).').catch(() => {});
       }
       return false;
     }
@@ -3273,7 +3273,7 @@ if (bot) {
     const refLink = getBotReferralLink(targetUserId);
     const isTargetOwner = String(targetUserId) === String(OWNER_ID);
     const linkSection = isTargetOwner
-      ? `ℹ️ Owner tidak dihitung dalam event ini.`
+      ? `ℹ️ Link owner tidak dihitung (owner hanya bisa bantu klik link user lain).`
       : `🔗 Link kamu:\n${refLink}\n\n👥 /invite — Cek teman\n🏆 .leaderboardinvite — Klasemen`;
     return (
       `🟢 EVENT SEDANG BERLANGSUNG\n\n` +
@@ -3325,7 +3325,7 @@ if (bot) {
       const evNum = currentEv ? ` #${currentEv.id}` : '';
       const hiddenBadge = isOwnerView && !isEventVisible() ? ' 🔒' : '';
       const userFooter = isOwnerView
-        ? `ℹ️ <i>Owner tidak dihitung dalam event ini.</i>\n🏆 .leaderboardinvite — Klasemen`
+        ? `ℹ️ <i>Owner tidak ikut lomba (hanya bisa bantu klik link user lain).</i>\n🏆 .leaderboardinvite — Klasemen`
         : `🔗 <b>Link Kamu:</b>\n<code>${escapeHtml(getBotReferralLink(userId))}</code>\n\n` +
           `👥 /invite — Cek teman sah &amp; tidak sah\n` +
           `🏆 .leaderboardinvite — Klasemen`;
@@ -3583,11 +3583,13 @@ if (bot) {
       const cleanName = escapeHtml(u.name || (isOwn ? 'Faiz' : 'Pengguna'));
       const uname = u.push_name ? ` (@${escapeHtml(String(u.push_name).replace(/^@+/, ''))})` : '';
       const invVal = Number(u.valid_count ?? u.invite_count ?? 0).toLocaleString('id-ID');
+      const totVal = Number(u.total_count ?? u.valid_count ?? u.invite_count ?? 0).toLocaleString('id-ID');
       const lvlVal = Number(u.level ?? 1);
       const coinText = isOwn ? 'Unlimited' : Number(u.coin ?? 0).toLocaleString('id-ID');
       return (
         `<b>${rank}. ${cleanName}${isOwn ? ' [OWNER]' : ''}</b>${uname}\n` +
-        `👥 Teman Sah: ${invVal} teman\n` +
+        `👥 Total Diundang: ${totVal} teman\n` +
+        `✅ Teman Sah: ${invVal} teman\n` +
         `⭐ Lv: ${lvlVal}\n` +
         `💰 Coin: ${coinText}`
       );
