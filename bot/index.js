@@ -4939,14 +4939,6 @@ if (bot) {
         await ctx.reply(`👋 Selamat datang kembali, ${displayNameWithOwner(user)}! Status AFK kamu telah dicabut.`);
       }
 
-      const mentionedOwner = text.toLowerCase().includes('@istamina') ||
-        (ctx.message.entities || []).some(e => e.type === 'text_mention' && e.user && String(e.user.id) === OWNER_ID) ||
-        (ctx.message.reply_to_message && ctx.message.reply_to_message.from && String(ctx.message.reply_to_message.from.id) === OWNER_ID);
-
-      if (mentionedOwner && !text.startsWith('.') && !getActiveGame(ctx.chat.id)) {
-        return ctx.reply('👑 Kamu baru saja tag Faiz (@istamina) — OWNER SPIDERIZ BOT!');
-      }
-
       if (ctx.message.reply_to_message && ctx.message.reply_to_message.from) {
         const replySender = ctx.message.reply_to_message.from;
         if (isRealTelegramUser(replySender.id, replySender)) {
