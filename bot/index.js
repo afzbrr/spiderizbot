@@ -2648,32 +2648,62 @@ async function isJoinedInfoChannel(ctx, userId, bypassCache = false) {
       return cached.value;
     }
   }
-  try {
-    const member = await Promise.race([
-      ctx.telegram.getChatMember(INFO_CHANNEL_USERNAME, Number(uid)),
-      new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 4000))
-    ]);
-    const st = member && member.status;
-    let joined = false;
-    if (st === 'creator' || st === 'administrator' || st === 'member') {
-      joined = true;
-    } else if (st === 'restricted') {
-      joined = member.is_member !== false;
-    }
-    if (joined) {
-      infoChannelJoinCache.set(uid, { value: true, expiresAt: Date.now() + 30000 });
-    } else {
-      infoChannelJoinCache.delete(uid);
-    }
-    return joined;
-  } catch (err) {
-    const desc = String((err && (err.description || err.message)) || '').toLowerCase();
-    if (/user not found|member not found|participant_id_invalid|user_not_participant/.test(desc)) {
-      infoChannelJoinCache.delete(uid);
-      return false;
-    }
-    return true;
+  const numericUid = Number(uid);
+  if (!Number.isFinite(numericUid) || numericUid <= 0) {
+    return false;
   }
+
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const member = await Promise.race([
+        ctx.telegram.getChatMember(INFO_CHANNEL_USERNAME, numericUid),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 4500))
+      ]);
+      const st = member && member.status;
+      const joined =
+        st === 'creator' ||
+        st === 'administrator' ||
+        st === 'member' ||
+        (st === 'restricted' && member.is_member !== false);
+
+      if (joined) {
+        infoChannelJoinCache.set(uid, { value: true, expiresAt: Date.now() + 30000 });
+      } else {
+        infoChannelJoinCache.delete(uid);
+      }
+      return joined;
+    } catch (err) {
+      lastErr = err;
+      const desc = String((err && (err.description || err.message)) || '').toLowerCase();
+      if (/user not found|member not found|participant_id_invalid|user_not_participant|user_id_invalid/.test(desc)) {
+        infoChannelJoinCache.delete(uid);
+        return false;
+      }
+      if (/member list is inaccessible|bot is not a member|chat_admin_required|not enough rights|channel_private/.test(desc)) {
+        break;
+      }
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
+  }
+
+  const errDesc = String((lastErr && (lastErr.description || lastErr.message)) || 'unknown');
+  console.error(`[${formatWib()}] isJoinedInfoChannel failed for user ${uid} on ${INFO_CHANNEL_USERNAME}: ${errDesc}`);
+  if (/member list is inaccessible|bot is not a member|chat_admin_required|not enough rights|channel_private|chat not found/i.test(errDesc)) {
+    const warnKey = 'info_ch_admin_warn';
+    const lastWarn = groupNoticeCooldown.get(warnKey) || 0;
+    if (Date.now() - lastWarn > 3600000) {
+      groupNoticeCooldown.set(warnKey, Date.now());
+      ctx.telegram.sendMessage(
+        OWNER_ID,
+        `⚠️ PERINGATAN CHANNEL WAJIB (${INFO_CHANNEL_USERNAME})\n\nBot gagal mengecek keanggotaan user (${errDesc}). Pastikan SPIDERIZ BOT sudah menjadi ADMIN di channel ${INFO_CHANNEL_USERNAME} agar pengecekan join channel berjalan.`
+      ).catch(() => {});
+    }
+  }
+  infoChannelJoinCache.delete(uid);
+  return false;
 }
 
 async function replyMustJoinInfoChannel(ctx) {
@@ -4051,11 +4081,11 @@ if (bot) {
     const caption = (ctx.message.caption || '').trim().toLowerCase();
     const isStickerCaption = /^[./](stiker|sticker|s)(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption);
     if (isStickerCaption) {
-      if (DOWNLOAD_STICKER_MAINTENANCE) {
-        return ctx.reply(MENU_MAINTENANCE_TEXT);
-      }
       if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
         return replyMustJoinInfoChannel(ctx);
+      }
+      if (DOWNLOAD_STICKER_MAINTENANCE) {
+        return ctx.reply(MENU_MAINTENANCE_TEXT);
       }
       const limitCheck = useLimit(ctx.from.id, 1);
       if (!limitCheck.ok) {
@@ -4236,11 +4266,11 @@ if (bot) {
 
       const caption = (ctx.message.caption || '').trim().toLowerCase();
       if (/^[./](stiker|sticker|s)(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption)) {
-        if (DOWNLOAD_STICKER_MAINTENANCE) {
-          return ctx.reply(MENU_MAINTENANCE_TEXT);
-        }
         if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
           return replyMustJoinInfoChannel(ctx);
+        }
+        if (DOWNLOAD_STICKER_MAINTENANCE) {
+          return ctx.reply(MENU_MAINTENANCE_TEXT);
         }
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
@@ -4267,11 +4297,11 @@ if (bot) {
       }
 
       if (/^[./]toaudio(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption)) {
-        if (DOWNLOAD_STICKER_MAINTENANCE) {
-          return ctx.reply(MENU_MAINTENANCE_TEXT);
-        }
         if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
           return replyMustJoinInfoChannel(ctx);
+        }
+        if (DOWNLOAD_STICKER_MAINTENANCE) {
+          return ctx.reply(MENU_MAINTENANCE_TEXT);
         }
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
@@ -4320,11 +4350,11 @@ if (bot) {
       }
       const caption = (ctx.message.caption || '').trim().toLowerCase();
       if (/^[./](stiker|sticker|s)(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption)) {
-        if (DOWNLOAD_STICKER_MAINTENANCE) {
-          return ctx.reply(MENU_MAINTENANCE_TEXT);
-        }
         if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
           return replyMustJoinInfoChannel(ctx);
+        }
+        if (DOWNLOAD_STICKER_MAINTENANCE) {
+          return ctx.reply(MENU_MAINTENANCE_TEXT);
         }
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
@@ -4376,6 +4406,9 @@ if (bot) {
         (/^[./](stiker|sticker|s)(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption) && (mime.startsWith('image/') || mime.startsWith('video/'))) ||
         (/^[./]toaudio(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption) && mime.startsWith('video/'))
       )) {
+        if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
+          return replyMustJoinInfoChannel(ctx);
+        }
         return ctx.reply(MENU_MAINTENANCE_TEXT);
       }
       if (doc && /^[./](stiker|sticker|s)(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption) && (mime.startsWith('image/') || mime.startsWith('video/'))) {
