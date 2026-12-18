@@ -3146,6 +3146,10 @@ if (bot) {
       console.log(`[${formatWib()}] Referral ignored (self_invite): user=${ctx.from.id}`);
       return false;
     }
+    if (String(inviterId) === String(OWNER_ID) || String(ctx.from.id) === String(OWNER_ID)) {
+      console.log(`[${formatWib()}] Referral ignored (owner_excluded): inviter=${inviterId}, invited=${ctx.from.id}`);
+      return false;
+    }
 
     const invRes = recordEventInvite(inviterId, ctx.from.id, ctx.from);
     if (!invRes.ok) {
@@ -3228,10 +3232,7 @@ if (bot) {
   }
 
   const DEFAULT_EVENT_DESC =
-    `🎉 EVENT UNDANG TEMAN SPIDERIZ BOT\n\n` +
-    `Ajak teman sebanyak-banyaknya pakai link undangan pribadi kamu!\n` +
-    `Boleh ajak user baru maupun user yang sudah pernah start bot (wajib klik link & ulangi semua syarat).\n` +
-    `Yang dihitung ke .leaderboardinvite hanya TEMAN SAH yang memenuhi 3 syarat di bawah ini! 🏆`;
+    `Ajak teman pakai link pribadimu. User baru/lama boleh ikut (wajib klik link & ulangi syarat).`;
 
   function getBotReferralLink(userId) {
     const cleanUname = String((bot && bot.botInfo && bot.botInfo.username) || botUsername || 'spideriz_bot').replace(/^@+/, '').trim() || 'spideriz_bot';
@@ -3253,18 +3254,19 @@ if (bot) {
 
   function buildEventBroadcastMessage(targetUserId) {
     const refLink = getBotReferralLink(targetUserId);
+    const isTargetOwner = String(targetUserId) === String(OWNER_ID);
+    const linkSection = isTargetOwner
+      ? `ℹ️ Owner tidak dihitung dalam event ini.`
+      : `🔗 Link kamu:\n${refLink}\n\n👥 /invite — Cek teman\n🏆 .leaderboardinvite — Klasemen`;
     return (
       `🟢 EVENT SEDANG BERLANGSUNG\n\n` +
       `${getEventDescription()}\n\n` +
-      `🔗 Link undangan pribadi kamu:\n${refLink}\n\n` +
-      `📌 Syarat TEMAN SAH:\n` +
-      `1. Teman yang diundang wajib ketik .menu\n` +
-      `2. Teman yang diundang wajib main game minimal ${EVENT_MIN_GAMES}x\n` +
-      `3. Teman yang diundang wajib punya minimal ${EVENT_MIN_COIN} coin\n\n` +
-      `⚠️ Jika 3 syarat belum terpenuhi, statusnya TEMAN TIDAK SAH dan belum masuk ke .leaderboardinvite.\n` +
-      `⚠️ Jika teman yang diundang memblokir/menghapus bot, jumlah undangan otomatis berkurang.\n\n` +
-      `👥 Cek daftar teman sah & tidak sah: /invite\n` +
-      `🏆 Cek klasemen teman sah: .leaderboardinvite`
+      `📌 Syarat Teman Sah:\n` +
+      `1. Ketik .menu\n` +
+      `2. Main game min ${EVENT_MIN_GAMES}x\n` +
+      `3. Saldo min ${EVENT_MIN_COIN} coin\n\n` +
+      `⚠️ Belum lengkap = tidak sah. Blokir bot = berkurang.\n\n` +
+      `${linkSection}`
     );
   }
 
@@ -3280,7 +3282,7 @@ if (bot) {
           let tot = Number(eh.total_invited || 0);
           let val = Number(eh.total_valid || 0);
           let inv = Number(eh.total_invalid || 0);
-          let leader = eh.winner_summary || 'Belum ada teman sah';
+          let leader = eh.winner_summary || 'Belum ada';
           if (isLive) {
             const liveStats = getEventInviteStats(eh.id);
             const liveLb = getInviteLeaderboard(eh.id);
@@ -3288,14 +3290,14 @@ if (bot) {
             val = liveStats.totalValid;
             inv = liveStats.totalInvalid;
             leader = liveLb.length > 0
-              ? `${liveLb[0].name}${liveLb[0].push_name ? ` (@${liveLb[0].push_name})` : ''} — ${liveLb[0].valid_count} teman sah`
-              : 'Belum ada teman sah';
+              ? `${liveLb[0].name}${liveLb[0].push_name ? ` (@${liveLb[0].push_name})` : ''} — ${liveLb[0].valid_count} sah`
+              : 'Belum ada';
           }
           const leaderLabel = isLive ? 'Pemimpin' : 'Pemenang';
           return (
             `<b>${idx + 1}. Event #${eh.id} — ${escapeHtml(eh.title || 'Event Undang Teman')}</b>\n` +
-            `📌 Status: <b>${statusText}</b>\n` +
-            `👥 Undangan: ${tot.toLocaleString('id-ID')} (Sah: ${val.toLocaleString('id-ID')} | Tidak Sah: ${inv.toLocaleString('id-ID')})\n` +
+            `${statusText}\n` +
+            `👥 Total: ${tot.toLocaleString('id-ID')} (Sah: ${val.toLocaleString('id-ID')} | Tidak Sah: ${inv.toLocaleString('id-ID')})\n` +
             `🏆 ${leaderLabel}: ${escapeHtml(leader)}`
           );
         }).join('\n\n')
@@ -3303,42 +3305,42 @@ if (bot) {
 
     let bodyBlock = '';
     if (active) {
-      const refLink = getBotReferralLink(userId);
-      const evNum = currentEv ? ` (#${currentEv.id})` : '';
-      const hiddenBadge = isOwnerView && !isEventVisible() ? ' — 🔒 OWNER ONLY' : '';
+      const evNum = currentEv ? ` #${currentEv.id}` : '';
+      const hiddenBadge = isOwnerView && !isEventVisible() ? ' 🔒' : '';
+      const userFooter = isOwnerView
+        ? `ℹ️ <i>Owner tidak dihitung dalam event ini.</i>\n🏆 .leaderboardinvite — Klasemen`
+        : `🔗 <b>Link Kamu:</b>\n<code>${escapeHtml(getBotReferralLink(userId))}</code>\n\n` +
+          `👥 /invite — Cek teman sah &amp; tidak sah\n` +
+          `🏆 .leaderboardinvite — Klasemen`;
       bodyBlock =
-        `🟢 <b>EVENT SEDANG BERLANGSUNG${evNum}${hiddenBadge}</b>\n\n` +
+        `<b>Info Event${evNum}${hiddenBadge}</b>\n` +
         `${escapeHtml(getEventDescription())}\n\n` +
-        `📌 <b>Syarat TEMAN SAH:</b>\n` +
-        `1. Teman yang diundang wajib ketik .menu\n` +
-        `2. Teman yang diundang wajib main game minimal ${EVENT_MIN_GAMES}x\n` +
-        `3. Teman yang diundang wajib punya minimal ${EVENT_MIN_COIN} coin\n\n` +
-        `⚠️ Jika 3 syarat belum terpenuhi, statusnya <b>TEMAN TIDAK SAH</b> dan belum dihitung di .leaderboardinvite.\n` +
-        `⚠️ Jika teman yang diundang memblokir/menghapus bot, jumlah undangan otomatis berkurang.\n\n` +
-        `🔗 <b>Link Undangan Pribadi Kamu:</b>\n` +
-        `<code>${escapeHtml(refLink)}</code>\n\n` +
-        `👥 Cek teman sah &amp; tidak sah: /invite\n` +
-        `🏆 Cek klasemen teman sah: .leaderboardinvite`;
+        `<b>Syarat Teman Sah:</b>\n` +
+        `1. Wajib ketik .menu\n` +
+        `2. Main game min ${EVENT_MIN_GAMES}x\n` +
+        `3. Saldo min ${EVENT_MIN_COIN} coin\n` +
+        `<i>Belum lengkap = tidak sah. Blokir bot = berkurang.</i>\n\n` +
+        `${userFooter}`;
     } else {
-      bodyBlock = `Saat ini belum ada event yang sedang berlangsung.`;
+      bodyBlock = `Belum ada event yang sedang berlangsung.`;
     }
 
     const ownerBlock = isOwnerView
-      ? `\n\n━━━━━━━━━━━━━━━━━━\n` +
-        `⚙️ <b>Kontrol Owner:</b>\n` +
-        `• .eventon — Buka / mulai event (tampil ke semua user)\n` +
-        `• .eventoff — Tutup event dari semua user (owner only, TIDAK akhiri event)\n` +
-        `• .eventend &lt;nomor&gt; — Akhiri event jadi EVENT SELESAI (cth: .eventend1)\n` +
-        `• .resetevent — Hapus semua event &amp; reset dari 0\n` +
-        `• .eventbc — Broadcast event ke semua user\n` +
-        `• .event &lt;teks&gt; — Ubah deskripsi event`
+      ? `\n\n──────────\n` +
+        `⚙️ <b>Owner:</b>\n` +
+        `• .eventon — Buka ke semua user\n` +
+        `• .eventoff — Sembunyikan (owner only)\n` +
+        `• .eventend1 — Akhiri event jadi selesai\n` +
+        `• .eventbc — Broadcast event\n` +
+        `• .resetevent — Reset semua ke 0\n` +
+        `• .event &lt;teks&gt; — Ubah info event`
       : '';
 
     return {
       text:
-        `📋 <b>DAFTAR EVENT SPIDERIZ BOT</b>\n\n` +
+        `📋 <b>DAFTAR EVENT</b>\n\n` +
         `${listBlock}\n\n` +
-        `━━━━━━━━━━━━━━━━━━\n` +
+        `──────────\n` +
         `${bodyBlock}${ownerBlock}`,
       extra: { parse_mode: 'HTML', link_preview_options: { is_disabled: true } }
     };

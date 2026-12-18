@@ -938,18 +938,25 @@ function getAllEvaluatedInvites(eventId = null) {
       COALESCE(NULLIF(u.push_name, ''), ei.invited_username, '') AS display_username,
       COALESCE(u.coin, 0) AS invited_coin,
       COALESCE(u.level, 1) AS invited_level,
-      COALESCE(u.is_owner, 0) AS invited_is_owner
+      COALESCE(u.is_owner, 0) AS invited_is_owner,
+      COALESCE(inv.is_owner, 0) AS inviter_is_owner
     FROM event_invites ei
     LEFT JOIN users u ON u.id = ei.invited_id
-    WHERE ei.event_id = ? AND COALESCE(ei.blocked_removed, 0) = 0
+    LEFT JOIN users inv ON inv.id = ei.inviter_id
+    WHERE ei.event_id = ?
+      AND COALESCE(ei.blocked_removed, 0) = 0
+      AND ei.inviter_id != ?
+      AND ei.invited_id != ?
+      AND COALESCE(inv.is_owner, 0) = 0
+      AND COALESCE(u.is_owner, 0) = 0
     ORDER BY ei.created_at DESC
-  `).all(eid);
+  `).all(eid, OWNER_ID, OWNER_ID);
   return rows.map(evaluateInviteRow);
 }
 
 function getInvitedFriendsByInviter(inviterId, eventId = null) {
   const uid = normalizeScalarId(inviterId);
-  if (!uid) return [];
+  if (!uid || uid === OWNER_ID) return [];
   const eid = eventId !== null ? Number(eventId) : getCurrentEventId(false);
   if (!eid) return [];
   const rows = db.prepare(`
@@ -959,12 +966,19 @@ function getInvitedFriendsByInviter(inviterId, eventId = null) {
       COALESCE(NULLIF(u.push_name, ''), ei.invited_username, '') AS display_username,
       COALESCE(u.coin, 0) AS invited_coin,
       COALESCE(u.level, 1) AS invited_level,
-      COALESCE(u.is_owner, 0) AS invited_is_owner
+      COALESCE(u.is_owner, 0) AS invited_is_owner,
+      COALESCE(inv.is_owner, 0) AS inviter_is_owner
     FROM event_invites ei
     LEFT JOIN users u ON u.id = ei.invited_id
-    WHERE ei.inviter_id = ? AND ei.event_id = ? AND COALESCE(ei.blocked_removed, 0) = 0
+    LEFT JOIN users inv ON inv.id = ei.inviter_id
+    WHERE ei.inviter_id = ?
+      AND ei.event_id = ?
+      AND COALESCE(ei.blocked_removed, 0) = 0
+      AND ei.invited_id != ?
+      AND COALESCE(inv.is_owner, 0) = 0
+      AND COALESCE(u.is_owner, 0) = 0
     ORDER BY ei.created_at DESC
-  `).all(uid, eid);
+  `).all(uid, eid, OWNER_ID);
   return rows.map(evaluateInviteRow);
 }
 
@@ -990,8 +1004,8 @@ function markInviteMenuUsed(userId) {
   const eid = getCurrentEventId(false);
   if (!eid) return false;
   const uid = normalizeScalarId(userId);
-  if (!uid) return false;
-  const res = db.prepare('UPDATE event_invites SET menu_used = 1 WHERE invited_id = ? AND event_id = ? AND COALESCE(blocked_removed, 0) = 0 AND menu_used = 0').run(uid, eid);
+  if (!uid || uid === OWNER_ID) return false;
+  const res = db.prepare('UPDATE event_invites SET menu_used = 1 WHERE invited_id = ? AND inviter_id != ? AND event_id = ? AND COALESCE(blocked_removed, 0) = 0 AND menu_used = 0').run(uid, OWNER_ID, eid);
   return res.changes > 0;
 }
 
@@ -1000,8 +1014,8 @@ function incrementInviteGamesPlayed(userId) {
   const eid = getCurrentEventId(false);
   if (!eid) return false;
   const uid = normalizeScalarId(userId);
-  if (!uid) return false;
-  const res = db.prepare('UPDATE event_invites SET games_played = COALESCE(games_played, 0) + 1 WHERE invited_id = ? AND event_id = ? AND COALESCE(blocked_removed, 0) = 0').run(uid, eid);
+  if (!uid || uid === OWNER_ID) return false;
+  const res = db.prepare('UPDATE event_invites SET games_played = COALESCE(games_played, 0) + 1 WHERE invited_id = ? AND inviter_id != ? AND event_id = ? AND COALESCE(blocked_removed, 0) = 0').run(uid, OWNER_ID, eid);
   return res.changes > 0;
 }
 
@@ -1010,7 +1024,7 @@ function removeEventInviteByBlockedUser(invitedId) {
   const eid = getCurrentEventId(false);
   if (!eid) return { ok: false, reason: 'no_active_event' };
   const toId = normalizeScalarId(invitedId);
-  if (!toId) return { ok: false, reason: 'invalid_id' };
+  if (!toId || toId === OWNER_ID) return { ok: false, reason: 'invalid_id' };
 
   const row = db.prepare(`
     SELECT
@@ -1019,11 +1033,18 @@ function removeEventInviteByBlockedUser(invitedId) {
       COALESCE(NULLIF(u.push_name, ''), ei.invited_username, '') AS display_username,
       COALESCE(u.coin, 0) AS invited_coin,
       COALESCE(u.level, 1) AS invited_level,
-      COALESCE(u.is_owner, 0) AS invited_is_owner
+      COALESCE(u.is_owner, 0) AS invited_is_owner,
+      COALESCE(inv.is_owner, 0) AS inviter_is_owner
     FROM event_invites ei
     LEFT JOIN users u ON u.id = ei.invited_id
-    WHERE ei.invited_id = ? AND ei.event_id = ? AND COALESCE(ei.blocked_removed, 0) = 0
-  `).get(toId, eid);
+    LEFT JOIN users inv ON inv.id = ei.inviter_id
+    WHERE ei.invited_id = ?
+      AND ei.event_id = ?
+      AND COALESCE(ei.blocked_removed, 0) = 0
+      AND ei.inviter_id != ?
+      AND COALESCE(inv.is_owner, 0) = 0
+      AND COALESCE(u.is_owner, 0) = 0
+  `).get(toId, eid, OWNER_ID);
 
   if (!row) return { ok: false, reason: 'not_invited' };
 
@@ -1050,15 +1071,15 @@ function recordEventInvite(inviterId, invitedId, invitedProfile = {}) {
   const toId = normalizeScalarId(invitedId);
   if (!fromId || !toId) return { ok: false, reason: 'invalid_id' };
   if (fromId === toId) return { ok: false, reason: 'self_invite' };
+  if (fromId === OWNER_ID || toId === OWNER_ID) return { ok: false, reason: 'owner_excluded' };
   if (!isRealTelegramUser(fromId)) return { ok: false, reason: 'invalid_inviter' };
   if (!isRealTelegramUser(toId, invitedProfile)) return { ok: false, reason: 'invalid_invitee' };
 
-  let inviterRow = db.prepare('SELECT id FROM users WHERE id = ?').get(fromId);
-  if (!inviterRow && fromId === OWNER_ID) {
-    getUser(OWNER_ID, { first_name: 'Faiz', username: 'istamina' });
-    inviterRow = db.prepare('SELECT id FROM users WHERE id = ?').get(fromId);
-  }
+  const inviterRow = db.prepare('SELECT id, is_owner FROM users WHERE id = ?').get(fromId);
   if (!inviterRow) return { ok: false, reason: 'inviter_not_found' };
+  if (Number(inviterRow.is_owner || 0) === 1) return { ok: false, reason: 'owner_excluded' };
+  const invitedRow = db.prepare('SELECT is_owner FROM users WHERE id = ?').get(toId);
+  if (invitedRow && Number(invitedRow.is_owner || 0) === 1) return { ok: false, reason: 'owner_excluded' };
 
   const eid = getCurrentEventId(true);
   const existing = db.prepare('SELECT invited_id, event_id, COALESCE(blocked_removed, 0) AS blocked_removed FROM event_invites WHERE invited_id = ?').get(toId);
@@ -1117,8 +1138,10 @@ function getInviteLeaderboard(eventId = null) {
   }
   const results = [];
   for (const agg of byInviter.values()) {
+    if (agg.id === OWNER_ID) continue; // Owner is excluded from events
     if (agg.valid_count <= 0) continue; // Only TEMAN SAH appear on .leaderboardinvite
     const u = db.prepare('SELECT * FROM users WHERE id = ?').get(agg.id) || {};
+    if (Number(u.is_owner || 0) === 1) continue;
     if (!isRealTelegramUser(agg.id, u)) continue;
     results.push({
       id: agg.id,
