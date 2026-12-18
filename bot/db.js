@@ -1082,8 +1082,19 @@ function recordEventInvite(inviterId, invitedId, invitedProfile = {}) {
   if (invitedRow && Number(invitedRow.is_owner || 0) === 1) return { ok: false, reason: 'owner_excluded' };
 
   const eid = getCurrentEventId(true);
-  const existing = db.prepare('SELECT invited_id, event_id, COALESCE(blocked_removed, 0) AS blocked_removed FROM event_invites WHERE invited_id = ?').get(toId);
-  if (existing && Number(existing.event_id || 1) === eid && Number(existing.blocked_removed || 0) === 0) {
+  const existing = db.prepare(`
+    SELECT
+      ei.invited_id,
+      ei.inviter_id,
+      ei.event_id,
+      COALESCE(ei.blocked_removed, 0) AS blocked_removed,
+      COALESCE(inv.is_owner, 0) AS inviter_is_owner
+    FROM event_invites ei
+    LEFT JOIN users inv ON inv.id = ei.inviter_id
+    WHERE ei.invited_id = ?
+  `).get(toId);
+  const existingIsOwnerInvite = Boolean(existing && (String(existing.inviter_id) === OWNER_ID || Number(existing.inviter_is_owner || 0) === 1));
+  if (existing && !existingIsOwnerInvite && Number(existing.event_id || 1) === eid && Number(existing.blocked_removed || 0) === 0) {
     return { ok: false, reason: 'already_invited' };
   }
 
@@ -1611,18 +1622,25 @@ function importDbSnapshot(snap) {
         INSERT INTO event_invites (invited_id, inviter_id, invited_name, invited_username, menu_used, games_played, event_id, blocked_removed, created_at)
         VALUES (@invited_id, @inviter_id, @invited_name, @invited_username, @menu_used, @games_played, @event_id, @blocked_removed, @created_at)
         ON CONFLICT(invited_id) DO UPDATE SET
-          inviter_id = CASE WHEN excluded.event_id > event_invites.event_id OR excluded.created_at > event_invites.created_at THEN excluded.inviter_id ELSE event_invites.inviter_id END,
+          inviter_id = CASE
+            WHEN excluded.event_id > event_invites.event_id THEN excluded.inviter_id
+            WHEN excluded.event_id = event_invites.event_id AND event_invites.inviter_id = @owner_id AND excluded.inviter_id != @owner_id THEN excluded.inviter_id
+            WHEN excluded.event_id = event_invites.event_id AND excluded.created_at > event_invites.created_at AND excluded.inviter_id != @owner_id THEN excluded.inviter_id
+            ELSE event_invites.inviter_id
+          END,
           invited_name = COALESCE(NULLIF(excluded.invited_name, ''), event_invites.invited_name),
           invited_username = COALESCE(NULLIF(excluded.invited_username, ''), event_invites.invited_username),
           event_id = MAX(event_invites.event_id, excluded.event_id),
           blocked_removed = CASE
             WHEN excluded.event_id > event_invites.event_id THEN excluded.blocked_removed
+            WHEN excluded.event_id = event_invites.event_id AND event_invites.inviter_id = @owner_id AND excluded.inviter_id != @owner_id THEN excluded.blocked_removed
             WHEN excluded.event_id = event_invites.event_id AND excluded.created_at > event_invites.created_at THEN excluded.blocked_removed
             WHEN excluded.event_id = event_invites.event_id THEN MAX(COALESCE(event_invites.blocked_removed, 0), excluded.blocked_removed)
             ELSE COALESCE(event_invites.blocked_removed, 0)
           END,
           menu_used = CASE
             WHEN excluded.event_id > event_invites.event_id THEN excluded.menu_used
+            WHEN excluded.event_id = event_invites.event_id AND event_invites.inviter_id = @owner_id AND excluded.inviter_id != @owner_id THEN excluded.menu_used
             WHEN excluded.event_id = event_invites.event_id AND excluded.created_at > event_invites.created_at THEN excluded.menu_used
             WHEN excluded.event_id = event_invites.event_id AND (COALESCE(event_invites.blocked_removed, 0) = 1 OR excluded.blocked_removed = 1) THEN 0
             WHEN excluded.event_id = event_invites.event_id THEN MAX(event_invites.menu_used, excluded.menu_used)
@@ -1630,6 +1648,7 @@ function importDbSnapshot(snap) {
           END,
           games_played = CASE
             WHEN excluded.event_id > event_invites.event_id THEN excluded.games_played
+            WHEN excluded.event_id = event_invites.event_id AND event_invites.inviter_id = @owner_id AND excluded.inviter_id != @owner_id THEN excluded.games_played
             WHEN excluded.event_id = event_invites.event_id AND excluded.created_at > event_invites.created_at THEN excluded.games_played
             WHEN excluded.event_id = event_invites.event_id AND (COALESCE(event_invites.blocked_removed, 0) = 1 OR excluded.blocked_removed = 1) THEN 0
             WHEN excluded.event_id = event_invites.event_id THEN MAX(event_invites.games_played, excluded.games_played)
@@ -1640,6 +1659,7 @@ function importDbSnapshot(snap) {
       for (const inv of snap.event_invites) {
         if (!inv || !inv.invited_id || !inv.inviter_id) continue;
         stmt.run({
+          owner_id: OWNER_ID,
           invited_id: String(inv.invited_id),
           inviter_id: String(inv.inviter_id),
           invited_name: inv.invited_name || 'Pengguna',

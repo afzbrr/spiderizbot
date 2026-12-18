@@ -3148,7 +3148,20 @@ if (bot) {
     }
     if (String(inviterId) === String(OWNER_ID) || String(ctx.from.id) === String(OWNER_ID)) {
       console.log(`[${formatWib()}] Referral ignored (owner_excluded): inviter=${inviterId}, invited=${ctx.from.id}`);
+      if (isOwner(ctx)) {
+        await ctx.reply('ℹ️ Owner tidak dihitung dalam event undang teman. Gunakan 2 akun member biasa untuk tes link undangan.').catch(() => {});
+      }
       return false;
+    }
+
+    // Ensure valid non-owner inviter exists locally even if remote sync raced on serverless cold start
+    if (!db.prepare('SELECT id FROM users WHERE id = ?').get(String(inviterId))) {
+      try {
+        const inviterChat = await ctx.telegram.getChat(inviterId);
+        if (inviterChat && inviterChat.type === 'private' && !inviterChat.is_bot) {
+          getUser(inviterId, inviterChat);
+        }
+      } catch (_) {}
     }
 
     const invRes = recordEventInvite(inviterId, ctx.from.id, ctx.from);
@@ -3189,7 +3202,11 @@ if (bot) {
     if (isPrivateBotBlocked(ctx)) {
       return ctx.reply(PRIVATE_BOT_BLOCKED_TEXT);
     }
-    const payload = String(ctx.startPayload || '').trim();
+    let payload = String(ctx.startPayload || '').trim();
+    if (!payload && ctx.message && typeof ctx.message.text === 'string') {
+      const m = ctx.message.text.match(/^\/start(?:@[a-z0-9_]+)?(?:\s+([\s\S]*))?$/i);
+      if (m) payload = String(m[1] || '').trim();
+    }
     if (/^gw_\d+$/i.test(payload)) {
       return next();
     }
