@@ -252,6 +252,7 @@ function initDb() {
       menu_used INTEGER DEFAULT 0,
       games_played INTEGER DEFAULT 0,
       event_id INTEGER DEFAULT 1,
+      blocked_removed INTEGER DEFAULT 0,
       created_at INTEGER
     );
 
@@ -296,6 +297,7 @@ function initDb() {
   ensureColumn('event_invites', 'menu_used', 'INTEGER DEFAULT 0');
   ensureColumn('event_invites', 'games_played', 'INTEGER DEFAULT 0');
   ensureColumn('event_invites', 'event_id', 'INTEGER DEFAULT 1');
+  ensureColumn('event_invites', 'blocked_removed', 'INTEGER DEFAULT 0');
   ensureColumn('giveaway_drafts', 'catatan', "TEXT DEFAULT ''");
   ensureColumn('giveaway_drafts', 'builder_chat_id', "TEXT DEFAULT ''");
   ensureColumn('giveaway_drafts', 'builder_msg_id', 'INTEGER DEFAULT 0');
@@ -889,7 +891,7 @@ function getAllEvaluatedInvites(eventId = null) {
       COALESCE(u.is_owner, 0) AS invited_is_owner
     FROM event_invites ei
     LEFT JOIN users u ON u.id = ei.invited_id
-    WHERE ei.event_id = ?
+    WHERE ei.event_id = ? AND COALESCE(ei.blocked_removed, 0) = 0
     ORDER BY ei.created_at DESC
   `).all(eid);
   return rows.map(evaluateInviteRow);
@@ -910,7 +912,7 @@ function getInvitedFriendsByInviter(inviterId, eventId = null) {
       COALESCE(u.is_owner, 0) AS invited_is_owner
     FROM event_invites ei
     LEFT JOIN users u ON u.id = ei.invited_id
-    WHERE ei.inviter_id = ? AND ei.event_id = ?
+    WHERE ei.inviter_id = ? AND ei.event_id = ? AND COALESCE(ei.blocked_removed, 0) = 0
     ORDER BY ei.created_at DESC
   `).all(uid, eid);
   return rows.map(evaluateInviteRow);
@@ -939,7 +941,7 @@ function markInviteMenuUsed(userId) {
   if (!eid) return false;
   const uid = normalizeScalarId(userId);
   if (!uid) return false;
-  const res = db.prepare('UPDATE event_invites SET menu_used = 1 WHERE invited_id = ? AND event_id = ? AND menu_used = 0').run(uid, eid);
+  const res = db.prepare('UPDATE event_invites SET menu_used = 1 WHERE invited_id = ? AND event_id = ? AND COALESCE(blocked_removed, 0) = 0 AND menu_used = 0').run(uid, eid);
   return res.changes > 0;
 }
 
@@ -949,8 +951,48 @@ function incrementInviteGamesPlayed(userId) {
   if (!eid) return false;
   const uid = normalizeScalarId(userId);
   if (!uid) return false;
-  const res = db.prepare('UPDATE event_invites SET games_played = COALESCE(games_played, 0) + 1 WHERE invited_id = ? AND event_id = ?').run(uid, eid);
+  const res = db.prepare('UPDATE event_invites SET games_played = COALESCE(games_played, 0) + 1 WHERE invited_id = ? AND event_id = ? AND COALESCE(blocked_removed, 0) = 0').run(uid, eid);
   return res.changes > 0;
+}
+
+function removeEventInviteByBlockedUser(invitedId) {
+  if (getSetting('event_active', '0') !== '1') return { ok: false, reason: 'event_inactive' };
+  const eid = getCurrentEventId(false);
+  if (!eid) return { ok: false, reason: 'no_active_event' };
+  const toId = normalizeScalarId(invitedId);
+  if (!toId) return { ok: false, reason: 'invalid_id' };
+
+  const row = db.prepare(`
+    SELECT
+      ei.*,
+      COALESCE(u.name, ei.invited_name, 'Pengguna') AS display_name,
+      COALESCE(NULLIF(u.push_name, ''), ei.invited_username, '') AS display_username,
+      COALESCE(u.coin, 0) AS invited_coin,
+      COALESCE(u.level, 1) AS invited_level,
+      COALESCE(u.is_owner, 0) AS invited_is_owner
+    FROM event_invites ei
+    LEFT JOIN users u ON u.id = ei.invited_id
+    WHERE ei.invited_id = ? AND ei.event_id = ? AND COALESCE(ei.blocked_removed, 0) = 0
+  `).get(toId, eid);
+
+  if (!row) return { ok: false, reason: 'not_invited' };
+
+  const evaluated = evaluateInviteRow(row);
+  db.prepare('UPDATE event_invites SET blocked_removed = 1, menu_used = 0, games_played = 0 WHERE invited_id = ? AND event_id = ?').run(toId, eid);
+
+  const remainingValid = getInviteCountByUser(row.inviter_id, eid);
+  const remainingTotal = getInvitedFriendsByInviter(row.inviter_id, eid).length;
+  return {
+    ok: true,
+    eventId: eid,
+    inviterId: String(row.inviter_id),
+    invitedId: toId,
+    invitedName: evaluated.display_name || row.invited_name || 'Teman',
+    invitedUsername: evaluated.display_username || row.invited_username || '',
+    wasValid: evaluated.isValid,
+    remainingValid,
+    remainingTotal
+  };
 }
 
 function recordEventInvite(inviterId, invitedId, invitedProfile = {}) {
@@ -961,12 +1003,16 @@ function recordEventInvite(inviterId, invitedId, invitedProfile = {}) {
   if (!isRealTelegramUser(fromId)) return { ok: false, reason: 'invalid_inviter' };
   if (!isRealTelegramUser(toId, invitedProfile)) return { ok: false, reason: 'invalid_invitee' };
 
-  const inviterRow = db.prepare('SELECT id FROM users WHERE id = ?').get(fromId);
+  let inviterRow = db.prepare('SELECT id FROM users WHERE id = ?').get(fromId);
+  if (!inviterRow && fromId === OWNER_ID) {
+    getUser(OWNER_ID, { first_name: 'Faiz', username: 'istamina' });
+    inviterRow = db.prepare('SELECT id FROM users WHERE id = ?').get(fromId);
+  }
   if (!inviterRow) return { ok: false, reason: 'inviter_not_found' };
 
   const eid = getCurrentEventId(true);
-  const existing = db.prepare('SELECT invited_id, event_id FROM event_invites WHERE invited_id = ?').get(toId);
-  if (existing && Number(existing.event_id || 1) === eid) {
+  const existing = db.prepare('SELECT invited_id, event_id, COALESCE(blocked_removed, 0) AS blocked_removed FROM event_invites WHERE invited_id = ?').get(toId);
+  if (existing && Number(existing.event_id || 1) === eid && Number(existing.blocked_removed || 0) === 0) {
     return { ok: false, reason: 'already_invited' };
   }
 
@@ -981,13 +1027,13 @@ function recordEventInvite(inviterId, invitedId, invitedProfile = {}) {
   if (existing) {
     db.prepare(`
       UPDATE event_invites
-      SET inviter_id = ?, invited_name = ?, invited_username = ?, menu_used = 0, games_played = 0, event_id = ?, created_at = ?
+      SET inviter_id = ?, invited_name = ?, invited_username = ?, menu_used = 0, games_played = 0, event_id = ?, blocked_removed = 0, created_at = ?
       WHERE invited_id = ?
     `).run(fromId, inviteeName, inviteeUsername, eid, Date.now(), toId);
   } else {
     db.prepare(`
-      INSERT INTO event_invites (invited_id, inviter_id, invited_name, invited_username, menu_used, games_played, event_id, created_at)
-      VALUES (?, ?, ?, ?, 0, 0, ?, ?)
+      INSERT INTO event_invites (invited_id, inviter_id, invited_name, invited_username, menu_used, games_played, event_id, blocked_removed, created_at)
+      VALUES (?, ?, ?, ?, 0, 0, ?, 0, ?)
     `).run(toId, fromId, inviteeName, inviteeUsername, eid, Date.now());
   }
 
@@ -1480,8 +1526,34 @@ function importDbSnapshot(snap) {
 
     if (Array.isArray(snap.event_invites)) {
       const stmt = db.prepare(`
-        INSERT OR REPLACE INTO event_invites (invited_id, inviter_id, invited_name, invited_username, menu_used, games_played, event_id, created_at)
-        VALUES (@invited_id, @inviter_id, @invited_name, @invited_username, @menu_used, @games_played, @event_id, @created_at)
+        INSERT INTO event_invites (invited_id, inviter_id, invited_name, invited_username, menu_used, games_played, event_id, blocked_removed, created_at)
+        VALUES (@invited_id, @inviter_id, @invited_name, @invited_username, @menu_used, @games_played, @event_id, @blocked_removed, @created_at)
+        ON CONFLICT(invited_id) DO UPDATE SET
+          inviter_id = CASE WHEN excluded.event_id > event_invites.event_id OR excluded.created_at > event_invites.created_at THEN excluded.inviter_id ELSE event_invites.inviter_id END,
+          invited_name = COALESCE(NULLIF(excluded.invited_name, ''), event_invites.invited_name),
+          invited_username = COALESCE(NULLIF(excluded.invited_username, ''), event_invites.invited_username),
+          event_id = MAX(event_invites.event_id, excluded.event_id),
+          blocked_removed = CASE
+            WHEN excluded.event_id > event_invites.event_id THEN excluded.blocked_removed
+            WHEN excluded.event_id = event_invites.event_id AND excluded.created_at > event_invites.created_at THEN excluded.blocked_removed
+            WHEN excluded.event_id = event_invites.event_id THEN MAX(COALESCE(event_invites.blocked_removed, 0), excluded.blocked_removed)
+            ELSE COALESCE(event_invites.blocked_removed, 0)
+          END,
+          menu_used = CASE
+            WHEN excluded.event_id > event_invites.event_id THEN excluded.menu_used
+            WHEN excluded.event_id = event_invites.event_id AND excluded.created_at > event_invites.created_at THEN excluded.menu_used
+            WHEN excluded.event_id = event_invites.event_id AND (COALESCE(event_invites.blocked_removed, 0) = 1 OR excluded.blocked_removed = 1) THEN 0
+            WHEN excluded.event_id = event_invites.event_id THEN MAX(event_invites.menu_used, excluded.menu_used)
+            ELSE event_invites.menu_used
+          END,
+          games_played = CASE
+            WHEN excluded.event_id > event_invites.event_id THEN excluded.games_played
+            WHEN excluded.event_id = event_invites.event_id AND excluded.created_at > event_invites.created_at THEN excluded.games_played
+            WHEN excluded.event_id = event_invites.event_id AND (COALESCE(event_invites.blocked_removed, 0) = 1 OR excluded.blocked_removed = 1) THEN 0
+            WHEN excluded.event_id = event_invites.event_id THEN MAX(event_invites.games_played, excluded.games_played)
+            ELSE event_invites.games_played
+          END,
+          created_at = MAX(event_invites.created_at, excluded.created_at)
       `);
       for (const inv of snap.event_invites) {
         if (!inv || !inv.invited_id || !inv.inviter_id) continue;
@@ -1493,6 +1565,7 @@ function importDbSnapshot(snap) {
           menu_used: Number(inv.menu_used ?? 0),
           games_played: Number(inv.games_played ?? 0),
           event_id: Number(inv.event_id ?? 1),
+          blocked_removed: Number(inv.blocked_removed ?? 0),
           created_at: Number(inv.created_at ?? Date.now())
         });
       }
@@ -1500,8 +1573,17 @@ function importDbSnapshot(snap) {
 
     if (Array.isArray(snap.event_history)) {
       const stmt = db.prepare(`
-        INSERT OR REPLACE INTO event_history (id, title, status, started_at, ended_at, total_invited, total_valid, total_invalid, winner_summary)
+        INSERT INTO event_history (id, title, status, started_at, ended_at, total_invited, total_valid, total_invalid, winner_summary)
         VALUES (@id, @title, @status, @started_at, @ended_at, @total_invited, @total_valid, @total_invalid, @winner_summary)
+        ON CONFLICT(id) DO UPDATE SET
+          title = COALESCE(NULLIF(excluded.title, ''), event_history.title),
+          status = CASE WHEN event_history.status = 'finished' OR excluded.status = 'finished' THEN 'finished' ELSE excluded.status END,
+          started_at = CASE WHEN event_history.started_at > 0 THEN event_history.started_at ELSE excluded.started_at END,
+          ended_at = MAX(event_history.ended_at, excluded.ended_at),
+          total_invited = MAX(event_history.total_invited, excluded.total_invited),
+          total_valid = MAX(event_history.total_valid, excluded.total_valid),
+          total_invalid = MAX(event_history.total_invalid, excluded.total_invalid),
+          winner_summary = CASE WHEN excluded.winner_summary != '' THEN excluded.winner_summary ELSE event_history.winner_summary END
       `);
       for (const eh of snap.event_history) {
         if (!eh || !eh.id) continue;
@@ -1526,14 +1608,14 @@ function importDbSnapshot(snap) {
 let hydrateInFlight = null;
 let lastForceHydrateAt = 0;
 
-async function hydrateDbFromRemote(force = false) {
+async function hydrateDbFromRemote(force = false, bypassCooldown = false) {
   if (remoteHydrated && !force) return false;
   if (!isRemoteStoreConfigured()) {
     remoteHydrated = true;
     return false;
   }
   const now = Date.now();
-  if (force && remoteHydrated && now - lastForceHydrateAt < 4000) {
+  if (force && !bypassCooldown && remoteHydrated && now - lastForceHydrateAt < 4000) {
     return false;
   }
   if (hydrateInFlight) {
@@ -1911,6 +1993,7 @@ module.exports = {
   getEventInviteStats,
   markInviteMenuUsed,
   incrementInviteGamesPlayed,
+  removeEventInviteByBlockedUser,
   createOrder,
   getOrder,
   getLatestPendingOrder,
