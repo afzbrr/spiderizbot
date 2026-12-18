@@ -249,10 +249,25 @@ function initDb() {
       inviter_id TEXT NOT NULL,
       invited_name TEXT,
       invited_username TEXT,
+      menu_used INTEGER DEFAULT 0,
+      games_played INTEGER DEFAULT 0,
+      event_id INTEGER DEFAULT 1,
       created_at INTEGER
     );
 
     CREATE INDEX IF NOT EXISTS idx_event_invites_inviter ON event_invites(inviter_id);
+
+    CREATE TABLE IF NOT EXISTS event_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT,
+      status TEXT DEFAULT 'active',
+      started_at INTEGER,
+      ended_at INTEGER,
+      total_invited INTEGER DEFAULT 0,
+      total_valid INTEGER DEFAULT 0,
+      total_invalid INTEGER DEFAULT 0,
+      winner_summary TEXT DEFAULT ''
+    );
   `);
 
   const ensureColumn = (table, col, def) => {
@@ -278,6 +293,9 @@ function initDb() {
   ensureColumn('giveaway_drafts', 'pending_step', "TEXT DEFAULT ''");
   ensureColumn('giveaway_drafts', 'pending_hadiah_name', "TEXT DEFAULT ''");
   ensureColumn('giveaway_drafts', 'post_channel', "TEXT DEFAULT ''");
+  ensureColumn('event_invites', 'menu_used', 'INTEGER DEFAULT 0');
+  ensureColumn('event_invites', 'games_played', 'INTEGER DEFAULT 0');
+  ensureColumn('event_invites', 'event_id', 'INTEGER DEFAULT 1');
   ensureColumn('giveaway_drafts', 'catatan', "TEXT DEFAULT ''");
   ensureColumn('giveaway_drafts', 'builder_chat_id', "TEXT DEFAULT ''");
   ensureColumn('giveaway_drafts', 'builder_msg_id', 'INTEGER DEFAULT 0');
@@ -712,16 +730,227 @@ function getAllGroupUsers() {
   return getAllUsers().filter(u => Number(u.used_group || 0) === 1);
 }
 
-function getInviteCountByUser(userId) {
-  const uid = normalizeScalarId(userId);
-  if (!uid) return 0;
-  const row = db.prepare('SELECT COUNT(*) AS cnt FROM event_invites WHERE inviter_id = ?').get(uid);
-  return Number((row && row.cnt) || 0);
+const EVENT_MIN_GAMES = 5;
+const EVENT_MIN_COIN = 500;
+
+function getCurrentEventId(createIfMissing = false) {
+  const stored = Number(getSetting('current_event_id', '') || 0);
+  if (stored > 0) {
+    const row = db.prepare('SELECT id FROM event_history WHERE id = ?').get(stored);
+    if (row) return row.id;
+  }
+  const active = db.prepare("SELECT id FROM event_history WHERE status = 'active' ORDER BY id DESC LIMIT 1").get();
+  if (active) {
+    setSetting('current_event_id', String(active.id));
+    return active.id;
+  }
+  if (createIfMissing) {
+    const ev = startNewOrResumeEvent('Event Undang Teman');
+    return ev.id;
+  }
+  return 0;
 }
 
-function getTotalEventInvites() {
-  const row = db.prepare('SELECT COUNT(*) AS cnt FROM event_invites').get();
-  return Number((row && row.cnt) || 0);
+function getCurrentEvent() {
+  const storedId = Number(getSetting('current_event_id', '') || 0);
+  if (storedId > 0) {
+    const row = db.prepare('SELECT * FROM event_history WHERE id = ?').get(storedId);
+    if (row) return row;
+  }
+  return db.prepare('SELECT * FROM event_history ORDER BY id DESC LIMIT 1').get() || null;
+}
+
+function getEventHistory(limit = 10) {
+  return db.prepare('SELECT * FROM event_history ORDER BY id DESC LIMIT ?').all(Number(limit) || 10);
+}
+
+function startNewOrResumeEvent(title = 'Event Undang Teman') {
+  const existingActive = db.prepare("SELECT * FROM event_history WHERE status = 'active' ORDER BY id DESC LIMIT 1").get();
+  if (existingActive) {
+    setSetting('event_active', '1');
+    setSetting('current_event_id', String(existingActive.id));
+    return existingActive;
+  }
+  const res = db.prepare(`
+    INSERT INTO event_history (title, status, started_at, ended_at, total_invited, total_valid, total_invalid, winner_summary)
+    VALUES (?, 'active', ?, 0, 0, 0, 0, '')
+  `).run(String(title || 'Event Undang Teman').slice(0, 120), Date.now());
+  const ev = db.prepare('SELECT * FROM event_history WHERE id = ?').get(res.lastInsertRowid);
+  setSetting('event_active', '1');
+  setSetting('current_event_id', String(ev.id));
+  return ev;
+}
+
+function snapshotEventSummary(eventId) {
+  const eid = Number(eventId || 0);
+  if (eid <= 0) return null;
+  const stats = getEventInviteStats(eid);
+  const lb = getInviteLeaderboard(eid);
+  const winner = lb.length > 0
+    ? `${lb[0].name}${lb[0].push_name ? ` (@${lb[0].push_name})` : ''} — ${lb[0].valid_count} teman sah`
+    : 'Belum ada teman sah';
+  return { ...stats, winner };
+}
+
+function finishCurrentEvent() {
+  const storedId = Number(getSetting('current_event_id', '') || 0);
+  const ev = storedId > 0
+    ? db.prepare('SELECT * FROM event_history WHERE id = ?').get(storedId)
+    : db.prepare("SELECT * FROM event_history WHERE status = 'active' ORDER BY id DESC LIMIT 1").get();
+  setSetting('event_active', '0');
+  if (!ev) return { ok: false, stats: { totalInvited: 0, totalValid: 0, totalInvalid: 0, winner: 'Belum ada teman sah' } };
+  const snap = snapshotEventSummary(ev.id);
+  db.prepare(`
+    UPDATE event_history
+    SET status = 'finished', ended_at = ?, total_invited = ?, total_valid = ?, total_invalid = ?, winner_summary = ?
+    WHERE id = ?
+  `).run(Date.now(), snap.totalInvited, snap.totalValid, snap.totalInvalid, snap.winner, ev.id);
+  return {
+    ok: true,
+    event: db.prepare('SELECT * FROM event_history WHERE id = ?').get(ev.id),
+    stats: snap
+  };
+}
+
+function deleteCurrentEvent(targetEventId = null) {
+  const storedId = Number(getSetting('current_event_id', '') || 0);
+  let ev = null;
+  if (targetEventId !== null && targetEventId !== undefined && String(targetEventId).trim() !== '') {
+    const parsedId = Number(String(targetEventId).trim());
+    if (!Number.isInteger(parsedId) || parsedId <= 0) {
+      return { ok: false, invalidId: true, event: null, stats: null };
+    }
+    ev = db.prepare('SELECT * FROM event_history WHERE id = ?').get(parsedId);
+    if (!ev) {
+      return { ok: false, notFound: true, eventId: parsedId, event: null, stats: null };
+    }
+  } else {
+    ev = storedId > 0
+      ? db.prepare('SELECT * FROM event_history WHERE id = ?').get(storedId)
+      : db.prepare("SELECT * FROM event_history WHERE status IN ('active', 'finished') ORDER BY id DESC LIMIT 1").get();
+  }
+  if (!ev) return { ok: false, event: null, stats: null };
+
+  const wasActiveOrCurrent = ev.status === 'active' || storedId === Number(ev.id);
+  if (wasActiveOrCurrent) {
+    setSetting('event_active', '0');
+    setSetting('current_event_id', '');
+  }
+
+  const snap = snapshotEventSummary(ev.id);
+  db.prepare(`
+    UPDATE event_history
+    SET status = 'finished',
+        ended_at = CASE WHEN ended_at > 0 THEN ended_at ELSE ? END,
+        total_invited = ?,
+        total_valid = ?,
+        total_invalid = ?,
+        winner_summary = ?
+    WHERE id = ?
+  `).run(Date.now(), snap.totalInvited, snap.totalValid, snap.totalInvalid, snap.winner, ev.id);
+  return {
+    ok: true,
+    wasActiveOrCurrent,
+    event: db.prepare('SELECT * FROM event_history WHERE id = ?').get(ev.id),
+    stats: snap
+  };
+}
+
+function evaluateInviteRow(row) {
+  const menuOk = Number(row.menu_used || 0) === 1;
+  const gamesCount = Number(row.games_played || 0);
+  const gamesOk = gamesCount >= EVENT_MIN_GAMES;
+  const isInvitedOwner = String(row.invited_id) === OWNER_ID || Number(row.invited_is_owner || 0) === 1;
+  const coinVal = Number(row.invited_coin ?? 0);
+  const coinOk = isInvitedOwner || coinVal >= EVENT_MIN_COIN;
+  const isValid = menuOk && gamesOk && coinOk;
+  return {
+    ...row,
+    menuOk,
+    gamesCount,
+    gamesOk,
+    coinVal,
+    coinOk,
+    isInvitedOwner,
+    isValid
+  };
+}
+
+function getAllEvaluatedInvites(eventId = null) {
+  const eid = eventId !== null ? Number(eventId) : getCurrentEventId(false);
+  if (!eid) return [];
+  const rows = db.prepare(`
+    SELECT
+      ei.*,
+      COALESCE(u.name, ei.invited_name, 'Pengguna') AS display_name,
+      COALESCE(NULLIF(u.push_name, ''), ei.invited_username, '') AS display_username,
+      COALESCE(u.coin, 0) AS invited_coin,
+      COALESCE(u.level, 1) AS invited_level,
+      COALESCE(u.is_owner, 0) AS invited_is_owner
+    FROM event_invites ei
+    LEFT JOIN users u ON u.id = ei.invited_id
+    WHERE ei.event_id = ?
+    ORDER BY ei.created_at DESC
+  `).all(eid);
+  return rows.map(evaluateInviteRow);
+}
+
+function getInvitedFriendsByInviter(inviterId, eventId = null) {
+  const uid = normalizeScalarId(inviterId);
+  if (!uid) return [];
+  const eid = eventId !== null ? Number(eventId) : getCurrentEventId(false);
+  if (!eid) return [];
+  const rows = db.prepare(`
+    SELECT
+      ei.*,
+      COALESCE(u.name, ei.invited_name, 'Pengguna') AS display_name,
+      COALESCE(NULLIF(u.push_name, ''), ei.invited_username, '') AS display_username,
+      COALESCE(u.coin, 0) AS invited_coin,
+      COALESCE(u.level, 1) AS invited_level,
+      COALESCE(u.is_owner, 0) AS invited_is_owner
+    FROM event_invites ei
+    LEFT JOIN users u ON u.id = ei.invited_id
+    WHERE ei.inviter_id = ? AND ei.event_id = ?
+    ORDER BY ei.created_at DESC
+  `).all(uid, eid);
+  return rows.map(evaluateInviteRow);
+}
+
+function getEventInviteStats(eventId = null) {
+  const all = getAllEvaluatedInvites(eventId);
+  const totalInvited = all.length;
+  const totalValid = all.filter(r => r.isValid).length;
+  const totalInvalid = totalInvited - totalValid;
+  return { totalInvited, totalValid, totalInvalid };
+}
+
+function getInviteCountByUser(userId, eventId = null) {
+  const list = getInvitedFriendsByInviter(userId, eventId);
+  return list.filter(r => r.isValid).length;
+}
+
+function getTotalEventInvites(eventId = null) {
+  return getAllEvaluatedInvites(eventId).length;
+}
+
+function markInviteMenuUsed(userId) {
+  if (getSetting('event_active', '0') !== '1') return false;
+  const eid = getCurrentEventId(false);
+  if (!eid) return false;
+  const uid = normalizeScalarId(userId);
+  if (!uid) return false;
+  const res = db.prepare('UPDATE event_invites SET menu_used = 1 WHERE invited_id = ? AND event_id = ? AND menu_used = 0').run(uid, eid);
+  return res.changes > 0;
+}
+
+function incrementInviteGamesPlayed(userId) {
+  if (getSetting('event_active', '0') !== '1') return false;
+  const eid = getCurrentEventId(false);
+  if (!eid) return false;
+  const uid = normalizeScalarId(userId);
+  if (!uid) return false;
+  const res = db.prepare('UPDATE event_invites SET games_played = COALESCE(games_played, 0) + 1 WHERE invited_id = ? AND event_id = ?').run(uid, eid);
+  return res.changes > 0;
 }
 
 function recordEventInvite(inviterId, invitedId, invitedProfile = {}) {
@@ -735,8 +964,11 @@ function recordEventInvite(inviterId, invitedId, invitedProfile = {}) {
   const inviterRow = db.prepare('SELECT id FROM users WHERE id = ?').get(fromId);
   if (!inviterRow) return { ok: false, reason: 'inviter_not_found' };
 
-  const existing = db.prepare('SELECT invited_id FROM event_invites WHERE invited_id = ?').get(toId);
-  if (existing) return { ok: false, reason: 'already_invited' };
+  const eid = getCurrentEventId(true);
+  const existing = db.prepare('SELECT invited_id, event_id FROM event_invites WHERE invited_id = ?').get(toId);
+  if (existing && Number(existing.event_id || 1) === eid) {
+    return { ok: false, reason: 'already_invited' };
+  }
 
   const inviteeName = (
     invitedProfile.name ||
@@ -746,40 +978,72 @@ function recordEventInvite(inviterId, invitedId, invitedProfile = {}) {
   ).trim();
   const inviteeUsername = String(invitedProfile.username || invitedProfile.push_name || '').replace(/^@+/, '').trim();
 
-  const res = db.prepare(`
-    INSERT OR IGNORE INTO event_invites (invited_id, inviter_id, invited_name, invited_username, created_at)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(toId, fromId, inviteeName, inviteeUsername, Date.now());
-
-  if (res.changes === 0) {
-    return { ok: false, reason: 'already_invited' };
+  if (existing) {
+    db.prepare(`
+      UPDATE event_invites
+      SET inviter_id = ?, invited_name = ?, invited_username = ?, menu_used = 0, games_played = 0, event_id = ?, created_at = ?
+      WHERE invited_id = ?
+    `).run(fromId, inviteeName, inviteeUsername, eid, Date.now(), toId);
+  } else {
+    db.prepare(`
+      INSERT INTO event_invites (invited_id, inviter_id, invited_name, invited_username, menu_used, games_played, event_id, created_at)
+      VALUES (?, ?, ?, ?, 0, 0, ?, ?)
+    `).run(toId, fromId, inviteeName, inviteeUsername, eid, Date.now());
   }
 
   return {
     ok: true,
-    count: getInviteCountByUser(fromId),
-    total: getTotalEventInvites()
+    eventId: eid,
+    count: getInviteCountByUser(fromId, eid),
+    total: getTotalEventInvites(eid)
   };
 }
 
-function getInviteLeaderboard() {
-  const rows = db.prepare(`
-    SELECT
-      ei.inviter_id AS id,
-      COALESCE(u.name, 'Pengguna') AS name,
-      COALESCE(u.push_name, '') AS push_name,
-      COALESCE(u.level, 1) AS level,
-      COALESCE(u.coin, 0) AS coin,
-      COALESCE(u.limit_count, 100) AS limit_count,
-      COALESCE(u.is_owner, 0) AS is_owner,
-      COUNT(ei.invited_id) AS invite_count,
-      MAX(ei.created_at) AS last_invite_at
-    FROM event_invites ei
-    LEFT JOIN users u ON u.id = ei.inviter_id
-    GROUP BY ei.inviter_id
-    ORDER BY invite_count DESC, last_invite_at ASC
-  `).all();
-  return rows.filter(u => isRealTelegramUser(u.id, u));
+function getInviteLeaderboard(eventId = null) {
+  const all = getAllEvaluatedInvites(eventId);
+  if (all.length === 0) return [];
+  const byInviter = new Map();
+  for (const r of all) {
+    const id = String(r.inviter_id);
+    if (!byInviter.has(id)) {
+      byInviter.set(id, { id, valid_count: 0, invalid_count: 0, total_count: 0, last_invite_at: 0 });
+    }
+    const agg = byInviter.get(id);
+    agg.total_count++;
+    if (r.isValid) {
+      agg.valid_count++;
+    } else {
+      agg.invalid_count++;
+    }
+    if (Number(r.created_at || 0) > agg.last_invite_at) {
+      agg.last_invite_at = Number(r.created_at || 0);
+    }
+  }
+  const results = [];
+  for (const agg of byInviter.values()) {
+    if (agg.valid_count <= 0) continue; // Only TEMAN SAH appear on .leaderboardinvite
+    const u = db.prepare('SELECT * FROM users WHERE id = ?').get(agg.id) || {};
+    if (!isRealTelegramUser(agg.id, u)) continue;
+    results.push({
+      id: agg.id,
+      name: u.name || 'Pengguna',
+      push_name: u.push_name || '',
+      level: Number(u.level ?? 1),
+      coin: Number(u.coin ?? 0),
+      limit_count: Number(u.limit_count ?? 100),
+      is_owner: Number(u.is_owner ?? 0),
+      invite_count: agg.valid_count,
+      valid_count: agg.valid_count,
+      invalid_count: agg.invalid_count,
+      total_count: agg.total_count,
+      last_invite_at: agg.last_invite_at
+    });
+  }
+  results.sort((a, b) => {
+    if (b.valid_count !== a.valid_count) return b.valid_count - a.valid_count;
+    return a.last_invite_at - b.last_invite_at;
+  });
+  return results;
 }
 
 function createOrder(userId, userName, username, itemType, amount, price) {
@@ -907,7 +1171,8 @@ function exportDbSnapshot() {
     giveaway_drafts: db.prepare('SELECT * FROM giveaway_drafts').all(),
     giveaways: db.prepare('SELECT * FROM giveaways').all(),
     giveaway_participants: db.prepare('SELECT * FROM giveaway_participants').all(),
-    event_invites: db.prepare('SELECT * FROM event_invites').all()
+    event_invites: db.prepare('SELECT * FROM event_invites').all(),
+    event_history: db.prepare('SELECT * FROM event_history').all()
   };
 }
 
@@ -1215,8 +1480,8 @@ function importDbSnapshot(snap) {
 
     if (Array.isArray(snap.event_invites)) {
       const stmt = db.prepare(`
-        INSERT OR IGNORE INTO event_invites (invited_id, inviter_id, invited_name, invited_username, created_at)
-        VALUES (@invited_id, @inviter_id, @invited_name, @invited_username, @created_at)
+        INSERT OR REPLACE INTO event_invites (invited_id, inviter_id, invited_name, invited_username, menu_used, games_played, event_id, created_at)
+        VALUES (@invited_id, @inviter_id, @invited_name, @invited_username, @menu_used, @games_played, @event_id, @created_at)
       `);
       for (const inv of snap.event_invites) {
         if (!inv || !inv.invited_id || !inv.inviter_id) continue;
@@ -1225,7 +1490,31 @@ function importDbSnapshot(snap) {
           inviter_id: String(inv.inviter_id),
           invited_name: inv.invited_name || 'Pengguna',
           invited_username: String(inv.invited_username || '').replace(/^@+/, '').trim(),
+          menu_used: Number(inv.menu_used ?? 0),
+          games_played: Number(inv.games_played ?? 0),
+          event_id: Number(inv.event_id ?? 1),
           created_at: Number(inv.created_at ?? Date.now())
+        });
+      }
+    }
+
+    if (Array.isArray(snap.event_history)) {
+      const stmt = db.prepare(`
+        INSERT OR REPLACE INTO event_history (id, title, status, started_at, ended_at, total_invited, total_valid, total_invalid, winner_summary)
+        VALUES (@id, @title, @status, @started_at, @ended_at, @total_invited, @total_valid, @total_invalid, @winner_summary)
+      `);
+      for (const eh of snap.event_history) {
+        if (!eh || !eh.id) continue;
+        stmt.run({
+          id: Number(eh.id),
+          title: eh.title || 'Event Undang Teman',
+          status: eh.status || 'finished',
+          started_at: Number(eh.started_at ?? 0),
+          ended_at: Number(eh.ended_at ?? 0),
+          total_invited: Number(eh.total_invited ?? 0),
+          total_valid: Number(eh.total_valid ?? 0),
+          total_invalid: Number(eh.total_invalid ?? 0),
+          winner_summary: eh.winner_summary || ''
         });
       }
     }
@@ -1610,6 +1899,18 @@ module.exports = {
   getTotalEventInvites,
   recordEventInvite,
   getInviteLeaderboard,
+  EVENT_MIN_GAMES,
+  EVENT_MIN_COIN,
+  getCurrentEventId,
+  getCurrentEvent,
+  getEventHistory,
+  startNewOrResumeEvent,
+  finishCurrentEvent,
+  deleteCurrentEvent,
+  getInvitedFriendsByInviter,
+  getEventInviteStats,
+  markInviteMenuUsed,
+  incrementInviteGamesPlayed,
   createOrder,
   getOrder,
   getLatestPendingOrder,

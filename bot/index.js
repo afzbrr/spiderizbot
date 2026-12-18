@@ -228,6 +228,17 @@ const {
   getTopUsers,
   getTopLimitUsers,
   getTopCoinUsers,
+  EVENT_MIN_GAMES,
+  EVENT_MIN_COIN,
+  getCurrentEvent,
+  getEventHistory,
+  startNewOrResumeEvent,
+  finishCurrentEvent,
+  deleteCurrentEvent,
+  getInvitedFriendsByInviter,
+  getEventInviteStats,
+  markInviteMenuUsed,
+  incrementInviteGamesPlayed,
   getInviteCountByUser,
   getTotalEventInvites,
   recordEventInvite,
@@ -3154,8 +3165,9 @@ if (bot) {
 
   const DEFAULT_EVENT_DESC =
     `🎉 EVENT UNDANG TEMAN SPIDERIZ BOT\n\n` +
-    `Ajak teman sebanyak-banyaknya untuk bergabung dan mulai pakai SPIDERIZ BOT lewat link undangan pribadi kamu!\n` +
-    `Semakin banyak teman yang klik link & start bot, semakin tinggi peringkatmu di .leaderboardinvite dan peluang jadi pemenang! 🏆`;
+    `Ajak teman sebanyak-banyaknya pakai link undangan pribadi kamu!\n` +
+    `Boleh ajak user baru maupun user yang sudah pernah start bot (wajib klik link & ulangi semua syarat).\n` +
+    `Yang dihitung ke .leaderboardinvite hanya TEMAN SAH yang memenuhi 3 syarat di bawah ini! 🏆`;
 
   function getBotReferralLink(userId) {
     const cleanUname = String(botUsername || '@spideriz_bot').replace(/^@+/, '').trim() || 'spideriz_bot';
@@ -3174,13 +3186,16 @@ if (bot) {
   function buildEventBroadcastMessage(targetUserId) {
     const refLink = getBotReferralLink(targetUserId);
     return (
-      `📢 ${getEventDescription()}\n\n` +
+      `🟢 EVENT SEDANG BERLANGSUNG\n\n` +
+      `${getEventDescription()}\n\n` +
       `🔗 Link undangan pribadi kamu:\n${refLink}\n\n` +
-      `📌 Cara ikut:\n` +
-      `1. Bagikan link di atas ke teman atau grup kamu\n` +
-      `2. Setiap 1 teman baru yang klik link & start bot otomatis masuk +1 undangan ke kamu\n` +
-      `3. Cek link kamu kapan saja dengan .invite\n` +
-      `4. Cek klasemen sementara dengan .leaderboardinvite`
+      `📌 Syarat TEMAN SAH:\n` +
+      `1. Teman yang diundang wajib ketik .menu\n` +
+      `2. Teman yang diundang wajib main game minimal ${EVENT_MIN_GAMES}x\n` +
+      `3. Teman yang diundang wajib punya minimal ${EVENT_MIN_COIN} coin\n\n` +
+      `⚠️ Jika 3 syarat di atas belum terpenuhi, undangan berstatus TEMAN TIDAK SAH dan belum dihitung ke .leaderboardinvite.\n` +
+      `👥 Klik /invite untuk lihat daftar TEMAN SAH & TEMAN TIDAK SAH kamu\n` +
+      `🏆 Cek klasemen teman sah dengan .leaderboardinvite`
     );
   }
 
@@ -3321,30 +3336,94 @@ if (bot) {
     };
   }
 
+  function renderMyInvitesPage(userId, requestedPage = 1) {
+    const perPage = 10;
+    const targetId = String(userId);
+    const friends = getInvitedFriendsByInviter(targetId);
+    const validCount = friends.filter(r => r.isValid).length;
+    const invalidCount = friends.length - validCount;
+    const refLink = getBotReferralLink(targetId);
+    const totalPages = Math.max(1, Math.ceil(Math.max(1, friends.length) / perPage));
+    const page = Math.max(1, Math.min(totalPages, Number(requestedPage) || 1));
+
+    const header =
+      `👥 <b>Daftar Teman Undangan Kamu</b>\n\n` +
+      `🔗 Link: <code>${escapeHtml(refLink)}</code>\n` +
+      `Total: <b>${friends.length.toLocaleString('id-ID')} Teman</b>\n` +
+      `✅ Teman Sah: <b>${validCount.toLocaleString('id-ID')}</b>\n` +
+      `❌ Teman Tidak Sah: <b>${invalidCount.toLocaleString('id-ID')}</b>\n` +
+      `Halaman: <b>${page} dari ${totalPages}</b>`;
+
+    if (friends.length === 0) {
+      return {
+        text:
+          `${header}\n\n` +
+          `Belum ada teman yang kamu undang di event ini.\n\n` +
+          `Syarat teman sah:\n` +
+          `1. Wajib ketik .menu\n` +
+          `2. Wajib main game minimal ${EVENT_MIN_GAMES}x\n` +
+          `3. Wajib punya minimal ${EVENT_MIN_COIN} coin`,
+        extra: { parse_mode: 'HTML', link_preview_options: { is_disabled: true } }
+      };
+    }
+
+    const startIdx = (page - 1) * perPage;
+    const slice = friends.slice(startIdx, startIdx + perPage);
+    const rows = slice.map((f, idx) => {
+      const rank = startIdx + idx + 1;
+      const cleanName = escapeHtml(f.display_name || 'Pengguna');
+      const uname = f.display_username ? ` (@${escapeHtml(String(f.display_username).replace(/^@+/, ''))})` : '';
+      const statusLabel = f.isValid ? '✅ TEMAN SAH' : '❌ TEMAN TIDAK SAH';
+      const menuLabel = f.menuOk ? '✅ Sudah' : '❌ Belum';
+      const gamesLabel = `${f.gamesCount}/${EVENT_MIN_GAMES}x${f.gamesOk ? ' ✅' : ' ❌'}`;
+      const coinLabel = f.isInvitedOwner
+        ? 'Unlimited ✅'
+        : `${Number(f.coinVal || 0).toLocaleString('id-ID')}/${EVENT_MIN_COIN}${f.coinOk ? ' ✅' : ' ❌'}`;
+      return (
+        `<b>${rank}. ${cleanName}</b>${uname}\n` +
+        `   ├── 📌 Status: <b>${statusLabel}</b>\n` +
+        `   ├── 📋 .menu: ${menuLabel}\n` +
+        `   ├── 🎮 Main Game: ${gamesLabel}\n` +
+        `   └── 💰 Saldo Coin: ${coinLabel}`
+      );
+    });
+
+    const nav = [];
+    if (page > 1) nav.push(Markup.button.callback('⬅️ Sebelumnya', `my_inv:${targetId}:${page - 1}`));
+    if (page < totalPages) nav.push(Markup.button.callback('Selanjutnya ➡️', `my_inv:${targetId}:${page + 1}`));
+    const kb = nav.length > 0 ? Markup.inlineKeyboard([nav]) : {};
+
+    return {
+      text: `${header}\n\n${rows.join('\n\n')}`,
+      extra: { parse_mode: 'HTML', link_preview_options: { is_disabled: true }, ...kb }
+    };
+  }
+
   function renderLeaderboardInvitePage(requestedPage = 1) {
     const perPage = 10;
     const allReal = getInviteLeaderboard();
     if (allReal.length === 0) return null;
-    const totalInvites = getTotalEventInvites();
+    const stats = getEventInviteStats();
     const totalPages = Math.max(1, Math.ceil(allReal.length / perPage));
     const page = Math.max(1, Math.min(totalPages, Number(requestedPage) || 1));
     const startIdx = (page - 1) * perPage;
     const slice = allReal.slice(startIdx, startIdx + perPage);
     const header =
       `🎉 <b>Leaderboard Invite Event</b>\n\n` +
-      `Total: <b>${totalInvites.toLocaleString('id-ID')} Undangan</b> (${allReal.length.toLocaleString('id-ID')} Pengundang)\n` +
+      `Total Teman Sah: <b>${stats.totalValid.toLocaleString('id-ID')}</b> (Tidak Sah: <b>${stats.totalInvalid.toLocaleString('id-ID')}</b>)\n` +
+      `Pengundang Sah: <b>${allReal.length.toLocaleString('id-ID')} Users</b>\n` +
       `Halaman: <b>${page} dari ${totalPages}</b>`;
     const rows = slice.map((u, idx) => {
       const rank = startIdx + idx + 1;
       const isOwn = String(u.id) === OWNER_ID || u.is_owner === 1;
       const cleanName = escapeHtml(u.name || (isOwn ? 'Faiz' : 'Pengguna'));
       const uname = u.push_name ? ` (@${escapeHtml(String(u.push_name).replace(/^@+/, ''))})` : '';
-      const invVal = Number(u.invite_count ?? 0).toLocaleString('id-ID');
+      const invVal = Number(u.valid_count ?? u.invite_count ?? 0).toLocaleString('id-ID');
       const lvlVal = Number(u.level ?? 1);
       const coinText = isOwn ? 'Unlimited' : Number(u.coin ?? 0).toLocaleString('id-ID');
       return (
         `<b>${rank}. ${cleanName}${isOwn ? ' [OWNER]' : ''}</b>${uname}\n` +
-        `   ├── 👥 Undangan: ${invVal} teman\n` +
+        `   ├── 👥 Teman Sah: ${invVal} teman\n` +
         `   ├── ⭐ Lv: ${lvlVal}\n` +
         `   └── 💰 Coin: ${coinText}`
       );
@@ -3521,8 +3600,21 @@ if (bot) {
     const page = parseInt(ctx.match[1], 10) || 1;
     const rendered = renderLeaderboardInvitePage(page);
     if (!rendered) {
-      return ctx.answerCbQuery('Belum ada data undangan event.', { show_alert: true });
+      return ctx.answerCbQuery('Belum ada teman sah di event ini.', { show_alert: true });
     }
+    await ctx.answerCbQuery().catch(() => {});
+    try {
+      await ctx.editMessageText(rendered.text, rendered.extra);
+    } catch (_) {}
+  });
+
+  bot.action(/^my_inv:(\d+):(\d+)$/, async (ctx) => {
+    const targetUserId = String(ctx.match[1]);
+    if (String(ctx.from.id) !== targetUserId && !isOwner(ctx)) {
+      return ctx.answerCbQuery('Daftar ini hanya bisa dibuka oleh pemiliknya!', { show_alert: true });
+    }
+    const page = parseInt(ctx.match[2], 10) || 1;
+    const rendered = renderMyInvitesPage(targetUserId, page);
     await ctx.answerCbQuery().catch(() => {});
     try {
       await ctx.editMessageText(rendered.text, rendered.extra);
@@ -5087,7 +5179,7 @@ if (bot) {
         'buatgiveaway', 'new', 'addhadiah', 'delhadiah', 'addsyarat', 'delsyarat',
         'chpost', 'channelbuat', 'addpost', 'addclaim', 'addtime', 'addwaktu', 'data', 'post',
         'mygiveaway', 'cancel', 'manualinfowin', 'catatan', 'menurandom',
-        'event', 'eventon', 'eventoff', 'eventbc', 'invite', 'undang', 'ref',
+        'event', 'eventon', 'eventoff', 'eventbc', 'deleteevent', 'invite', 'undang', 'ref',
         'leaderboarduser', 'leaderboardgc', 'leaderboardgrup', 'leaderboardinvite',
         'leaderboardlimit', 'leaderboardcoin'
       ]);
@@ -5224,16 +5316,20 @@ if (bot) {
       const refDeepMatch = startPayload.match(/^ref_(\d+)$/i);
       if (refDeepMatch && !isGroupChat(ctx) && isEventActive()) {
         const inviterId = refDeepMatch[1];
-        if (String(inviterId) !== String(ctx.from.id) && !ctx.state.wasUsedPrivateBefore) {
+        if (String(inviterId) !== String(ctx.from.id)) {
           const invRes = recordEventInvite(inviterId, ctx.from.id, ctx.from);
           if (invRes.ok) {
-            const inviteeName = plainTelegramName(ctx.from);
-            const inviteeTag = ctx.from.username ? ` (@${ctx.from.username})` : '';
+            const friendLabel = ctx.from.username
+              ? `@${String(ctx.from.username).replace(/^@+/, '')}`
+              : plainTelegramName(ctx.from);
             ctx.telegram.sendMessage(
               inviterId,
-              `🎉 Selamat! Kamu berhasil mengundang 1 teman baru: ${inviteeName}${inviteeTag}\n` +
-              `Total undangan kamu sekarang: ${invRes.count} teman.\n` +
-              `Cek klasemen dengan .leaderboardinvite`
+              `KAMU BERHASIL UNDANG TEMAN ${friendLabel}\n\n` +
+              `jangan lupa yang di hitung hanya teman sah:\n` +
+              `1. teman yang di undang wajib ketik .menu\n` +
+              `2. teman yang di undang wajib main game minimal 5x\n` +
+              `3. teman yang di undang wajib punya minimal 500 coin\n\n` +
+              `kalo 3 syarat tidak terpenuhi maka undangan teman tidak sah, klik /invite untuk melihat daftar teman yang sah dan tidak sah`
             ).catch(() => {});
             if (isRemoteStoreConfigured()) {
               await flushDbToRemote().catch(() => {});
@@ -5305,6 +5401,9 @@ if (bot) {
 
       // --- MENUS ---
       if (cmd === 'menu') {
+        if (markInviteMenuUsed(ctx.from.id)) {
+          scheduleRemoteSync();
+        }
         const sub = (args[0] || '').toLowerCase();
         if (!sub) return ctx.reply(getMainMenu(freshUser, isOwner(ctx)));
         if (sub === 'download') return ctx.reply(DOWNLOAD_STICKER_MAINTENANCE ? MENU_MAINTENANCE_TEXT : MENU_DOWNLOAD);
@@ -5859,16 +5958,37 @@ if (bot) {
         if (!isEventActive() && !isOwner(ctx)) {
           return ctx.reply('Saat ini belum ada event undang teman yang aktif.');
         }
-        const refLink = getBotReferralLink(ctx.from.id);
-        const myInvites = getInviteCountByUser(ctx.from.id);
-        return ctx.reply(
-          `🔗 LINK UNDANGAN EVENT KAMU\n\n` +
-          `${refLink}\n\n` +
-          `👥 Total undangan kamu: ${myInvites} teman\n` +
-          `Bagikan link di atas! Setiap teman baru yang klik & start bot langsung masuk +1 undangan ke kamu.\n` +
-          `Cek peringkat dengan .leaderboardinvite`,
-          { link_preview_options: { is_disabled: true } }
-        );
+        const rendered = renderMyInvitesPage(ctx.from.id, 1);
+        return ctx.reply(rendered.text, rendered.extra);
+      }
+
+      if (cmd === 'event' && !isOwner(ctx)) {
+        if (isEventActive()) {
+          const currentEv = getCurrentEvent();
+          const stats = getEventInviteStats();
+          const evTitle = currentEv ? `Event #${currentEv.id}` : 'Event Undang Teman';
+          const infoMsg = buildEventBroadcastMessage(ctx.from.id).replace(/^🟢 EVENT SEDANG BERLANGSUNG\s*/i, '');
+          return ctx.reply(
+            `🎪 <b>${evTitle} — EVENT SEDANG BERLANGSUNG</b>\n\n` +
+            `${escapeHtml(infoMsg)}\n\n` +
+            `📊 Total Teman Sah Saat Ini: <b>${stats.totalValid.toLocaleString('id-ID')} teman</b>`,
+            { parse_mode: 'HTML', link_preview_options: { is_disabled: true } }
+          );
+        }
+        const history = getEventHistory(3);
+        if (history.length > 0) {
+          const rows = history.map((eh, idx) =>
+            `<b>${idx + 1}. Event #${eh.id} — ${escapeHtml(eh.title || 'Event Undang Teman')}</b>\n` +
+            `   ├── 📌 🔴 EVENT SELESAI\n` +
+            `   ├── 👥 Teman Sah: ${Number(eh.total_valid || 0)} (Tidak Sah: ${Number(eh.total_invalid || 0)})\n` +
+            `   └── 🏆 Pemenang: ${escapeHtml(eh.winner_summary || 'Belum ada teman sah')}`
+          ).join('\n\n');
+          return ctx.reply(
+            `🎪 <b>EVENT SELESAI</b>\n\nSaat ini belum ada event yang sedang berlangsung.\n\n📜 <b>Riwayat Event Terakhir:</b>\n${rows}`,
+            { parse_mode: 'HTML' }
+          );
+        }
+        return ctx.reply('Saat ini belum ada event yang sedang berlangsung.');
       }
 
       if (cmd === 'leaderboardinvite' && !isOwner(ctx)) {
@@ -5877,7 +5997,7 @@ if (bot) {
         }
         const rendered = renderLeaderboardInvitePage(1);
         if (!rendered) {
-          return ctx.reply('Belum ada data undangan event.');
+          return ctx.reply('Belum ada teman sah yang masuk ke leaderboard invite event ini.');
         }
         return ctx.reply(rendered.text, rendered.extra);
       }
@@ -5886,7 +6006,7 @@ if (bot) {
 
       if ([
         'broadcastbot', 'broadcastgrup',
-        'event', 'eventon', 'eventoff', 'eventbc',
+        'event', 'eventon', 'eventoff', 'eventbc', 'deleteevent',
         'leaderboarduser', 'leaderboardgc', 'leaderboardgrup', 'leaderboardinvite',
         'leaderboardlimit', 'leaderboardcoin', 'pribadibot', 'publicbot', 'delete', 'del'
       ].includes(cmd)) {
@@ -5899,45 +6019,137 @@ if (bot) {
             setSetting('event_text', argsText);
           }
           const active = isEventActive();
-          const totalInv = getTotalEventInvites();
-          const inviters = getInviteLeaderboard().length;
+          const currentEv = getCurrentEvent();
+          const history = getEventHistory(5);
+          const statusLabel = active ? 'EVENT SEDANG BERLANGSUNG' : 'EVENT SELESAI';
+          const stats = getEventInviteStats();
+          const validInviters = getInviteLeaderboard().length;
           const previewMsg = buildEventBroadcastMessage(OWNER_ID);
+
+          const historyBlock = history.length > 0
+            ? history.map((eh, idx) => {
+                const isLive = eh.status === 'active' && active;
+                const badge = isLive ? '🟢 EVENT SEDANG BERLANGSUNG' : '🔴 EVENT SELESAI';
+                let tot = Number(eh.total_invited || 0);
+                let val = Number(eh.total_valid || 0);
+                let inv = Number(eh.total_invalid || 0);
+                let win = eh.winner_summary || 'Belum ada teman sah';
+                if (isLive) {
+                  const liveStats = getEventInviteStats(eh.id);
+                  const liveLb = getInviteLeaderboard(eh.id);
+                  tot = liveStats.totalInvited;
+                  val = liveStats.totalValid;
+                  inv = liveStats.totalInvalid;
+                  win = liveLb.length > 0
+                    ? `${liveLb[0].name}${liveLb[0].push_name ? ` (@${liveLb[0].push_name})` : ''} — ${liveLb[0].valid_count} teman sah`
+                    : 'Belum ada teman sah';
+                }
+                return (
+                  `<b>${idx + 1}. Event #${eh.id} — ${escapeHtml(eh.title || 'Event Undang Teman')}</b>\n` +
+                  `   ├── 📌 ${badge}\n` +
+                  `   ├── 👥 Total Undangan: ${tot} (Sah: ${val} | Tidak Sah: ${inv})\n` +
+                  `   └── 🏆 Pemenang: ${escapeHtml(win)}`
+                );
+              }).join('\n\n')
+            : 'Belum ada riwayat event.';
+
+          const currentLine = currentEv
+            ? `• Event Saat Ini: <b>#${currentEv.id} (${statusLabel})</b>\n`
+            : `• Event Saat Ini: <b>${active ? 'EVENT SEDANG BERLANGSUNG' : 'BELUM ADA EVENT AKTIF'}</b>\n`;
+
           return ctx.reply(
             `🎪 <b>PANEL EVENT UNDANG TEMAN (OWNER ONLY)</b>\n\n` +
-            `• Status Event: <b>${active ? 'AKTIF (ON)' : 'NONAKTIF (OFF)'}</b>\n` +
-            `• Total Undangan Masuk: <b>${totalInv.toLocaleString('id-ID')} teman</b>\n` +
-            `• Jumlah Pengundang: <b>${inviters.toLocaleString('id-ID')} user</b>\n\n` +
+            currentLine +
+            `• Total Undangan: <b>${stats.totalInvited.toLocaleString('id-ID')} teman</b>\n` +
+            `• Teman Sah: <b>${stats.totalValid.toLocaleString('id-ID')} teman</b>\n` +
+            `• Teman Tidak Sah: <b>${stats.totalInvalid.toLocaleString('id-ID')} teman</b>\n` +
+            `• Pengundang Sah: <b>${validInviters.toLocaleString('id-ID')} user</b>\n\n` +
+            `📜 <b>Riwayat Event:</b>\n${historyBlock}\n\n` +
             `📋 <b>Preview Broadcast Event:</b>\n` +
             `━━━━━━━━━━━━━━━━━━\n` +
             `${escapeHtml(previewMsg)}\n` +
             `━━━━━━━━━━━━━━━━━━\n\n` +
             `⚙️ <b>Kontrol Owner:</b>\n` +
-            `• .eventon — Aktifkan event (hitung undangan masuk)\n` +
-            `• .eventoff — Matikan event\n` +
+            `• .eventon — Mulai / aktifkan event baru\n` +
+            `• .eventoff — Selesaikan event (EVENT SELESAI)\n` +
+            `• .deleteevent &lt;nomor&gt; — Tandai event jadi EVENT SELESAI (contoh: .deleteevent 1)\n` +
             `• .eventbc — Broadcast event + link unik ke semua user\n` +
             `• .event &lt;teks&gt; — Ubah teks pengumuman event\n` +
-            `• .leaderboardinvite — Cek klasemen pemenang undang teman`,
+            `• .leaderboardinvite — Cek klasemen teman sah`,
             { parse_mode: 'HTML', link_preview_options: { is_disabled: true } }
           );
         }
 
         if (cmd === 'eventon') {
-          setSetting('event_active', '1');
+          const ev = startNewOrResumeEvent('Event Undang Teman');
+          if (isRemoteStoreConfigured()) {
+            await flushDbToRemote().catch(() => {});
+          } else {
+            scheduleRemoteSync();
+          }
           return ctx.reply(
-            `✅ Event undang teman sekarang <b>AKTIF (ON)</b>!\n\n` +
-            `Bot mulai menghitung setiap teman baru yang klik link undangan & start bot.\n` +
-            `Cek preview dengan .event atau kirim pengumuman ke semua user dengan .eventbc.`,
+            `✅ <b>EVENT SEDANG BERLANGSUNG</b> (Event #${ev.id})!\n\n` +
+            `Bot mulai menghitung undangan teman (user baru maupun lama).\n` +
+            `Syarat teman sah: ketik .menu, main game min ${EVENT_MIN_GAMES}x, dan punya min ${EVENT_MIN_COIN} coin.\n\n` +
+            `Cek panel di .event atau kirim pengumuman ke semua user dengan .eventbc.`,
             { parse_mode: 'HTML' }
           );
         }
 
         if (cmd === 'eventoff') {
-          setSetting('event_active', '0');
-          const totalInv = getTotalEventInvites();
+          const res = finishCurrentEvent();
+          const stats = res.stats || { totalInvited: 0, totalValid: 0, totalInvalid: 0, winner: 'Belum ada teman sah' };
+          if (isRemoteStoreConfigured()) {
+            await flushDbToRemote().catch(() => {});
+          } else {
+            scheduleRemoteSync();
+          }
           return ctx.reply(
-            `🛑 Event undang teman sekarang <b>NONAKTIF (OFF)</b>.\n\n` +
-            `Total undangan terkumpul: <b>${totalInv.toLocaleString('id-ID')} teman</b>.\n` +
-            `Data klasemen tetap tersimpan — cek pemenang dengan .leaderboardinvite.`,
+            `🛑 <b>EVENT SELESAI</b>${res.event ? ` (Event #${res.event.id})` : ''}\n\n` +
+            `• Total Undangan: <b>${stats.totalInvited.toLocaleString('id-ID')} teman</b>\n` +
+            `• Teman Sah: <b>${stats.totalValid.toLocaleString('id-ID')} teman</b>\n` +
+            `• Teman Tidak Sah: <b>${stats.totalInvalid.toLocaleString('id-ID')} teman</b>\n` +
+            `• Pemenang: <b>${escapeHtml(stats.winner)}</b>\n\n` +
+            `Data tetap tersimpan di riwayat .event dan .leaderboardinvite.`,
+            { parse_mode: 'HTML' }
+          );
+        }
+
+        if (cmd === 'deleteevent') {
+          const numArg = (args[0] || '').replace(/^#/, '').trim();
+          if (!numArg || !/^\d+$/.test(numArg)) {
+            const list = getEventHistory(10);
+            const active = isEventActive();
+            const listText = list.length > 0
+              ? `\n\nDaftar event:\n` + list.map(eh => {
+                  const badge = (eh.status === 'active' && active) ? 'EVENT SEDANG BERLANGSUNG' : 'EVENT SELESAI';
+                  return `• Event #${eh.id} — ${eh.title || 'Event Undang Teman'} (${badge})`;
+                }).join('\n')
+              : '';
+            return ctx.reply(
+              `Masukkan nomor event yang ingin diselesaikan!\nContoh: .deleteevent 1${listText}`
+            );
+          }
+          const res = deleteCurrentEvent(numArg);
+          if (res.notFound) {
+            return ctx.reply(`❌ Event #${numArg} tidak ditemukan. Cek daftar nomor event di .event`);
+          }
+          if (!res.ok) {
+            return ctx.reply('ℹ️ Tidak ada event aktif atau event sebelumnya yang bisa dihapus.');
+          }
+          if (isRemoteStoreConfigured()) {
+            await flushDbToRemote().catch(() => {});
+          } else {
+            scheduleRemoteSync();
+          }
+          const stats = res.stats || { totalInvited: 0, totalValid: 0, totalInvalid: 0, winner: 'Belum ada teman sah' };
+          return ctx.reply(
+            `🗑 Event #${res.event.id} (${escapeHtml(res.event.title || 'Event Undang Teman')}) berhasil dihentikan & diarsipkan sebagai <b>EVENT SELESAI</b> di riwayat .event.\n\n` +
+            `• Total Undangan: <b>${stats.totalInvited.toLocaleString('id-ID')} teman</b>\n` +
+            `• Teman Sah: <b>${stats.totalValid.toLocaleString('id-ID')} teman</b>\n` +
+            `• Teman Tidak Sah: <b>${stats.totalInvalid.toLocaleString('id-ID')} teman</b>\n` +
+            `• Pemenang: <b>${escapeHtml(stats.winner)}</b>\n\n` +
+            `Ketik .eventon kapan saja untuk memulai event baru.`,
             { parse_mode: 'HTML' }
           );
         }
@@ -6532,6 +6744,9 @@ if (bot) {
       if (cmd === 'truthordare' || cmd === 'truth' || cmd === 'dare') {
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+        if (incrementInviteGamesPlayed(ctx.from.id)) {
+          scheduleRemoteSync();
+        }
         const modeArg = cmd === 'truth' ? 'truth' : (cmd === 'dare' ? 'dare' : (args[0] || ''));
         const td = getTruthOrDare(modeArg, ctx.chat.id);
         return ctx.reply(`🎲 TRUTH OR DARE (${td.mode})\n\n${td.text}`);
@@ -6584,6 +6799,9 @@ if (bot) {
         }
         clearGameSession(ctx.chat.id);
         gameWrongCooldown.delete(String(ctx.chat.id));
+        if (incrementInviteGamesPlayed(ctx.from.id)) {
+          scheduleRemoteSync();
+        }
         const rewardRes = addCoin(ctx.from.id, 1);
         const levelMsg = rewardRes.leveledUp ? `\n🎉 Level naik ke Lv ${rewardRes.level}!` : '';
         let displayAns = session.answer;
@@ -7965,6 +8183,9 @@ if (bot) {
       if (evalRes.status === 'win') {
         clearGameSession(ctx.chat.id);
         gameWrongCooldown.delete(String(ctx.chat.id));
+        if (incrementInviteGamesPlayed(ctx.from.id)) {
+          scheduleRemoteSync();
+        }
         const rewardRes = addCoin(ctx.from.id, 50);
         const levelMsg = rewardRes.leveledUp ? `\n🎉 Selamat! Level kamu naik menjadi Lv ${rewardRes.level}!` : '';
         return ctx.reply(
@@ -7974,6 +8195,9 @@ if (bot) {
       if (evalRes.status === 'lose') {
         clearGameSession(ctx.chat.id);
         gameWrongCooldown.delete(String(ctx.chat.id));
+        if (incrementInviteGamesPlayed(ctx.from.id)) {
+          scheduleRemoteSync();
+        }
         const rewardRes = addCoin(ctx.from.id, 1);
         const levelMsg = rewardRes.leveledUp ? `\n🎉 Level naik ke Lv ${rewardRes.level}!` : '';
         return ctx.reply(`${evalRes.message}\nKamu kalah (+1 COIN)${levelMsg}`);

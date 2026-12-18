@@ -195,6 +195,7 @@ const MENU_OWNER = `MENU OWNER
 .eventon
 .eventoff
 .eventbc
+.deleteevent
 .leaderboarduser
 .leaderboardgc
 .leaderboardgrup
