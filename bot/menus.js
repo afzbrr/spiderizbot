@@ -174,6 +174,9 @@ const MENU_RANDOM = `MENU RANDOM
 .buylimit
 .buycoin
 /buatgiveaway
+.laporan
+.saran
+.reqfitur
 
 Harga Limit / Coin (QRIS Otomatis):
 200 = 200
@@ -182,7 +185,8 @@ Harga Limit / Coin (QRIS Otomatis):
 
 Cara pakai:
 • Ketik .buylimit 200 atau .buycoin 500 -> kirim bukti bayar QRIS untuk dicek otomatis!
-• Ketik /buatgiveaway di chat pribadi bot untuk bikin giveaway real-time!`;
+• Ketik /buatgiveaway di chat pribadi bot untuk bikin giveaway real-time!
+• Ketik .laporan <pesan>, .saran <pesan>, atau .reqfitur <pesan> untuk kirim langsung ke owner faiz!`;
 
 const MENU_AI = `MENU AI
 .ngobrolai
@@ -204,6 +208,7 @@ const MENU_OWNER = `MENU OWNER
 .leaderboardinvite
 .leaderboardlimit
 .leaderboardcoin
+.pengaduan
 .tflimit
 .tfcoin
 .delete

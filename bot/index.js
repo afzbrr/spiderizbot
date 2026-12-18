@@ -282,7 +282,13 @@ const {
   setGiveawayMirrorMessage,
   setGiveawayFinishMessageId,
   getFinishedPinnedGiveaways,
-  clearGiveawayFinishMessageId
+  clearGiveawayFinishMessageId,
+  createPengaduan,
+  getPengaduan,
+  listPengaduan,
+  updatePengaduanStatus,
+  savePengaduanReply,
+  setPengaduanOwnerMsgId
 } = require('./db');
 
 const {
@@ -3787,6 +3793,219 @@ if (bot) {
     } catch (_) {}
   });
 
+  // --- PENGADUAN (.laporan, .saran, .reqfitur, .pengaduan) ---
+  function getPengaduanMeta(type) {
+    if (type === 'saran') {
+      return {
+        emoji: '💡',
+        label: 'SARAN',
+        title: 'Daftar Saran',
+        ack: '✅ Pesan terkirim ke owner faiz, terimakasi atas saran anda'
+      };
+    }
+    if (type === 'reqfitur') {
+      return {
+        emoji: '✨',
+        label: 'REQ FITUR',
+        title: 'Daftar ReqFitur',
+        ack: '✅ Pesan terkirim ke owner faiz, terimakasi atas request fiturnya, fitur akan segera hadir dan silahkan cek menu untuk melihat apakah fitur sudah ada atau belum'
+      };
+    }
+    return {
+      emoji: '🚨',
+      label: 'LAPORAN',
+      title: 'Daftar Laporan',
+      ack: '✅ Pesan terkirim ke owner faiz, terimakasi atas laporan anda'
+    };
+  }
+
+  function getPengaduanStatusLabel(status) {
+    if (status === 'approved') return '✅ Disetujui';
+    if (status === 'rejected') return '❌ Ditolak';
+    if (status === 'done') return '☑️ Done';
+    return '⏳ Pending';
+  }
+
+  function buildPengaduanOwnerText(pg) {
+    const meta = getPengaduanMeta(pg.type);
+    const uname = pg.username ? ` (@${escapeHtml(String(pg.username).replace(/^@+/, ''))})` : '';
+    const replyLine = pg.owner_reply
+      ? `\n\n💬 <b>Balasan Owner:</b>\n${escapeHtml(pg.owner_reply)}`
+      : '';
+    return (
+      `${meta.emoji} <b>${meta.label} BARU #${pg.id}</b>\n\n` +
+      `👤 Dari: <b>${escapeHtml(pg.user_name || 'Pengguna')}</b>${uname}\n` +
+      `🆔 ID: <code>${escapeHtml(String(pg.user_id))}</code>\n` +
+      `📌 Status: <b>${getPengaduanStatusLabel(pg.status)}</b>\n\n` +
+      `📝 <b>Isi Pesan:</b>\n${escapeHtml(pg.content)}${replyLine}`
+    );
+  }
+
+  function buildPengaduanOwnerKeyboard(pg) {
+    return Markup.inlineKeyboard([
+      [
+        Markup.button.callback('💬 Balas', `pg_reply:${pg.id}`),
+        Markup.button.callback('✅ Setujui', `pg_set:${pg.id}:approved`)
+      ],
+      [
+        Markup.button.callback('❌ Tolak', `pg_set:${pg.id}:rejected`),
+        Markup.button.callback('☑️ Done', `pg_set:${pg.id}:done`)
+      ]
+    ]);
+  }
+
+  function formatPengaduanEntry(pg, idx) {
+    const uname = pg.username ? ` (@${escapeHtml(String(pg.username).replace(/^@+/, ''))})` : '';
+    const replyLine = pg.owner_reply ? `\n💬 Balasan: ${escapeHtml(pg.owner_reply)}` : '';
+    return (
+      `<b>${idx}. #${pg.id} — ${escapeHtml(pg.user_name || 'Pengguna')}</b>${uname}\n` +
+      `📌 Status: <b>${getPengaduanStatusLabel(pg.status)}</b>\n` +
+      `📝 ${escapeHtml(pg.content)}${replyLine}`
+    );
+  }
+
+  function renderPengaduanList(filter = 'all', requestedPage = 1) {
+    const validFilter = ['all', 'laporan', 'saran', 'reqfitur'].includes(String(filter)) ? String(filter) : 'all';
+    const perPage = 8;
+    const allItems = listPengaduan(null, 200);
+    const laporanAll = allItems.filter(r => r.type === 'laporan');
+    const saranAll = allItems.filter(r => r.type === 'saran');
+    const reqAll = allItems.filter(r => r.type === 'reqfitur');
+
+    const navRows = [
+      [
+        Markup.button.callback(validFilter === 'all' ? '• Semua' : 'Semua', 'pg_list:all:1'),
+        Markup.button.callback(validFilter === 'laporan' ? `• Laporan (${laporanAll.length})` : `Laporan (${laporanAll.length})`, 'pg_list:laporan:1')
+      ],
+      [
+        Markup.button.callback(validFilter === 'saran' ? `• Saran (${saranAll.length})` : `Saran (${saranAll.length})`, 'pg_list:saran:1'),
+        Markup.button.callback(validFilter === 'reqfitur' ? `• ReqFitur (${reqAll.length})` : `ReqFitur (${reqAll.length})`, 'pg_list:reqfitur:1')
+      ]
+    ];
+
+    if (validFilter === 'all') {
+      const renderGroup = (title, emoji, list) => {
+        if (list.length === 0) return `${emoji} <b>${title} (0)</b>\nBelum ada data.`;
+        const shown = list.slice(0, 5).map((pg, i) => formatPengaduanEntry(pg, i + 1)).join('\n\n');
+        const extraNote = list.length > 5 ? `\n<i>...dan ${list.length - 5} lainnya (klik filter di bawah)</i>` : '';
+        return `${emoji} <b>${title} (${list.length})</b>\n${shown}${extraNote}`;
+      };
+      const text =
+        `📋 <b>DAFTAR PENGADUAN &amp; MASUKAN</b>\n` +
+        `Total: <b>${allItems.length}</b> (Laporan: ${laporanAll.length} | Saran: ${saranAll.length} | ReqFitur: ${reqAll.length})\n\n` +
+        `${renderGroup('Daftar Laporan', '🚨', laporanAll)}\n\n` +
+        `──────────\n` +
+        `${renderGroup('Daftar Saran', '💡', saranAll)}\n\n` +
+        `──────────\n` +
+        `${renderGroup('Daftar ReqFitur', '✨', reqAll)}`;
+      return {
+        text,
+        extra: { parse_mode: 'HTML', ...Markup.inlineKeyboard(navRows) }
+      };
+    }
+
+    const filtered = validFilter === 'laporan' ? laporanAll : validFilter === 'saran' ? saranAll : reqAll;
+    const meta = getPengaduanMeta(validFilter);
+    const totalPages = Math.max(1, Math.ceil(Math.max(1, filtered.length) / perPage));
+    const page = Math.max(1, Math.min(totalPages, Number(requestedPage) || 1));
+    const startIdx = (page - 1) * perPage;
+    const slice = filtered.slice(startIdx, startIdx + perPage);
+    const body = slice.length > 0
+      ? slice.map((pg, i) => formatPengaduanEntry(pg, startIdx + i + 1)).join('\n\n')
+      : 'Belum ada data.';
+    if (page > 1 || page < totalPages) {
+      const pageBtns = [];
+      if (page > 1) pageBtns.push(Markup.button.callback('⬅️ Sebelumnya', `pg_list:${validFilter}:${page - 1}`));
+      if (page < totalPages) pageBtns.push(Markup.button.callback('Selanjutnya ➡️', `pg_list:${validFilter}:${page + 1}`));
+      navRows.push(pageBtns);
+    }
+    return {
+      text:
+        `${meta.emoji} <b>${meta.title.toUpperCase()} (${filtered.length})</b>\n` +
+        `Halaman: <b>${page} dari ${totalPages}</b>\n\n${body}`,
+      extra: { parse_mode: 'HTML', ...Markup.inlineKeyboard(navRows) }
+    };
+  }
+
+  bot.action(/^pg_list:(all|laporan|saran|reqfitur):(\d+)$/, async (ctx) => {
+    if (!isOwner(ctx)) {
+      return ctx.answerCbQuery('Khusus owner!', { show_alert: true });
+    }
+    const filter = ctx.match[1];
+    const page = parseInt(ctx.match[2], 10) || 1;
+    const rendered = renderPengaduanList(filter, page);
+    await ctx.answerCbQuery().catch(() => {});
+    try {
+      await ctx.editMessageText(rendered.text, rendered.extra);
+    } catch (_) {}
+  });
+
+  bot.action(/^pg_set:(\d+):(approved|rejected|done)$/, async (ctx) => {
+    if (!isOwner(ctx)) {
+      return ctx.answerCbQuery('Khusus owner!', { show_alert: true });
+    }
+    const pgId = parseInt(ctx.match[1], 10);
+    const nextStatus = ctx.match[2];
+    const updated = updatePengaduanStatus(pgId, nextStatus);
+    if (!updated) {
+      return ctx.answerCbQuery('Data tidak ditemukan.', { show_alert: true });
+    }
+    const meta = getPengaduanMeta(updated.type);
+    const statusLabel = getPengaduanStatusLabel(nextStatus);
+    await ctx.answerCbQuery(`Status diubah: ${statusLabel}`).catch(() => {});
+    try {
+      await ctx.editMessageText(buildPengaduanOwnerText(updated), {
+        parse_mode: 'HTML',
+        ...buildPengaduanOwnerKeyboard(updated)
+      });
+    } catch (_) {}
+
+    const userStatusNote =
+      nextStatus === 'approved'
+        ? `✅ ${meta.label} kamu (#${updated.id}) telah <b>DISETUJUI</b> oleh owner faiz!`
+        : nextStatus === 'rejected'
+          ? `❌ ${meta.label} kamu (#${updated.id}) <b>DITOLAK</b> oleh owner faiz.`
+          : `☑️ ${meta.label} kamu (#${updated.id}) sudah <b>DONE / TERATASI</b> oleh owner faiz!`;
+    try {
+      await ctx.telegram.sendMessage(
+        updated.user_id,
+        `${userStatusNote}\n\n📝 Pesan kamu:\n${escapeHtml(updated.content)}`,
+        { parse_mode: 'HTML' }
+      );
+    } catch (_) {}
+
+    if (isRemoteStoreConfigured()) {
+      await flushDbToRemote().catch(() => {});
+    } else {
+      scheduleRemoteSync();
+    }
+  });
+
+  bot.action(/^pg_reply:(\d+)$/, async (ctx) => {
+    if (!isOwner(ctx)) {
+      return ctx.answerCbQuery('Khusus owner!', { show_alert: true });
+    }
+    const pgId = parseInt(ctx.match[1], 10);
+    const pg = getPengaduan(pgId);
+    if (!pg) {
+      return ctx.answerCbQuery('Data tidak ditemukan.', { show_alert: true });
+    }
+    const meta = getPengaduanMeta(pg.type);
+    setSetting('pengaduan_reply_pending', JSON.stringify({ id: pg.id, ts: Date.now() }));
+    if (isRemoteStoreConfigured()) {
+      await flushDbToRemote().catch(() => {});
+    } else {
+      scheduleRemoteSync();
+    }
+    await ctx.answerCbQuery('Ketik balasan kamu sekarang').catch(() => {});
+    await ctx.reply(
+      `💬 Ketik balasan untuk ${meta.label} <b>#${pg.id}</b> dari <b>${escapeHtml(pg.user_name || 'Pengguna')}</b>:\n` +
+      `<i>"${escapeHtml(pg.content.slice(0, 120))}"</i>\n\n` +
+      `Ketik /cancel untuk membatalkan.`,
+      { parse_mode: 'HTML' }
+    );
+  });
+
   // Group & Channel Add / Admin Promotion: Auto-approve groups immediately and notify Owner Faiz with link (including private)
   bot.on('my_chat_member', async (ctx) => {
     try {
@@ -5382,6 +5601,7 @@ if (bot) {
         'chpost', 'channelbuat', 'addpost', 'addclaim', 'addtime', 'addwaktu', 'data', 'post',
         'mygiveaway', 'cancel', 'manualinfowin', 'catatan', 'menurandom',
         'event', 'eventon', 'eventoff', 'eventbc', 'eventend', 'deleteevent', 'resetevent', 'invite', 'undang', 'ref',
+        'laporan', 'saran', 'reqfitur', 'pengaduan',
         'leaderboarduser', 'leaderboardgc', 'leaderboardgrup', 'leaderboardinvite',
         'leaderboardlimit', 'leaderboardcoin'
       ]);
@@ -5849,6 +6069,11 @@ if (bot) {
         }
 
         if (cmd === 'cancel') {
+          if (isOwner(ctx) && !isGroupChat(ctx) && getSetting('pengaduan_reply_pending', '')) {
+            setSetting('pengaduan_reply_pending', '');
+            if (isRemoteStoreConfigured()) await flushDbToRemote().catch(() => {});
+            return ctx.reply('❌ Balasan pengaduan dibatalkan.');
+          }
           const prevDraft = getGiveawayDraft(ctx.from.id);
           const delTasks = collectGiveawayChatterTasks(ctx, prevDraft, true);
           const cancelMsg = '❌ Giveaway berhasil dibatalkan dan draft dihapus. Ketik /buatgiveaway jika ingin buat lagi.';
@@ -6172,16 +6397,58 @@ if (bot) {
         return ctx.reply(rendered.text, rendered.extra);
       }
 
+      // --- USER FEEDBACK COMMANDS (.laporan, .saran, .reqfitur) ---
+      if (cmd === 'laporan' || cmd === 'saran' || cmd === 'reqfitur') {
+        if (!argsText) {
+          const example =
+            cmd === 'laporan'
+              ? 'Contoh: .laporan botnya ga respon'
+              : cmd === 'saran'
+                ? 'Contoh: .saran banyakin menu bot'
+                : 'Contoh: .reqfitur hd in foto sama game tebak gambar';
+          return ctx.reply(`Tuliskan isi ${cmd === 'reqfitur' ? 'request fitur' : cmd} kamu!\n${example}`);
+        }
+        const pg = createPengaduan(cmd, ctx.from.id, ctx.from, argsText);
+        if (!pg) {
+          return ctx.reply('Gagal mengirim pesan, coba ulangi lagi.');
+        }
+        const meta = getPengaduanMeta(cmd);
+        try {
+          const sentOwner = await ctx.telegram.sendMessage(OWNER_ID, buildPengaduanOwnerText(pg), {
+            parse_mode: 'HTML',
+            ...buildPengaduanOwnerKeyboard(pg)
+          });
+          if (sentOwner && sentOwner.message_id) {
+            setPengaduanOwnerMsgId(pg.id, sentOwner.message_id);
+          }
+        } catch (err) {
+          console.error(`[${formatWib()}] Failed notifying owner about pengaduan #${pg.id}:`, err && err.message ? err.message : err);
+        }
+        if (isRemoteStoreConfigured()) {
+          await flushDbToRemote().catch(() => {});
+        } else {
+          scheduleRemoteSync();
+        }
+        return ctx.reply(meta.ack);
+      }
+
       // --- OWNER COMMANDS ---
 
       if ([
         'broadcastbot', 'broadcastgrup',
         'event', 'eventon', 'eventoff', 'eventbc', 'eventend', 'deleteevent', 'resetevent',
         'leaderboarduser', 'leaderboardgc', 'leaderboardgrup', 'leaderboardinvite',
-        'leaderboardlimit', 'leaderboardcoin', 'pribadibot', 'publicbot', 'delete', 'del'
+        'leaderboardlimit', 'leaderboardcoin', 'pengaduan', 'pribadibot', 'publicbot', 'delete', 'del'
       ].includes(cmd)) {
         if (!isOwner(ctx)) {
           return ctx.reply('Kamu bukan owner!');
+        }
+
+        if (cmd === 'pengaduan') {
+          const filterArg = String(args[0] || '').toLowerCase();
+          const filter = ['laporan', 'saran', 'reqfitur'].includes(filterArg) ? filterArg : 'all';
+          const rendered = renderPengaduanList(filter, 1);
+          return ctx.reply(rendered.text, rendered.extra);
         }
 
         if (cmd === 'resetevent') {
@@ -8277,7 +8544,55 @@ if (bot) {
       return;
     }
 
-    // 4. Non-command text in Private: Check pending Interactive Giveaway Builder input first
+    // 4. Non-command text in Private: Check pending Owner pengaduan reply first
+    if (!isGroupChat(ctx) && isOwner(ctx)) {
+      const pendingRaw = getSetting('pengaduan_reply_pending', '');
+      if (pendingRaw) {
+        let pending = null;
+        try { pending = JSON.parse(pendingRaw); } catch (_) { pending = null; }
+        setSetting('pengaduan_reply_pending', '');
+        if (pending && pending.id && Date.now() - Number(pending.ts || 0) < 30 * 60 * 1000) {
+          const updated = savePengaduanReply(pending.id, rawText);
+          if (updated) {
+            const meta = getPengaduanMeta(updated.type);
+            let delivered = false;
+            try {
+              await ctx.telegram.sendMessage(
+                updated.user_id,
+                `💬 <b>BALASAN DARI OWNER FAIZ</b>\n` +
+                `Terkait ${meta.label} kamu (#${updated.id}):\n\n` +
+                `${escapeHtml(rawText)}`,
+                { parse_mode: 'HTML' }
+              );
+              delivered = true;
+            } catch (_) {}
+            if (updated.owner_msg_id > 0) {
+              try {
+                await ctx.telegram.editMessageText(
+                  OWNER_ID,
+                  updated.owner_msg_id,
+                  undefined,
+                  buildPengaduanOwnerText(updated),
+                  { parse_mode: 'HTML', ...buildPengaduanOwnerKeyboard(updated) }
+                );
+              } catch (_) {}
+            }
+            if (isRemoteStoreConfigured()) {
+              await flushDbToRemote().catch(() => {});
+            } else {
+              scheduleRemoteSync();
+            }
+            return ctx.reply(
+              delivered
+                ? `✅ Balasan berhasil dikirim ke ${updated.user_name || 'user'} (${meta.label} #${updated.id})!`
+                : `⚠️ Balasan tersimpan, tetapi gagal mengirim ke user (${meta.label} #${updated.id}).`
+            );
+          }
+        }
+      }
+    }
+
+    // Check pending Interactive Giveaway Builder input
     if (!isGroupChat(ctx) && typeof applyGiveawayStepInput === 'function') {
       const gwDraft = getGiveawayDraft(ctx.from.id);
       if (gwDraft && gwDraft.pending_step) {

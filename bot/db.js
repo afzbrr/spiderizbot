@@ -269,6 +269,22 @@ function initDb() {
       total_invalid INTEGER DEFAULT 0,
       winner_summary TEXT DEFAULT ''
     );
+
+    CREATE TABLE IF NOT EXISTS pengaduan (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      type TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      user_name TEXT DEFAULT 'Pengguna',
+      username TEXT DEFAULT '',
+      content TEXT NOT NULL,
+      status TEXT DEFAULT 'pending',
+      owner_reply TEXT DEFAULT '',
+      owner_msg_id INTEGER DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_pengaduan_type_status ON pengaduan(type, status);
   `);
 
   const ensureColumn = (table, col, def) => {
@@ -1295,7 +1311,8 @@ function exportDbSnapshot() {
     giveaways: db.prepare('SELECT * FROM giveaways').all(),
     giveaway_participants: db.prepare('SELECT * FROM giveaway_participants').all(),
     event_invites: db.prepare('SELECT * FROM event_invites').all(),
-    event_history: db.prepare('SELECT * FROM event_history').all()
+    event_history: db.prepare('SELECT * FROM event_history').all(),
+    pengaduan: db.prepare('SELECT * FROM pengaduan').all()
   };
 }
 
@@ -1692,6 +1709,34 @@ function importDbSnapshot(snap) {
           total_valid: Number(eh.total_valid ?? 0),
           total_invalid: Number(eh.total_invalid ?? 0),
           winner_summary: eh.winner_summary || ''
+        });
+      }
+    }
+
+    if (Array.isArray(snap.pengaduan)) {
+      const stmt = db.prepare(`
+        INSERT INTO pengaduan (id, type, user_id, user_name, username, content, status, owner_reply, owner_msg_id, created_at, updated_at)
+        VALUES (@id, @type, @user_id, @user_name, @username, @content, @status, @owner_reply, @owner_msg_id, @created_at, @updated_at)
+        ON CONFLICT(id) DO UPDATE SET
+          status = CASE WHEN excluded.updated_at >= pengaduan.updated_at THEN excluded.status ELSE pengaduan.status END,
+          owner_reply = CASE WHEN excluded.updated_at >= pengaduan.updated_at THEN COALESCE(NULLIF(excluded.owner_reply, ''), pengaduan.owner_reply) ELSE pengaduan.owner_reply END,
+          owner_msg_id = CASE WHEN excluded.owner_msg_id > 0 THEN excluded.owner_msg_id ELSE pengaduan.owner_msg_id END,
+          updated_at = MAX(pengaduan.updated_at, excluded.updated_at)
+      `);
+      for (const pg of snap.pengaduan) {
+        if (!pg || !pg.id || !pg.content) continue;
+        stmt.run({
+          id: Number(pg.id),
+          type: String(pg.type || 'laporan'),
+          user_id: String(pg.user_id || ''),
+          user_name: String(pg.user_name || 'Pengguna'),
+          username: String(pg.username || '').replace(/^@+/, '').trim(),
+          content: String(pg.content),
+          status: String(pg.status || 'pending'),
+          owner_reply: String(pg.owner_reply || ''),
+          owner_msg_id: Number(pg.owner_msg_id || 0),
+          created_at: Number(pg.created_at || Date.now()),
+          updated_at: Number(pg.updated_at || Date.now())
         });
       }
     }
@@ -2126,5 +2171,65 @@ module.exports = {
   getUserGiveaways,
   getNextGiveawayNum,
   setGiveawaySeq,
-  getGiveawayLeaderboard
+  getGiveawayLeaderboard,
+  createPengaduan,
+  getPengaduan,
+  listPengaduan,
+  updatePengaduanStatus,
+  savePengaduanReply,
+  setPengaduanOwnerMsgId
 };
+
+function createPengaduan(type, userId, userProfile = {}, content = '') {
+  const cleanType = ['laporan', 'saran', 'reqfitur'].includes(String(type)) ? String(type) : 'laporan';
+  const cleanContent = String(content || '').trim().slice(0, 1500);
+  if (!cleanContent) return null;
+  const uid = normalizeScalarId(userId);
+  const name = (
+    userProfile.name ||
+    [userProfile.first_name, userProfile.last_name].filter(Boolean).join(' ') ||
+    userProfile.username ||
+    'Pengguna'
+  ).trim();
+  const username = String(userProfile.username || userProfile.push_name || '').replace(/^@+/, '').trim();
+  const now = Date.now();
+  const res = db.prepare(`
+    INSERT INTO pengaduan (type, user_id, user_name, username, content, status, owner_reply, owner_msg_id, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, 'pending', '', 0, ?, ?)
+  `).run(cleanType, uid, name, username, cleanContent, now, now);
+  return db.prepare('SELECT * FROM pengaduan WHERE id = ?').get(res.lastInsertRowid);
+}
+
+function getPengaduan(id) {
+  return db.prepare('SELECT * FROM pengaduan WHERE id = ?').get(Number(id)) || null;
+}
+
+function listPengaduan(typeFilter = null, limit = 50) {
+  const lim = Math.max(1, Math.min(200, Number(limit) || 50));
+  if (typeFilter && ['laporan', 'saran', 'reqfitur'].includes(String(typeFilter))) {
+    return db.prepare('SELECT * FROM pengaduan WHERE type = ? ORDER BY id DESC LIMIT ?').all(String(typeFilter), lim);
+  }
+  return db.prepare('SELECT * FROM pengaduan ORDER BY id DESC LIMIT ?').all(lim);
+}
+
+function updatePengaduanStatus(id, status) {
+  const allowed = ['pending', 'approved', 'rejected', 'done'];
+  const nextStatus = allowed.includes(String(status)) ? String(status) : 'pending';
+  const row = getPengaduan(id);
+  if (!row) return null;
+  db.prepare('UPDATE pengaduan SET status = ?, updated_at = ? WHERE id = ?').run(nextStatus, Date.now(), Number(id));
+  return getPengaduan(id);
+}
+
+function savePengaduanReply(id, replyText) {
+  const row = getPengaduan(id);
+  if (!row) return null;
+  const cleanReply = String(replyText || '').trim().slice(0, 1500);
+  if (!cleanReply) return null;
+  db.prepare('UPDATE pengaduan SET owner_reply = ?, updated_at = ? WHERE id = ?').run(cleanReply, Date.now(), Number(id));
+  return getPengaduan(id);
+}
+
+function setPengaduanOwnerMsgId(id, msgId) {
+  db.prepare('UPDATE pengaduan SET owner_msg_id = ? WHERE id = ?').run(Number(msgId || 0), Number(id));
+}
