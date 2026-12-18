@@ -331,6 +331,27 @@ function initDb() {
   db.prepare(`
     UPDATE users SET is_owner = 1, is_bot = 0 WHERE id = ?
   `).run(OWNER_ID);
+
+  // One-time reset so previous events, invites, and custom event text start fresh at 0 events (#1 next)
+  const resetRow = db.prepare("SELECT value FROM settings WHERE key = 'event_reset_v2'").get();
+  if (!resetRow || resetRow.value !== '1') {
+    db.prepare('DELETE FROM event_invites').run();
+    db.prepare('DELETE FROM event_history').run();
+    try {
+      db.prepare("DELETE FROM sqlite_sequence WHERE name = 'event_history'").run();
+    } catch (_) {}
+    const ts = Date.now();
+    const setKv = db.prepare(`
+      INSERT INTO settings (key, value, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+    `);
+    setKv.run('event_active', '0', ts);
+    setKv.run('event_visible', '0', ts);
+    setKv.run('current_event_id', '', ts);
+    setKv.run('event_text', '', ts);
+    setKv.run('event_reset_v2', '1', ts);
+  }
 }
 
 initDb();
@@ -770,8 +791,9 @@ function startNewOrResumeEvent(title = 'Event Undang Teman') {
   const existingActive = db.prepare("SELECT * FROM event_history WHERE status = 'active' ORDER BY id DESC LIMIT 1").get();
   if (existingActive) {
     setSetting('event_active', '1');
+    setSetting('event_visible', '1');
     setSetting('current_event_id', String(existingActive.id));
-    return existingActive;
+    return { ...existingActive, resumed: true };
   }
   const res = db.prepare(`
     INSERT INTO event_history (title, status, started_at, ended_at, total_invited, total_valid, total_invalid, winner_summary)
@@ -779,8 +801,33 @@ function startNewOrResumeEvent(title = 'Event Undang Teman') {
   `).run(String(title || 'Event Undang Teman').slice(0, 120), Date.now());
   const ev = db.prepare('SELECT * FROM event_history WHERE id = ?').get(res.lastInsertRowid);
   setSetting('event_active', '1');
+  setSetting('event_visible', '1');
   setSetting('current_event_id', String(ev.id));
-  return ev;
+  return { ...ev, resumed: false };
+}
+
+function hideEventFromUsers() {
+  setSetting('event_visible', '0');
+  const current = getCurrentEvent();
+  const active = current && current.status === 'active' && getSetting('event_active', '0') === '1';
+  return { ok: true, hasActiveEvent: Boolean(active), event: current || null };
+}
+
+function resetAllEvents() {
+  const tx = db.transaction(() => {
+    db.prepare('DELETE FROM event_invites').run();
+    db.prepare('DELETE FROM event_history').run();
+    try {
+      db.prepare("DELETE FROM sqlite_sequence WHERE name = 'event_history'").run();
+    } catch (_) {}
+    setSetting('event_active', '0');
+    setSetting('event_visible', '0');
+    setSetting('current_event_id', '');
+    setSetting('event_text', '');
+    setSetting('event_reset_v2', '1');
+  });
+  tx();
+  return { ok: true };
 }
 
 function snapshotEventSummary(eventId) {
@@ -800,6 +847,8 @@ function finishCurrentEvent() {
     ? db.prepare('SELECT * FROM event_history WHERE id = ?').get(storedId)
     : db.prepare("SELECT * FROM event_history WHERE status = 'active' ORDER BY id DESC LIMIT 1").get();
   setSetting('event_active', '0');
+  setSetting('event_visible', '0');
+  setSetting('current_event_id', '');
   if (!ev) return { ok: false, stats: { totalInvited: 0, totalValid: 0, totalInvalid: 0, winner: 'Belum ada teman sah' } };
   const snap = snapshotEventSummary(ev.id);
   db.prepare(`
@@ -836,6 +885,7 @@ function deleteCurrentEvent(targetEventId = null) {
   const wasActiveOrCurrent = ev.status === 'active' || storedId === Number(ev.id);
   if (wasActiveOrCurrent) {
     setSetting('event_active', '0');
+    setSetting('event_visible', '0');
     setSetting('current_event_id', '');
   }
 
@@ -1343,6 +1393,11 @@ function importDbSnapshot(snap) {
       }
     }
 
+    const snapHasEventResetV2 = Array.isArray(snap.settings) &&
+      snap.settings.some(s => String(s && s.key) === 'event_reset_v2' && String(s && s.value) === '1');
+    const localHasEventResetV2 = getSetting('event_reset_v2', '0') === '1';
+    const skipPreResetEvents = localHasEventResetV2 && !snapHasEventResetV2;
+
     if (Array.isArray(snap.settings)) {
       const stmt = db.prepare(`
         INSERT INTO settings (key, value, updated_at)
@@ -1362,7 +1417,11 @@ function importDbSnapshot(snap) {
         WHERE excluded.updated_at >= settings.updated_at OR settings.key IN ('giveaway_seq', 'giveaway_seq_v2', 'giveaway_v2_reset_ts')
       `);
       for (const s of snap.settings) {
-        stmt.run({ key: String(s.key), value: String(s.value ?? ''), updated_at: Number(s.updated_at ?? Date.now()) });
+        const k = String(s.key);
+        if (skipPreResetEvents && ['event_active', 'event_visible', 'current_event_id', 'event_text'].includes(k)) {
+          continue;
+        }
+        stmt.run({ key: k, value: String(s.value ?? ''), updated_at: Number(s.updated_at ?? Date.now()) });
       }
     }
 
@@ -1524,7 +1583,7 @@ function importDbSnapshot(snap) {
       }
     }
 
-    if (Array.isArray(snap.event_invites)) {
+    if (!skipPreResetEvents && Array.isArray(snap.event_invites)) {
       const stmt = db.prepare(`
         INSERT INTO event_invites (invited_id, inviter_id, invited_name, invited_username, menu_used, games_played, event_id, blocked_removed, created_at)
         VALUES (@invited_id, @inviter_id, @invited_name, @invited_username, @menu_used, @games_played, @event_id, @blocked_removed, @created_at)
@@ -1571,7 +1630,7 @@ function importDbSnapshot(snap) {
       }
     }
 
-    if (Array.isArray(snap.event_history)) {
+    if (!skipPreResetEvents && Array.isArray(snap.event_history)) {
       const stmt = db.prepare(`
         INSERT INTO event_history (id, title, status, started_at, ended_at, total_invited, total_valid, total_invalid, winner_summary)
         VALUES (@id, @title, @status, @started_at, @ended_at, @total_invited, @total_valid, @total_invalid, @winner_summary)
@@ -1987,6 +2046,8 @@ module.exports = {
   getCurrentEvent,
   getEventHistory,
   startNewOrResumeEvent,
+  hideEventFromUsers,
+  resetAllEvents,
   finishCurrentEvent,
   deleteCurrentEvent,
   getInvitedFriendsByInviter,
