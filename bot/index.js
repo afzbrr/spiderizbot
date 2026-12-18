@@ -288,6 +288,8 @@ const {
   listPengaduan,
   updatePengaduanStatus,
   savePengaduanReply,
+  savePengaduanUserFeedback,
+  resetAllPengaduan,
   setPengaduanOwnerMsgId
 } = require('./db');
 
@@ -3799,6 +3801,7 @@ if (bot) {
       return {
         emoji: '💡',
         label: 'SARAN',
+        lowerLabel: 'saran',
         title: 'Daftar Saran',
         ack: '✅ Pesan terkirim ke owner faiz, terimakasi atas saran anda'
       };
@@ -3807,6 +3810,7 @@ if (bot) {
       return {
         emoji: '✨',
         label: 'REQ FITUR',
+        lowerLabel: 'request fitur',
         title: 'Daftar ReqFitur',
         ack: '✅ Pesan terkirim ke owner faiz, terimakasi atas request fiturnya, fitur akan segera hadir dan silahkan cek menu untuk melihat apakah fitur sudah ada atau belum'
       };
@@ -3814,6 +3818,7 @@ if (bot) {
     return {
       emoji: '🚨',
       label: 'LAPORAN',
+      lowerLabel: 'laporan',
       title: 'Daftar Laporan',
       ack: '✅ Pesan terkirim ke owner faiz, terimakasi atas laporan anda'
     };
@@ -3830,25 +3835,27 @@ if (bot) {
     const meta = getPengaduanMeta(pg.type);
     const uname = pg.username ? ` (@${escapeHtml(String(pg.username).replace(/^@+/, ''))})` : '';
     const replyLine = pg.owner_reply
-      ? `\n\n💬 <b>Balasan Owner:</b>\n${escapeHtml(pg.owner_reply)}`
+      ? `\n\n💬 <b>Pesan Owner:</b>\n${escapeHtml(pg.owner_reply)}`
+      : '';
+    const fbLine = pg.user_feedback
+      ? `\n\n📩 <b>Pesan User:</b>\n${escapeHtml(pg.user_feedback)}`
       : '';
     return (
       `${meta.emoji} <b>${meta.label} BARU #${pg.id}</b>\n\n` +
       `👤 Dari: <b>${escapeHtml(pg.user_name || 'Pengguna')}</b>${uname}\n` +
       `🆔 ID: <code>${escapeHtml(String(pg.user_id))}</code>\n` +
       `📌 Status: <b>${getPengaduanStatusLabel(pg.status)}</b>\n\n` +
-      `📝 <b>Isi Pesan:</b>\n${escapeHtml(pg.content)}${replyLine}`
+      `📝 <b>Isi Pesan:</b>\n${escapeHtml(pg.content)}${replyLine}${fbLine}`
     );
   }
 
   function buildPengaduanOwnerKeyboard(pg) {
     return Markup.inlineKeyboard([
       [
-        Markup.button.callback('💬 Balas', `pg_reply:${pg.id}`),
-        Markup.button.callback('✅ Setujui', `pg_set:${pg.id}:approved`)
+        Markup.button.callback('✅ Setujui', `pg_set:${pg.id}:approved`),
+        Markup.button.callback('❌ Tolak', `pg_set:${pg.id}:rejected`)
       ],
       [
-        Markup.button.callback('❌ Tolak', `pg_set:${pg.id}:rejected`),
         Markup.button.callback('☑️ Done', `pg_set:${pg.id}:done`)
       ]
     ]);
@@ -3856,11 +3863,12 @@ if (bot) {
 
   function formatPengaduanEntry(pg, idx) {
     const uname = pg.username ? ` (@${escapeHtml(String(pg.username).replace(/^@+/, ''))})` : '';
-    const replyLine = pg.owner_reply ? `\n💬 Balasan: ${escapeHtml(pg.owner_reply)}` : '';
+    const replyLine = pg.owner_reply ? `\n💬 Owner: ${escapeHtml(pg.owner_reply)}` : '';
+    const fbLine = pg.user_feedback ? `\n📩 User: ${escapeHtml(pg.user_feedback)}` : '';
     return (
       `<b>${idx}. #${pg.id} — ${escapeHtml(pg.user_name || 'Pengguna')}</b>${uname}\n` +
       `📌 Status: <b>${getPengaduanStatusLabel(pg.status)}</b>\n` +
-      `📝 ${escapeHtml(pg.content)}${replyLine}`
+      `📝 ${escapeHtml(pg.content)}${replyLine}${fbLine}`
     );
   }
 
@@ -3940,19 +3948,131 @@ if (bot) {
     } catch (_) {}
   });
 
+  function getPengaduanUserTag(pg) {
+    if (pg && pg.username) return `@${String(pg.username).replace(/^@+/, '').trim()}`;
+    return pg && pg.user_name ? String(pg.user_name).trim() : 'Pengguna';
+  }
+
+  async function finalizePengaduanDecision(ctx, pgId, nextStatus, ownerMessage = '') {
+    const cleanMsg = String(ownerMessage || '').trim();
+    const isEmptyMsg = !cleanMsg || /^(kosong|-|skip|lewati)$/i.test(cleanMsg);
+    const updatedStatus = updatePengaduanStatus(pgId, nextStatus);
+    if (!updatedStatus) return { ok: false, delivered: false, updated: null };
+    const updated = isEmptyMsg ? updatedStatus : (savePengaduanReply(pgId, cleanMsg) || updatedStatus);
+    const meta = getPengaduanMeta(updated.type);
+
+    if (updated.owner_msg_id > 0) {
+      try {
+        await ctx.telegram.editMessageText(
+          OWNER_ID,
+          updated.owner_msg_id,
+          undefined,
+          buildPengaduanOwnerText(updated),
+          { parse_mode: 'HTML', ...buildPengaduanOwnerKeyboard(updated) }
+        );
+      } catch (_) {}
+    }
+
+    const decisionHeader = nextStatus === 'approved'
+      ? `✅ ${meta.label} kamu (#${updated.id}) telah <b>DISETUJUI</b> oleh owner faiz!`
+      : `❌ ${meta.label} kamu (#${updated.id}) <b>DITOLAK</b> oleh owner faiz.`;
+    const extraMsgBlock = !isEmptyMsg
+      ? `\n\n💬 <b>Pesan dari owner faiz:</b>\n${escapeHtml(cleanMsg)}`
+      : '';
+    let delivered = false;
+    try {
+      await ctx.telegram.sendMessage(
+        updated.user_id,
+        `${decisionHeader}${extraMsgBlock}\n\n📝 Pesan kamu:\n${escapeHtml(updated.content)}`,
+        { parse_mode: 'HTML' }
+      );
+      delivered = true;
+    } catch (_) {}
+
+    if (isRemoteStoreConfigured()) {
+      await flushDbToRemote().catch(() => {});
+    } else {
+      scheduleRemoteSync();
+    }
+    return { ok: true, delivered, updated, hasMsg: !isEmptyMsg };
+  }
+
+  async function notifyOwnerPengaduanDoneByUser(ctx, pg, rawUserMsg) {
+    const meta = getPengaduanMeta(pg.type);
+    const userTag = getPengaduanUserTag(pg);
+    const trimmed = String(rawUserMsg || '').trim();
+    const displayMsg = (!trimmed || /^(kosong|-)$/i.test(trimmed)) ? 'kosong' : trimmed;
+    const updated = savePengaduanUserFeedback(pg.id, displayMsg) || pg;
+
+    if (updated.owner_msg_id > 0) {
+      try {
+        await ctx.telegram.editMessageText(
+          OWNER_ID,
+          updated.owner_msg_id,
+          undefined,
+          buildPengaduanOwnerText(updated),
+          { parse_mode: 'HTML', ...buildPengaduanOwnerKeyboard(updated) }
+        );
+      } catch (_) {}
+    }
+
+    const ownerText =
+      `${meta.lowerLabel} yang sudah done oleh user ${userTag} telah selesai teratasi\n\n` +
+      `pesan dari user ${userTag}:\n` +
+      `${displayMsg}`;
+    try {
+      await ctx.telegram.sendMessage(OWNER_ID, ownerText);
+    } catch (_) {}
+
+    if (isRemoteStoreConfigured()) {
+      await flushDbToRemote().catch(() => {});
+    } else {
+      scheduleRemoteSync();
+    }
+    return updated;
+  }
+
   bot.action(/^pg_set:(\d+):(approved|rejected|done)$/, async (ctx) => {
     if (!isOwner(ctx)) {
       return ctx.answerCbQuery('Khusus owner!', { show_alert: true });
     }
     const pgId = parseInt(ctx.match[1], 10);
     const nextStatus = ctx.match[2];
-    const updated = updatePengaduanStatus(pgId, nextStatus);
+    const pg = getPengaduan(pgId);
+    if (!pg) {
+      return ctx.answerCbQuery('Data tidak ditemukan.', { show_alert: true });
+    }
+    const meta = getPengaduanMeta(pg.type);
+
+    if (nextStatus === 'approved' || nextStatus === 'rejected') {
+      const actionLabel = nextStatus === 'approved' ? 'SETUJUI' : 'TOLAK';
+      setSetting('pengaduan_reply_pending', JSON.stringify({ id: pg.id, action: nextStatus, ts: Date.now() }));
+      if (isRemoteStoreConfigured()) {
+        await flushDbToRemote().catch(() => {});
+      } else {
+        scheduleRemoteSync();
+      }
+      await ctx.answerCbQuery(`Tambahkan pesan untuk ${actionLabel}`).catch(() => {});
+      await ctx.reply(
+        `${nextStatus === 'approved' ? '✅' : '❌'} Kamu memilih <b>${actionLabel}</b> untuk ${meta.label} <b>#${pg.id}</b> dari <b>${escapeHtml(pg.user_name || 'Pengguna')}</b>.\n\n` +
+        `Silahkan ketik pesan tambahan untuk user (jika tidak ada pesan, ketik <code>kosong</code> atau klik tombol di bawah).\n` +
+        `Ketik /cancel untuk membatalkan.`,
+        {
+          parse_mode: 'HTML',
+          ...Markup.inlineKeyboard([
+            [Markup.button.callback('Tanpa Pesan (Kirim Sekarang)', `pg_skip:${pg.id}:${nextStatus}`)]
+          ])
+        }
+      );
+      return;
+    }
+
+    // Done: directly notify user from the bot (NOT framed as "dari owner faiz") with Oke / Abaikan buttons
+    const updated = updatePengaduanStatus(pgId, 'done');
     if (!updated) {
       return ctx.answerCbQuery('Data tidak ditemukan.', { show_alert: true });
     }
-    const meta = getPengaduanMeta(updated.type);
-    const statusLabel = getPengaduanStatusLabel(nextStatus);
-    await ctx.answerCbQuery(`Status diubah: ${statusLabel}`).catch(() => {});
+    await ctx.answerCbQuery('Status diubah: ☑️ Done').catch(() => {});
     try {
       await ctx.editMessageText(buildPengaduanOwnerText(updated), {
         parse_mode: 'HTML',
@@ -3960,17 +4080,20 @@ if (bot) {
       });
     } catch (_) {}
 
-    const userStatusNote =
-      nextStatus === 'approved'
-        ? `✅ ${meta.label} kamu (#${updated.id}) telah <b>DISETUJUI</b> oleh owner faiz!`
-        : nextStatus === 'rejected'
-          ? `❌ ${meta.label} kamu (#${updated.id}) <b>DITOLAK</b> oleh owner faiz.`
-          : `☑️ ${meta.label} kamu (#${updated.id}) sudah <b>DONE / TERATASI</b> oleh owner faiz!`;
     try {
       await ctx.telegram.sendMessage(
         updated.user_id,
-        `${userStatusNote}\n\n📝 Pesan kamu:\n${escapeHtml(updated.content)}`,
-        { parse_mode: 'HTML' }
+        `☑️ ${meta.label} kamu (#${updated.id}) sudah <b>DONE / selesai teratasi</b>!\n\n` +
+        `📝 Pesan kamu:\n${escapeHtml(updated.content)}`,
+        {
+          parse_mode: 'HTML',
+          ...Markup.inlineKeyboard([
+            [
+              Markup.button.callback('Oke', `pg_user_ok:${updated.id}`),
+              Markup.button.callback('Abaikan', `pg_user_ignore:${updated.id}`)
+            ]
+          ])
+        }
       );
     } catch (_) {}
 
@@ -3981,29 +4104,66 @@ if (bot) {
     }
   });
 
-  bot.action(/^pg_reply:(\d+)$/, async (ctx) => {
+  bot.action(/^pg_skip:(\d+):(approved|rejected)$/, async (ctx) => {
     if (!isOwner(ctx)) {
       return ctx.answerCbQuery('Khusus owner!', { show_alert: true });
     }
     const pgId = parseInt(ctx.match[1], 10);
+    const nextStatus = ctx.match[2];
+    setSetting('pengaduan_reply_pending', '');
+    try {
+      await ctx.editMessageReplyMarkup({ inline_keyboard: [] });
+    } catch (_) {}
+    const res = await finalizePengaduanDecision(ctx, pgId, nextStatus, '');
+    await ctx.answerCbQuery(res.ok ? 'Notifikasi terkirim!' : 'Data tidak ditemukan.').catch(() => {});
+    if (!res.ok) return;
+    const meta = getPengaduanMeta(res.updated.type);
+    const label = nextStatus === 'approved' ? 'DISETUJUI' : 'DITOLAK';
+    await ctx.reply(
+      res.delivered
+        ? `✅ ${meta.label} #${res.updated.id} ditandai <b>${label}</b> (tanpa pesan tambahan) dan notif terkirim ke user!`
+        : `⚠️ ${meta.label} #${res.updated.id} ditandai <b>${label}</b>, tetapi gagal mengirim notif ke user.`,
+      { parse_mode: 'HTML' }
+    );
+  });
+
+  bot.action(/^pg_user_ok:(\d+)$/, async (ctx) => {
+    const pgId = parseInt(ctx.match[1], 10);
     const pg = getPengaduan(pgId);
     if (!pg) {
-      return ctx.answerCbQuery('Data tidak ditemukan.', { show_alert: true });
+      return ctx.answerCbQuery('Data sudah tidak tersedia.', { show_alert: true });
     }
-    const meta = getPengaduanMeta(pg.type);
-    setSetting('pengaduan_reply_pending', JSON.stringify({ id: pg.id, ts: Date.now() }));
+    if (String(ctx.from.id) !== String(pg.user_id) && !isOwner(ctx)) {
+      return ctx.answerCbQuery('Tombol ini bukan untuk kamu.', { show_alert: true });
+    }
+    setSetting(`pg_user_fb_pending:${pg.user_id}`, JSON.stringify({ id: pg.id, ts: Date.now() }));
     if (isRemoteStoreConfigured()) {
       await flushDbToRemote().catch(() => {});
     } else {
       scheduleRemoteSync();
     }
-    await ctx.answerCbQuery('Ketik balasan kamu sekarang').catch(() => {});
-    await ctx.reply(
-      `💬 Ketik balasan untuk ${meta.label} <b>#${pg.id}</b> dari <b>${escapeHtml(pg.user_name || 'Pengguna')}</b>:\n` +
-      `<i>"${escapeHtml(pg.content.slice(0, 120))}"</i>\n\n` +
-      `Ketik /cancel untuk membatalkan.`,
-      { parse_mode: 'HTML' }
-    );
+    try {
+      await ctx.editMessageReplyMarkup({ inline_keyboard: [] });
+    } catch (_) {}
+    await ctx.answerCbQuery().catch(() => {});
+    await ctx.reply('Ada pesan yang mau disampaikan ke owner? Silahkan ketik pesan kamu sekarang (jika tidak ada, ketik kosong).');
+  });
+
+  bot.action(/^pg_user_ignore:(\d+)$/, async (ctx) => {
+    const pgId = parseInt(ctx.match[1], 10);
+    const pg = getPengaduan(pgId);
+    if (!pg) {
+      return ctx.answerCbQuery('Data sudah tidak tersedia.', { show_alert: true });
+    }
+    if (String(ctx.from.id) !== String(pg.user_id) && !isOwner(ctx)) {
+      return ctx.answerCbQuery('Tombol ini bukan untuk kamu.', { show_alert: true });
+    }
+    setSetting(`pg_user_fb_pending:${pg.user_id}`, '');
+    try {
+      await ctx.editMessageReplyMarkup({ inline_keyboard: [] });
+    } catch (_) {}
+    await ctx.answerCbQuery('Selesai!').catch(() => {});
+    await notifyOwnerPengaduanDoneByUser(ctx, pg, 'kosong');
   });
 
   // Group & Channel Add / Admin Promotion: Auto-approve groups immediately and notify Owner Faiz with link (including private)
@@ -5601,7 +5761,7 @@ if (bot) {
         'chpost', 'channelbuat', 'addpost', 'addclaim', 'addtime', 'addwaktu', 'data', 'post',
         'mygiveaway', 'cancel', 'manualinfowin', 'catatan', 'menurandom',
         'event', 'eventon', 'eventoff', 'eventbc', 'eventend', 'deleteevent', 'resetevent', 'invite', 'undang', 'ref',
-        'laporan', 'saran', 'reqfitur', 'pengaduan',
+        'laporan', 'saran', 'reqfitur', 'pengaduan', 'resetpengaduan',
         'leaderboarduser', 'leaderboardgc', 'leaderboardgrup', 'leaderboardinvite',
         'leaderboardlimit', 'leaderboardcoin'
       ]);
@@ -6438,10 +6598,20 @@ if (bot) {
         'broadcastbot', 'broadcastgrup',
         'event', 'eventon', 'eventoff', 'eventbc', 'eventend', 'deleteevent', 'resetevent',
         'leaderboarduser', 'leaderboardgc', 'leaderboardgrup', 'leaderboardinvite',
-        'leaderboardlimit', 'leaderboardcoin', 'pengaduan', 'pribadibot', 'publicbot', 'delete', 'del'
+        'leaderboardlimit', 'leaderboardcoin', 'pengaduan', 'resetpengaduan', 'pribadibot', 'publicbot', 'delete', 'del'
       ].includes(cmd)) {
         if (!isOwner(ctx)) {
           return ctx.reply('Kamu bukan owner!');
+        }
+
+        if (cmd === 'resetpengaduan') {
+          const res = resetAllPengaduan();
+          if (isRemoteStoreConfigured()) {
+            await flushDbToRemote().catch(() => {});
+          } else {
+            scheduleRemoteSync();
+          }
+          return ctx.reply(`🗑 Semua data pengaduan (laporan, saran, reqfitur) berhasil direset dari 0! (${res.deleted} data dihapus)`);
         }
 
         if (cmd === 'pengaduan') {
@@ -8544,7 +8714,7 @@ if (bot) {
       return;
     }
 
-    // 4. Non-command text in Private: Check pending Owner pengaduan reply first
+    // 4. Non-command text in Private: Check pending Owner pengaduan decision message first
     if (!isGroupChat(ctx) && isOwner(ctx)) {
       const pendingRaw = getSetting('pengaduan_reply_pending', '');
       if (pendingRaw) {
@@ -8552,41 +8722,36 @@ if (bot) {
         try { pending = JSON.parse(pendingRaw); } catch (_) { pending = null; }
         setSetting('pengaduan_reply_pending', '');
         if (pending && pending.id && Date.now() - Number(pending.ts || 0) < 30 * 60 * 1000) {
-          const updated = savePengaduanReply(pending.id, rawText);
-          if (updated) {
-            const meta = getPengaduanMeta(updated.type);
-            let delivered = false;
-            try {
-              await ctx.telegram.sendMessage(
-                updated.user_id,
-                `💬 <b>BALASAN DARI OWNER FAIZ</b>\n` +
-                `Terkait ${meta.label} kamu (#${updated.id}):\n\n` +
-                `${escapeHtml(rawText)}`,
-                { parse_mode: 'HTML' }
-              );
-              delivered = true;
-            } catch (_) {}
-            if (updated.owner_msg_id > 0) {
-              try {
-                await ctx.telegram.editMessageText(
-                  OWNER_ID,
-                  updated.owner_msg_id,
-                  undefined,
-                  buildPengaduanOwnerText(updated),
-                  { parse_mode: 'HTML', ...buildPengaduanOwnerKeyboard(updated) }
-                );
-              } catch (_) {}
-            }
-            if (isRemoteStoreConfigured()) {
-              await flushDbToRemote().catch(() => {});
-            } else {
-              scheduleRemoteSync();
-            }
+          const actionStatus = pending.action === 'rejected' ? 'rejected' : 'approved';
+          const res = await finalizePengaduanDecision(ctx, pending.id, actionStatus, rawText);
+          if (res.ok) {
+            const meta = getPengaduanMeta(res.updated.type);
+            const label = actionStatus === 'approved' ? 'DISETUJUI' : 'DITOLAK';
+            const msgNote = res.hasMsg ? ' beserta pesanmu' : ' (tanpa pesan tambahan)';
             return ctx.reply(
-              delivered
-                ? `✅ Balasan berhasil dikirim ke ${updated.user_name || 'user'} (${meta.label} #${updated.id})!`
-                : `⚠️ Balasan tersimpan, tetapi gagal mengirim ke user (${meta.label} #${updated.id}).`
+              res.delivered
+                ? `✅ ${meta.label} #${res.updated.id} ditandai <b>${label}</b>${msgNote} dan notif terkirim ke user!`
+                : `⚠️ ${meta.label} #${res.updated.id} ditandai <b>${label}</b>, tetapi gagal mengirim notif ke user.`,
+              { parse_mode: 'HTML' }
             );
+          }
+        }
+      }
+    }
+
+    // Check pending User feedback message after clicking "Oke" on a DONE notification
+    if (!isGroupChat(ctx)) {
+      const userFbKey = `pg_user_fb_pending:${ctx.from.id}`;
+      const userFbRaw = getSetting(userFbKey, '');
+      if (userFbRaw) {
+        let fbPending = null;
+        try { fbPending = JSON.parse(userFbRaw); } catch (_) { fbPending = null; }
+        setSetting(userFbKey, '');
+        if (fbPending && fbPending.id && Date.now() - Number(fbPending.ts || 0) < 24 * 60 * 60 * 1000) {
+          const pg = getPengaduan(fbPending.id);
+          if (pg && String(pg.user_id) === String(ctx.from.id)) {
+            await notifyOwnerPengaduanDoneByUser(ctx, pg, rawText);
+            return ctx.reply('✅ Terimakasi! Pesan kamu sudah disampaikan ke owner.');
           }
         }
       }

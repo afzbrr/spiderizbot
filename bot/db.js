@@ -279,6 +279,7 @@ function initDb() {
       content TEXT NOT NULL,
       status TEXT DEFAULT 'pending',
       owner_reply TEXT DEFAULT '',
+      user_feedback TEXT DEFAULT '',
       owner_msg_id INTEGER DEFAULT 0,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
@@ -318,6 +319,7 @@ function initDb() {
   ensureColumn('giveaway_drafts', 'builder_chat_id', "TEXT DEFAULT ''");
   ensureColumn('giveaway_drafts', 'builder_msg_id', 'INTEGER DEFAULT 0');
   ensureColumn('giveaway_drafts', 'prompt_msg_id', 'INTEGER DEFAULT 0');
+  ensureColumn('pengaduan', 'user_feedback', "TEXT DEFAULT ''");
   ensureColumn('giveaways', 'post_channel', "TEXT DEFAULT ''");
   ensureColumn('giveaways', 'mirror_chat_id', "TEXT DEFAULT ''");
   ensureColumn('giveaways', 'mirror_message_id', 'INTEGER DEFAULT 0');
@@ -1715,11 +1717,12 @@ function importDbSnapshot(snap) {
 
     if (Array.isArray(snap.pengaduan)) {
       const stmt = db.prepare(`
-        INSERT INTO pengaduan (id, type, user_id, user_name, username, content, status, owner_reply, owner_msg_id, created_at, updated_at)
-        VALUES (@id, @type, @user_id, @user_name, @username, @content, @status, @owner_reply, @owner_msg_id, @created_at, @updated_at)
+        INSERT INTO pengaduan (id, type, user_id, user_name, username, content, status, owner_reply, user_feedback, owner_msg_id, created_at, updated_at)
+        VALUES (@id, @type, @user_id, @user_name, @username, @content, @status, @owner_reply, @user_feedback, @owner_msg_id, @created_at, @updated_at)
         ON CONFLICT(id) DO UPDATE SET
           status = CASE WHEN excluded.updated_at >= pengaduan.updated_at THEN excluded.status ELSE pengaduan.status END,
           owner_reply = CASE WHEN excluded.updated_at >= pengaduan.updated_at THEN COALESCE(NULLIF(excluded.owner_reply, ''), pengaduan.owner_reply) ELSE pengaduan.owner_reply END,
+          user_feedback = CASE WHEN excluded.updated_at >= pengaduan.updated_at THEN COALESCE(NULLIF(excluded.user_feedback, ''), pengaduan.user_feedback) ELSE pengaduan.user_feedback END,
           owner_msg_id = CASE WHEN excluded.owner_msg_id > 0 THEN excluded.owner_msg_id ELSE pengaduan.owner_msg_id END,
           updated_at = MAX(pengaduan.updated_at, excluded.updated_at)
       `);
@@ -1734,6 +1737,7 @@ function importDbSnapshot(snap) {
           content: String(pg.content),
           status: String(pg.status || 'pending'),
           owner_reply: String(pg.owner_reply || ''),
+          user_feedback: String(pg.user_feedback || ''),
           owner_msg_id: Number(pg.owner_msg_id || 0),
           created_at: Number(pg.created_at || Date.now()),
           updated_at: Number(pg.updated_at || Date.now())
@@ -2177,6 +2181,8 @@ module.exports = {
   listPengaduan,
   updatePengaduanStatus,
   savePengaduanReply,
+  savePengaduanUserFeedback,
+  resetAllPengaduan,
   setPengaduanOwnerMsgId
 };
 
@@ -2232,4 +2238,26 @@ function savePengaduanReply(id, replyText) {
 
 function setPengaduanOwnerMsgId(id, msgId) {
   db.prepare('UPDATE pengaduan SET owner_msg_id = ? WHERE id = ?').run(Number(msgId || 0), Number(id));
+}
+
+function savePengaduanUserFeedback(id, feedbackText) {
+  const row = getPengaduan(id);
+  if (!row) return null;
+  const cleanFb = String(feedbackText || '').trim().slice(0, 1500) || 'kosong';
+  db.prepare('UPDATE pengaduan SET user_feedback = ?, updated_at = ? WHERE id = ?').run(cleanFb, Date.now(), Number(id));
+  return getPengaduan(id);
+}
+
+function resetAllPengaduan() {
+  const tx = db.transaction(() => {
+    const count = db.prepare('SELECT COUNT(*) AS c FROM pengaduan').get().c;
+    db.prepare('DELETE FROM pengaduan').run();
+    try {
+      db.prepare("DELETE FROM sqlite_sequence WHERE name = 'pengaduan'").run();
+    } catch (_) {}
+    setSetting('pengaduan_reply_pending', '');
+    db.prepare("DELETE FROM settings WHERE key LIKE 'pg_user_fb_pending:%'").run();
+    return count;
+  });
+  return { ok: true, deleted: tx() };
 }
