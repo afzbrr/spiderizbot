@@ -310,6 +310,18 @@ function initDb() {
       claimed_at INTEGER NOT NULL,
       PRIMARY KEY (daget_id, user_id)
     );
+
+    CREATE TABLE IF NOT EXISTS daget_bans (
+      user_id TEXT PRIMARY KEY,
+      user_name TEXT DEFAULT 'Pengguna',
+      username TEXT DEFAULT '',
+      banned_by TEXT DEFAULT '',
+      daget_id INTEGER DEFAULT 0,
+      reason TEXT DEFAULT '',
+      banned_until INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
   `);
 
   const ensureColumn = (table, col, def) => {
@@ -1360,7 +1372,8 @@ function exportDbSnapshot() {
     event_history: db.prepare('SELECT * FROM event_history').all(),
     pengaduan: db.prepare('SELECT * FROM pengaduan').all(),
     daget: db.prepare('SELECT * FROM daget').all(),
-    daget_claims: db.prepare('SELECT * FROM daget_claims').all()
+    daget_claims: db.prepare('SELECT * FROM daget_claims').all(),
+    daget_bans: db.prepare('SELECT * FROM daget_bans').all()
   };
 }
 
@@ -1838,6 +1851,37 @@ function importDbSnapshot(snap) {
         });
       }
     }
+
+    if (Array.isArray(snap.daget_bans)) {
+      const stmt = db.prepare(`
+        INSERT INTO daget_bans (user_id, user_name, username, banned_by, daget_id, reason, banned_until, created_at, updated_at)
+        VALUES (@user_id, @user_name, @username, @banned_by, @daget_id, @reason, @banned_until, @created_at, @updated_at)
+        ON CONFLICT(user_id) DO UPDATE SET
+          user_name = excluded.user_name,
+          username = excluded.username,
+          banned_by = excluded.banned_by,
+          daget_id = excluded.daget_id,
+          reason = excluded.reason,
+          banned_until = excluded.banned_until,
+          created_at = excluded.created_at,
+          updated_at = excluded.updated_at
+        WHERE excluded.updated_at >= daget_bans.updated_at
+      `);
+      for (const b of snap.daget_bans) {
+        if (!b || !b.user_id) continue;
+        stmt.run({
+          user_id: String(b.user_id),
+          user_name: String(b.user_name || 'Pengguna'),
+          username: String(b.username || '').replace(/^@+/, '').trim(),
+          banned_by: String(b.banned_by || ''),
+          daget_id: Number(b.daget_id || 0),
+          reason: String(b.reason || ''),
+          banned_until: Number(b.banned_until || 0),
+          created_at: Number(b.created_at || Date.now()),
+          updated_at: Number(b.updated_at || b.created_at || Date.now())
+        });
+      }
+    }
   });
   tx();
   return true;
@@ -2284,7 +2328,12 @@ module.exports = {
   claimDagetAtomically,
   setDagetClaimMessage,
   markDagetClaimOpened,
-  resetAllDaget
+  resetAllDaget,
+  banDagetUser,
+  unbanDagetUser,
+  getActiveDagetBan,
+  listActiveDagetBans,
+  findDagetUserByInput
 };
 
 function createPengaduan(type, userId, userProfile = {}, content = '') {
@@ -2480,4 +2529,103 @@ function resetAllDaget() {
     return count;
   });
   return { ok: true, deleted: tx() };
+}
+
+const DAGET_BAN_DURATION_MS = 3 * 24 * 60 * 60 * 1000;
+
+function banDagetUser(userId, userProfile = {}, opts = {}) {
+  const uid = normalizeScalarId(userId);
+  if (!uid) return null;
+  const now = Date.now();
+  const durationMs = Number(opts.durationMs || DAGET_BAN_DURATION_MS);
+  const bannedUntil = now + durationMs;
+  const existingUser = db.prepare('SELECT * FROM users WHERE id = ?').get(uid) || {};
+  const existingClaim = db.prepare('SELECT user_name, username FROM daget_claims WHERE user_id = ? ORDER BY claimed_at DESC LIMIT 1').get(uid) || {};
+  const name = (
+    userProfile.name ||
+    userProfile.user_name ||
+    [userProfile.first_name, userProfile.last_name].filter(Boolean).join(' ') ||
+    existingClaim.user_name ||
+    existingUser.name ||
+    userProfile.username ||
+    'Pengguna'
+  ).trim();
+  const username = String(
+    userProfile.username ||
+    userProfile.push_name ||
+    existingClaim.username ||
+    existingUser.push_name ||
+    ''
+  ).replace(/^@+/, '').trim();
+  const bannedBy = normalizeScalarId(opts.bannedBy || '');
+  const dagetId = Number(opts.dagetId || 0);
+  const reason = String(opts.reason || '').trim().slice(0, 500);
+
+  db.prepare(`
+    INSERT INTO daget_bans (user_id, user_name, username, banned_by, daget_id, reason, banned_until, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(user_id) DO UPDATE SET
+      user_name = excluded.user_name,
+      username = excluded.username,
+      banned_by = excluded.banned_by,
+      daget_id = excluded.daget_id,
+      reason = excluded.reason,
+      banned_until = excluded.banned_until,
+      created_at = excluded.created_at,
+      updated_at = excluded.updated_at
+  `).run(uid, name, username, bannedBy, dagetId, reason, bannedUntil, now, now);
+  return db.prepare('SELECT * FROM daget_bans WHERE user_id = ?').get(uid);
+}
+
+function unbanDagetUser(userId) {
+  const uid = normalizeScalarId(userId);
+  if (!uid) return { ok: false, existed: false, ban: null };
+  const existing = db.prepare('SELECT * FROM daget_bans WHERE user_id = ?').get(uid) || null;
+  if (!existing) {
+    return { ok: true, existed: false, ban: null };
+  }
+  const wasActive = Number(existing.banned_until || 0) > Date.now();
+  const now = Date.now();
+  db.prepare('UPDATE daget_bans SET banned_until = 0, updated_at = ? WHERE user_id = ?').run(now, uid);
+  return {
+    ok: true,
+    existed: wasActive,
+    ban: { ...existing, banned_until: 0, updated_at: now }
+  };
+}
+
+function getActiveDagetBan(userId) {
+  const uid = normalizeScalarId(userId);
+  if (!uid) return null;
+  const row = db.prepare('SELECT * FROM daget_bans WHERE user_id = ?').get(uid);
+  if (!row) return null;
+  if (Number(row.banned_until || 0) <= Date.now()) return null;
+  return row;
+}
+
+function listActiveDagetBans() {
+  return db.prepare('SELECT * FROM daget_bans WHERE banned_until > ? ORDER BY banned_until DESC').all(Date.now());
+}
+
+function findDagetUserByInput(rawInput) {
+  const clean = String(rawInput || '').trim();
+  if (!clean) return null;
+  if (/^\d+$/.test(clean)) {
+    const u = db.prepare('SELECT id, name, push_name FROM users WHERE id = ?').get(clean);
+    if (u) return { user_id: String(u.id), name: u.name || 'Pengguna', username: String(u.push_name || '').replace(/^@+/, '') };
+    const c = db.prepare('SELECT user_id, user_name, username FROM daget_claims WHERE user_id = ? ORDER BY claimed_at DESC LIMIT 1').get(clean);
+    if (c) return { user_id: String(c.user_id), name: c.user_name || 'Pengguna', username: String(c.username || '').replace(/^@+/, '') };
+    const b = db.prepare('SELECT user_id, user_name, username FROM daget_bans WHERE user_id = ?').get(clean);
+    if (b) return { user_id: String(b.user_id), name: b.user_name || 'Pengguna', username: String(b.username || '').replace(/^@+/, '') };
+    return { user_id: clean, name: 'Pengguna', username: '' };
+  }
+  const uname = clean.replace(/^@+/, '').toLowerCase();
+  if (!uname) return null;
+  const u = db.prepare('SELECT id, name, push_name FROM users WHERE LOWER(push_name) = ? LIMIT 1').get(uname);
+  if (u) return { user_id: String(u.id), name: u.name || 'Pengguna', username: String(u.push_name || '').replace(/^@+/, '') };
+  const c = db.prepare('SELECT user_id, user_name, username FROM daget_claims WHERE LOWER(username) = ? ORDER BY claimed_at DESC LIMIT 1').get(uname);
+  if (c) return { user_id: String(c.user_id), name: c.user_name || 'Pengguna', username: String(c.username || '').replace(/^@+/, '') };
+  const b = db.prepare('SELECT user_id, user_name, username FROM daget_bans WHERE LOWER(username) = ? LIMIT 1').get(uname);
+  if (b) return { user_id: String(b.user_id), name: b.user_name || 'Pengguna', username: String(b.username || '').replace(/^@+/, '') };
+  return null;
 }

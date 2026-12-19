@@ -210,6 +210,8 @@ const MENU_OWNER = `MENU OWNER
 .leaderboardlimit
 .leaderboardcoin
 .pengaduan
+.bandaget
+.unbandaget
 .tflimit
 .tfcoin
 .delete

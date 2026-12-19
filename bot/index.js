@@ -297,7 +297,12 @@ const {
   claimDagetAtomically,
   setDagetClaimMessage,
   markDagetClaimOpened,
-  resetAllDaget
+  resetAllDaget,
+  banDagetUser,
+  unbanDagetUser,
+  getActiveDagetBan,
+  listActiveDagetBans,
+  findDagetUserByInput
 } = require('./db');
 
 const {
@@ -2748,6 +2753,18 @@ app.get('/api/daget-open', async (req, res) => {
       await hydrateDbFromRemote(true, true).catch(() => {});
     }
 
+    if (String(parsed.userId) !== String(OWNER_ID)) {
+      const activeBan = getActiveDagetBan(parsed.userId);
+      if (activeBan) {
+        return res.status(403).type('html').send(
+          renderDagetStatusHtml(
+            'Akun Di-Banned',
+            `Akun kamu sedang di-banned dari klaim DANA Kaget sampai ${formatWib(new Date(Number(activeBan.banned_until)))}. Hubungi Owner Faiz (@istamina) untuk minta unban.`
+          )
+        );
+      }
+    }
+
     const opened = markDagetClaimOpened(parsed.dagetId, parsed.userId);
     if (!opened.ok) {
       if (opened.reason === 'already_opened') {
@@ -3379,6 +3396,54 @@ if (bot) {
     return `https://t.me/${cleanUname}?start=daget_${String(dagetId)}`;
   }
 
+  function formatDagetBanRemaining(bannedUntil) {
+    const ms = Math.max(0, Number(bannedUntil || 0) - Date.now());
+    const totalHours = Math.ceil(ms / (60 * 60 * 1000));
+    if (totalHours >= 24) {
+      const days = Math.floor(totalHours / 24);
+      const hours = totalHours % 24;
+      return hours > 0 ? `${days} hari ${hours} jam` : `${days} hari`;
+    }
+    const mins = Math.ceil(ms / (60 * 1000));
+    if (mins >= 60) return `${Math.ceil(mins / 60)} jam`;
+    return `${Math.max(1, mins)} menit`;
+  }
+
+  function buildDagetBanUserNotice(ban) {
+    const untilText = formatWib(new Date(Number(ban.banned_until || 0)));
+    const remainingText = formatDagetBanRemaining(ban.banned_until);
+    const reasonLine = ban.reason ? `\n📝 Alasan: ${escapeHtml(ban.reason)}` : '';
+    const text =
+      `🚫 <b>KAMU DI-BANNED DARI DANA KAGET</b>\n\n` +
+      `Akun kamu sementara diblokir dari klaim DANA Kaget selama <b>3 hari</b>.${reasonLine}\n` +
+      `⏳ Berakhir: <b>${escapeHtml(untilText)}</b> (sisa ±${remainingText})\n\n` +
+      `Kalau ingin segera dibuka lebih cepat, silakan minta buka banned ke <b>Owner Faiz (@istamina)</b> lewat tombol <b>Minta Unban</b> di bawah.`;
+    const extra = {
+      parse_mode: 'HTML',
+      link_preview_options: { is_disabled: true },
+      disable_web_page_preview: true,
+      ...Markup.inlineKeyboard([
+        [
+          Markup.button.callback('🙏 Minta Unban', `daget_unban_req_${ban.user_id}`),
+          Markup.button.callback('Abaikan', `daget_unban_ignore_${ban.user_id}`)
+        ]
+      ])
+    };
+    return { text, extra };
+  }
+
+  function buildDagetBanListText() {
+    const bans = listActiveDagetBans();
+    if (bans.length === 0) {
+      return '📋 Saat ini tidak ada user yang sedang di-banned dari DANA Kaget.';
+    }
+    const lines = bans.slice(0, 20).map((b, i) => {
+      const uname = b.username ? ` (@${String(b.username).replace(/^@+/, '')})` : '';
+      return `${i + 1}. <b>${escapeHtml(b.user_name || 'Pengguna')}</b>${escapeHtml(uname)} — <code>${escapeHtml(b.user_id)}</code> (sisa ${formatDagetBanRemaining(b.banned_until)})`;
+    });
+    return `🚫 <b>Daftar Banned DANA Kaget (${bans.length}):</b>\n\n${lines.join('\n')}`;
+  }
+
   async function handleDagetStart(ctx, rawPayload) {
     if (!ctx || !ctx.from || isGroupChat(ctx)) return false;
     if (ctx.state && ctx.state.dagetHandled) return true;
@@ -3393,6 +3458,15 @@ if (bot) {
     }
 
     const noPreviewOpts = { link_preview_options: { is_disabled: true }, disable_web_page_preview: true };
+    if (!isOwner(ctx)) {
+      const activeBan = getActiveDagetBan(ctx.from.id);
+      if (activeBan) {
+        const notice = buildDagetBanUserNotice(activeBan);
+        await ctx.reply(notice.text, notice.extra);
+        return true;
+      }
+    }
+
     const res = claimDagetAtomically(dagetId, ctx.from.id, ctx.from);
     if (!res.ok) {
       if (res.reason === 'already_claimed') {
@@ -3446,12 +3520,18 @@ if (bot) {
       `🆔 ID: <code>${escapeHtml(String(ctx.from.id))}</code>\n` +
       `📊 Slot Terpakai: <b>${res.count}/${dg.max_slots}</b>\n` +
       `${slotNote}`;
+    const creatorOpts = {
+      parse_mode: 'HTML',
+      link_preview_options: { is_disabled: true },
+      disable_web_page_preview: true
+    };
+    if (String(ctx.from.id) !== String(OWNER_ID)) {
+      Object.assign(creatorOpts, Markup.inlineKeyboard([
+        [Markup.button.callback('🚫 BANNED', `daget_ban_${dg.id}_${ctx.from.id}`)]
+      ]));
+    }
     try {
-      await ctx.telegram.sendMessage(dg.creator_id, creatorNotif, {
-        parse_mode: 'HTML',
-        link_preview_options: { is_disabled: true },
-        disable_web_page_preview: true
-      });
+      await ctx.telegram.sendMessage(dg.creator_id, creatorNotif, creatorOpts);
     } catch (err) {
       console.error(`[${formatWib()}] Failed sending daget claim notification to ${dg.creator_id}:`, err && err.message ? err.message : err);
     }
@@ -3463,6 +3543,170 @@ if (bot) {
     }
     return true;
   }
+
+  bot.action(/^daget_ban_(\d+)_(\d+)$/, async (ctx) => {
+    const dagetId = Number(ctx.match[1]);
+    const targetUserId = String(ctx.match[2]);
+    if (isRemoteStoreConfigured()) {
+      await hydrateDbFromRemote(true, true).catch(() => {});
+    }
+    const dg = getDaget(dagetId);
+    if (!isOwner(ctx) && (!dg || String(dg.creator_id) !== String(ctx.from.id))) {
+      return ctx.answerCbQuery('Hanya pembuat DANA Kaget atau owner yang bisa banned user ini!', { show_alert: true });
+    }
+    if (targetUserId === String(OWNER_ID)) {
+      return ctx.answerCbQuery('Owner tidak bisa di-banned!', { show_alert: true });
+    }
+    const ban = banDagetUser(targetUserId, {}, {
+      bannedBy: ctx.from.id,
+      dagetId,
+      reason: `Dilaporkan dari DANA Kaget #${dagetId}`
+    });
+    if (!ban) {
+      return ctx.answerCbQuery('Gagal memproses banned.', { show_alert: true });
+    }
+    await ctx.answerCbQuery('User berhasil di-banned selama 3 hari!', { show_alert: true }).catch(() => {});
+    try {
+      const origText = (ctx.callbackQuery.message && ctx.callbackQuery.message.text) || '';
+      await ctx.editMessageText(
+        `${escapeHtml(origText)}\n\n🚫 <b>User ini sudah di-banned dari DANA Kaget selama 3 hari.</b>`,
+        {
+          parse_mode: 'HTML',
+          link_preview_options: { is_disabled: true },
+          disable_web_page_preview: true,
+          reply_markup: { inline_keyboard: [] }
+        }
+      );
+    } catch (_) {}
+
+    const notice = buildDagetBanUserNotice(ban);
+    try {
+      await ctx.telegram.sendMessage(targetUserId, notice.text, notice.extra);
+    } catch (err) {
+      console.error(`[${formatWib()}] Failed sending daget ban notice to ${targetUserId}:`, err && err.message ? err.message : err);
+    }
+
+    if (isRemoteStoreConfigured()) {
+      await flushDbToRemote().catch(() => {});
+    } else {
+      scheduleRemoteSync();
+    }
+  });
+
+  bot.action(/^daget_unban_ignore_(\d+)$/, async (ctx) => {
+    const targetUserId = String(ctx.match[1]);
+    if (String(ctx.from.id) !== targetUserId && !isOwner(ctx)) {
+      return ctx.answerCbQuery('Tombol ini bukan untuk kamu.', { show_alert: true });
+    }
+    await ctx.answerCbQuery('Pesan diabaikan.').catch(() => {});
+    try {
+      const origText = (ctx.callbackQuery.message && ctx.callbackQuery.message.text) || '';
+      await ctx.editMessageText(
+        `${escapeHtml(origText)}\n\nℹ️ <i>Pesan diabaikan. Masa banned 3 hari tetap berjalan.</i>`,
+        {
+          parse_mode: 'HTML',
+          link_preview_options: { is_disabled: true },
+          disable_web_page_preview: true,
+          reply_markup: { inline_keyboard: [] }
+        }
+      );
+    } catch (_) {}
+  });
+
+  bot.action(/^daget_unban_req_(\d+)$/, async (ctx) => {
+    const targetUserId = String(ctx.match[1]);
+    if (String(ctx.from.id) !== targetUserId) {
+      return ctx.answerCbQuery('Tombol ini hanya untuk akun yang di-banned.', { show_alert: true });
+    }
+    if (isRemoteStoreConfigured()) {
+      await hydrateDbFromRemote(true, true).catch(() => {});
+    }
+    const activeBan = getActiveDagetBan(targetUserId);
+    if (!activeBan) {
+      await ctx.answerCbQuery('Akun kamu sudah tidak di-banned.', { show_alert: true }).catch(() => {});
+      try {
+        await ctx.editMessageReplyMarkup({ inline_keyboard: [] });
+      } catch (_) {}
+      return;
+    }
+    setSetting(`daget_unban_pending:${targetUserId}`, JSON.stringify({ ts: Date.now() }));
+    await ctx.answerCbQuery('Ketik alasan unban kamu sekarang.').catch(() => {});
+    try {
+      await ctx.editMessageReplyMarkup({ inline_keyboard: [] });
+    } catch (_) {}
+    await ctx.reply(
+      '✍️ Silakan ketik <b>alasan kenapa akun kamu harus di-unban</b> dari DANA Kaget:\n\n<i>(Ketik /cancel jika ingin membatalkan)</i>',
+      { parse_mode: 'HTML' }
+    );
+    if (isRemoteStoreConfigured()) {
+      await flushDbToRemote().catch(() => {});
+    } else {
+      scheduleRemoteSync();
+    }
+  });
+
+  bot.action(/^daget_owner_unban_(\d+)$/, async (ctx) => {
+    if (!isOwner(ctx)) {
+      return ctx.answerCbQuery('Hanya Owner Faiz yang bisa melakukan ini!', { show_alert: true });
+    }
+    const targetUserId = String(ctx.match[1]);
+    if (isRemoteStoreConfigured()) {
+      await hydrateDbFromRemote(true, true).catch(() => {});
+    }
+    const res = unbanDagetUser(targetUserId);
+    await ctx.answerCbQuery(res.existed ? 'User berhasil di-unban!' : 'User sudah tidak dalam masa ban.', { show_alert: true }).catch(() => {});
+    try {
+      const origText = (ctx.callbackQuery.message && ctx.callbackQuery.message.text) || '';
+      await ctx.editMessageText(
+        `${escapeHtml(origText)}\n\n✅ <b>USER SUDAH DI-UNBAN OLEH OWNER FAIZ</b>`,
+        {
+          parse_mode: 'HTML',
+          link_preview_options: { is_disabled: true },
+          disable_web_page_preview: true,
+          reply_markup: { inline_keyboard: [] }
+        }
+      );
+    } catch (_) {}
+    try {
+      await ctx.telegram.sendMessage(
+        targetUserId,
+        '✅ <b>Kabar baik!</b> Banned DANA Kaget akun kamu sudah dibuka oleh <b>Owner Faiz (@istamina)</b>. Sekarang kamu bisa klaim DANA Kaget lagi!',
+        { parse_mode: 'HTML' }
+      );
+    } catch (_) {}
+    if (isRemoteStoreConfigured()) {
+      await flushDbToRemote().catch(() => {});
+    } else {
+      scheduleRemoteSync();
+    }
+  });
+
+  bot.action(/^daget_owner_keepban_(\d+)$/, async (ctx) => {
+    if (!isOwner(ctx)) {
+      return ctx.answerCbQuery('Hanya Owner Faiz yang bisa melakukan ini!', { show_alert: true });
+    }
+    const targetUserId = String(ctx.match[1]);
+    await ctx.answerCbQuery('Permohonan unban ditolak, banned tetap aktif.', { show_alert: true }).catch(() => {});
+    try {
+      const origText = (ctx.callbackQuery.message && ctx.callbackQuery.message.text) || '';
+      await ctx.editMessageText(
+        `${escapeHtml(origText)}\n\n🚫 <b>PERMOHONAN DITOLAK — BANNED TETAP AKTIF</b>`,
+        {
+          parse_mode: 'HTML',
+          link_preview_options: { is_disabled: true },
+          disable_web_page_preview: true,
+          reply_markup: { inline_keyboard: [] }
+        }
+      );
+    } catch (_) {}
+    try {
+      await ctx.telegram.sendMessage(
+        targetUserId,
+        '🚫 Permohonan unban DANA Kaget kamu ditolak oleh Owner Faiz. Masa banned 3 hari tetap berjalan sampai selesai.',
+        { parse_mode: 'HTML' }
+      );
+    } catch (_) {}
+  });
 
   bot.start(async (ctx, next) => {
     if (isPrivateBotBlocked(ctx)) {
@@ -6027,7 +6271,7 @@ if (bot) {
         'chpost', 'channelbuat', 'addpost', 'addclaim', 'addtime', 'addwaktu', 'data', 'post',
         'mygiveaway', 'cancel', 'manualinfowin', 'catatan', 'menurandom',
         'event', 'eventon', 'eventoff', 'eventbc', 'eventend', 'deleteevent', 'resetevent', 'invite', 'undang', 'ref',
-        'laporan', 'saran', 'reqfitur', 'pengaduan', 'resetpengaduan', 'buatdaget', 'resetdaget',
+        'laporan', 'saran', 'reqfitur', 'pengaduan', 'resetpengaduan', 'buatdaget', 'resetdaget', 'bandaget', 'unbandaget',
         'leaderboarduser', 'leaderboardgc', 'leaderboardgrup', 'leaderboardinvite',
         'leaderboardlimit', 'leaderboardcoin'
       ]);
@@ -6506,6 +6750,11 @@ if (bot) {
             if (isRemoteStoreConfigured()) await flushDbToRemote().catch(() => {});
             return ctx.reply('❌ Balasan pengaduan dibatalkan.');
           }
+          if (!isGroupChat(ctx) && getSetting(`daget_unban_pending:${ctx.from.id}`, '')) {
+            setSetting(`daget_unban_pending:${ctx.from.id}`, '');
+            if (isRemoteStoreConfigured()) await flushDbToRemote().catch(() => {});
+            return ctx.reply('❌ Permohonan unban DANA Kaget dibatalkan.');
+          }
           const prevDraft = getGiveawayDraft(ctx.from.id);
           const delTasks = collectGiveawayChatterTasks(ctx, prevDraft, true);
           const cancelMsg = '❌ Giveaway berhasil dibatalkan dan draft dihapus. Ketik /buatgiveaway jika ingin buat lagi.';
@@ -6914,10 +7163,89 @@ if (bot) {
         'broadcastbot', 'broadcastgrup',
         'event', 'eventon', 'eventoff', 'eventbc', 'eventend', 'deleteevent', 'resetevent',
         'leaderboarduser', 'leaderboardgc', 'leaderboardgrup', 'leaderboardinvite',
-        'leaderboardlimit', 'leaderboardcoin', 'pengaduan', 'resetpengaduan', 'resetdaget', 'pribadibot', 'publicbot', 'delete', 'del'
+        'leaderboardlimit', 'leaderboardcoin', 'pengaduan', 'resetpengaduan', 'resetdaget', 'bandaget', 'unbandaget', 'pribadibot', 'publicbot', 'delete', 'del'
       ].includes(cmd)) {
         if (!isOwner(ctx)) {
           return ctx.reply('Kamu bukan owner!');
+        }
+
+        if (cmd === 'bandaget') {
+          const targetArg = String(args[0] || '').trim();
+          const reasonArg = args.slice(1).join(' ').trim();
+          if (!targetArg) {
+            return ctx.reply(
+              `Format: <code>.bandaget &lt;user_id/@username&gt; [alasan]</code>\nContoh: <code>.bandaget @budi nakal spam claim</code>\n\n${buildDagetBanListText()}`,
+              { parse_mode: 'HTML', link_preview_options: { is_disabled: true }, disable_web_page_preview: true }
+            );
+          }
+          const target = findDagetUserByInput(targetArg);
+          if (!target || !target.user_id) {
+            return ctx.reply(`❌ User "${targetArg}" tidak ditemukan. Coba gunakan user ID Telegram.`);
+          }
+          if (String(target.user_id) === String(OWNER_ID)) {
+            return ctx.reply('❌ Owner tidak bisa di-banned!');
+          }
+          const ban = banDagetUser(target.user_id, target, {
+            bannedBy: ctx.from.id,
+            dagetId: 0,
+            reason: reasonArg || 'Di-banned oleh Owner Faiz'
+          });
+          let notified = false;
+          try {
+            const notice = buildDagetBanUserNotice(ban);
+            await ctx.telegram.sendMessage(target.user_id, notice.text, notice.extra);
+            notified = true;
+          } catch (_) {}
+          if (isRemoteStoreConfigured()) {
+            await flushDbToRemote().catch(() => {});
+          } else {
+            scheduleRemoteSync();
+          }
+          const uname = ban.username ? ` (@${String(ban.username).replace(/^@+/, '')})` : '';
+          return ctx.reply(
+            `🚫 <b>${escapeHtml(ban.user_name || 'Pengguna')}</b>${escapeHtml(uname)} (<code>${escapeHtml(ban.user_id)}</code>) berhasil di-banned dari DANA Kaget selama <b>3 hari</b>!\n` +
+            `⏳ Berakhir: <b>${escapeHtml(formatWib(new Date(Number(ban.banned_until))))}</b>\n` +
+            (notified ? '📩 Notif banned sudah dikirim ke user.' : 'ℹ️ Gagal kirim notif ke user (mungkin belum start bot).'),
+            { parse_mode: 'HTML', link_preview_options: { is_disabled: true }, disable_web_page_preview: true }
+          );
+        }
+
+        if (cmd === 'unbandaget') {
+          const targetArg = String(args[0] || '').trim();
+          if (!targetArg) {
+            return ctx.reply(
+              `Format: <code>.unbandaget &lt;user_id/@username&gt;</code>\nContoh: <code>.unbandaget @budi</code>\n\n${buildDagetBanListText()}`,
+              { parse_mode: 'HTML', link_preview_options: { is_disabled: true }, disable_web_page_preview: true }
+            );
+          }
+          const target = findDagetUserByInput(targetArg);
+          if (!target || !target.user_id) {
+            return ctx.reply(`❌ User "${targetArg}" tidak ditemukan. Coba gunakan user ID Telegram.`);
+          }
+          const res = unbanDagetUser(target.user_id);
+          if (!res.existed) {
+            return ctx.reply(`ℹ️ User <code>${escapeHtml(target.user_id)}</code> saat ini tidak sedang di-banned dari DANA Kaget.`, { parse_mode: 'HTML' });
+          }
+          let notified = false;
+          try {
+            await ctx.telegram.sendMessage(
+              target.user_id,
+              '✅ <b>Kabar baik!</b> Banned DANA Kaget akun kamu sudah dibuka oleh <b>Owner Faiz (@istamina)</b>. Sekarang kamu bisa klaim DANA Kaget lagi!',
+              { parse_mode: 'HTML' }
+            );
+            notified = true;
+          } catch (_) {}
+          if (isRemoteStoreConfigured()) {
+            await flushDbToRemote().catch(() => {});
+          } else {
+            scheduleRemoteSync();
+          }
+          const uname = (res.ban && res.ban.username) ? ` (@${String(res.ban.username).replace(/^@+/, '')})` : '';
+          return ctx.reply(
+            `✅ Banned DANA Kaget untuk <b>${escapeHtml((res.ban && res.ban.user_name) || target.name || 'Pengguna')}</b>${escapeHtml(uname)} (<code>${escapeHtml(target.user_id)}</code>) berhasil dibuka!\n` +
+            (notified ? '📩 Notif unban sudah dikirim ke user.' : 'ℹ️ Gagal kirim notif ke user.'),
+            { parse_mode: 'HTML' }
+          );
         }
 
         if (cmd === 'resetdaget') {
@@ -9079,6 +9407,48 @@ if (bot) {
             await notifyOwnerPengaduanDoneByUser(ctx, pg, rawText);
             return ctx.reply('✅ Terimakasi! Pesan kamu sudah disampaikan ke owner.');
           }
+        }
+      }
+
+      const dagetUnbanKey = `daget_unban_pending:${ctx.from.id}`;
+      const dagetUnbanRaw = getSetting(dagetUnbanKey, '');
+      if (dagetUnbanRaw) {
+        let unbanPending = null;
+        try { unbanPending = JSON.parse(dagetUnbanRaw); } catch (_) { unbanPending = null; }
+        setSetting(dagetUnbanKey, '');
+        if (unbanPending && Date.now() - Number(unbanPending.ts || 0) < 24 * 60 * 60 * 1000) {
+          const activeBan = getActiveDagetBan(ctx.from.id);
+          if (!activeBan) {
+            return ctx.reply('ℹ️ Akun kamu sudah tidak dalam masa banned DANA Kaget.');
+          }
+          const uname = ctx.from.username ? ` (@${String(ctx.from.username).replace(/^@+/, '')})` : '';
+          const ownerMsg =
+            `🙏 <b>PERMOHONAN UNBAN DANA KAGET</b>\n\n` +
+            `👤 User: <b>${escapeHtml(plainTelegramName(ctx.from))}</b>${escapeHtml(uname)}\n` +
+            `🆔 ID: <code>${escapeHtml(String(ctx.from.id))}</code>\n` +
+            `⏳ Sisa ban: <b>${formatDagetBanRemaining(activeBan.banned_until)}</b>\n\n` +
+            `💬 <b>Alasan minta unban:</b>\n${escapeHtml(rawText.slice(0, 1000))}`;
+          try {
+            await ctx.telegram.sendMessage(OWNER_ID, ownerMsg, {
+              parse_mode: 'HTML',
+              link_preview_options: { is_disabled: true },
+              disable_web_page_preview: true,
+              ...Markup.inlineKeyboard([
+                [
+                  Markup.button.callback('✅ Unban Sekarang', `daget_owner_unban_${ctx.from.id}`),
+                  Markup.button.callback('🚫 Tetap Banned', `daget_owner_keepban_${ctx.from.id}`)
+                ]
+              ])
+            });
+          } catch (err) {
+            console.error(`[${formatWib()}] Failed sending daget unban appeal to owner:`, err && err.message ? err.message : err);
+          }
+          if (isRemoteStoreConfigured()) {
+            await flushDbToRemote().catch(() => {});
+          } else {
+            scheduleRemoteSync();
+          }
+          return ctx.reply('✅ Permohonan unban kamu beserta alasannya sudah terkirim ke Owner Faiz (@istamina). Silakan tunggu ya!');
         }
       }
     }
