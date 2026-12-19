@@ -303,6 +303,10 @@ function initDb() {
       user_id TEXT NOT NULL,
       user_name TEXT DEFAULT 'Pengguna',
       username TEXT DEFAULT '',
+      claim_slot INTEGER DEFAULT 0,
+      chat_id TEXT DEFAULT '',
+      message_id INTEGER DEFAULT 0,
+      opened_at INTEGER DEFAULT 0,
       claimed_at INTEGER NOT NULL,
       PRIMARY KEY (daget_id, user_id)
     );
@@ -345,6 +349,10 @@ function initDb() {
   ensureColumn('giveaways', 'mirror_message_id', 'INTEGER DEFAULT 0');
   ensureColumn('giveaways', 'finish_message_id', 'INTEGER DEFAULT 0');
   ensureColumn('giveaways', 'catatan', "TEXT DEFAULT ''");
+  ensureColumn('daget_claims', 'claim_slot', 'INTEGER DEFAULT 0');
+  ensureColumn('daget_claims', 'chat_id', "TEXT DEFAULT ''");
+  ensureColumn('daget_claims', 'message_id', 'INTEGER DEFAULT 0');
+  ensureColumn('daget_claims', 'opened_at', 'INTEGER DEFAULT 0');
 
   // Clean up malformed / non-user / bot / channel rows from earlier runs
   db.prepare(`
@@ -1791,8 +1799,8 @@ function importDbSnapshot(snap) {
 
     if (Array.isArray(snap.daget_claims)) {
       const stmt = db.prepare(`
-        INSERT OR IGNORE INTO daget_claims (daget_id, user_id, user_name, username, claimed_at)
-        VALUES (@daget_id, @user_id, @user_name, @username, @claimed_at)
+        INSERT OR IGNORE INTO daget_claims (daget_id, user_id, user_name, username, claim_slot, chat_id, message_id, opened_at, claimed_at)
+        VALUES (@daget_id, @user_id, @user_name, @username, @claim_slot, @chat_id, @message_id, @opened_at, @claimed_at)
       `);
       for (const dc of snap.daget_claims) {
         if (!dc || !dc.daget_id || !dc.user_id) continue;
@@ -1801,6 +1809,10 @@ function importDbSnapshot(snap) {
           user_id: String(dc.user_id),
           user_name: String(dc.user_name || 'Pengguna'),
           username: String(dc.username || '').replace(/^@+/, '').trim(),
+          claim_slot: Number(dc.claim_slot || 0),
+          chat_id: String(dc.chat_id || ''),
+          message_id: Number(dc.message_id || 0),
+          opened_at: Number(dc.opened_at || 0),
           claimed_at: Number(dc.claimed_at || Date.now())
         });
       }
@@ -2248,7 +2260,9 @@ module.exports = {
   createDaget,
   getDaget,
   getDagetClaimCount,
-  claimDagetAtomically
+  claimDagetAtomically,
+  setDagetClaimMessage,
+  markDagetClaimOpened
 };
 
 function createPengaduan(type, userId, userProfile = {}, content = '') {
@@ -2381,12 +2395,12 @@ function claimDagetAtomically(dagetId, userId, userProfile = {}) {
       'Pengguna'
     ).trim();
     const username = String(userProfile.username || userProfile.push_name || '').replace(/^@+/, '').trim();
-    db.prepare(`
-      INSERT INTO daget_claims (daget_id, user_id, user_name, username, claimed_at)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(id, uid, name, username, Date.now());
-
     const newCount = currentCount + 1;
+    db.prepare(`
+      INSERT INTO daget_claims (daget_id, user_id, user_name, username, claim_slot, chat_id, message_id, opened_at, claimed_at)
+      VALUES (?, ?, ?, ?, ?, '', 0, 0, ?)
+    `).run(id, uid, name, username, newCount, Date.now());
+
     const isFull = newCount >= Number(dg.max_slots || 1);
     if (isFull) {
       db.prepare("UPDATE daget SET status = 'finished' WHERE id = ?").run(id);
@@ -2397,6 +2411,36 @@ function claimDagetAtomically(dagetId, userId, userProfile = {}) {
       count: newCount,
       remaining: Math.max(0, Number(dg.max_slots || 1) - newCount),
       isFull
+    };
+  });
+  return tx();
+}
+
+function setDagetClaimMessage(dagetId, userId, chatId, messageId) {
+  db.prepare(`
+    UPDATE daget_claims
+    SET chat_id = ?, message_id = ?
+    WHERE daget_id = ? AND user_id = ?
+  `).run(String(chatId || ''), Number(messageId || 0), Number(dagetId), normalizeScalarId(userId));
+}
+
+function markDagetClaimOpened(dagetId, userId) {
+  const tx = db.transaction(() => {
+    const id = Number(dagetId);
+    const uid = normalizeScalarId(userId);
+    const dg = db.prepare('SELECT * FROM daget WHERE id = ?').get(id);
+    if (!dg) return { ok: false, reason: 'not_found' };
+    const claim = db.prepare('SELECT * FROM daget_claims WHERE daget_id = ? AND user_id = ?').get(id, uid);
+    if (!claim) return { ok: false, reason: 'not_found', daget: dg };
+    if (Number(claim.opened_at || 0) > 0) {
+      return { ok: false, reason: 'already_opened', claim, daget: dg };
+    }
+    const openedAt = Date.now();
+    db.prepare('UPDATE daget_claims SET opened_at = ? WHERE daget_id = ? AND user_id = ?').run(openedAt, id, uid);
+    return {
+      ok: true,
+      claim: { ...claim, opened_at: openedAt },
+      daget: dg
     };
   });
   return tx();
