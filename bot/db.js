@@ -286,6 +286,26 @@ function initDb() {
     );
 
     CREATE INDEX IF NOT EXISTS idx_pengaduan_type_status ON pengaduan(type, status);
+
+    CREATE TABLE IF NOT EXISTS daget (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      creator_id TEXT NOT NULL,
+      creator_name TEXT DEFAULT 'Pengguna',
+      creator_username TEXT DEFAULT '',
+      dana_url TEXT NOT NULL,
+      max_slots INTEGER NOT NULL,
+      status TEXT DEFAULT 'active',
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS daget_claims (
+      daget_id INTEGER NOT NULL,
+      user_id TEXT NOT NULL,
+      user_name TEXT DEFAULT 'Pengguna',
+      username TEXT DEFAULT '',
+      claimed_at INTEGER NOT NULL,
+      PRIMARY KEY (daget_id, user_id)
+    );
   `);
 
   const ensureColumn = (table, col, def) => {
@@ -1314,7 +1334,9 @@ function exportDbSnapshot() {
     giveaway_participants: db.prepare('SELECT * FROM giveaway_participants').all(),
     event_invites: db.prepare('SELECT * FROM event_invites').all(),
     event_history: db.prepare('SELECT * FROM event_history').all(),
-    pengaduan: db.prepare('SELECT * FROM pengaduan').all()
+    pengaduan: db.prepare('SELECT * FROM pengaduan').all(),
+    daget: db.prepare('SELECT * FROM daget').all(),
+    daget_claims: db.prepare('SELECT * FROM daget_claims').all()
   };
 }
 
@@ -1741,6 +1763,45 @@ function importDbSnapshot(snap) {
           owner_msg_id: Number(pg.owner_msg_id || 0),
           created_at: Number(pg.created_at || Date.now()),
           updated_at: Number(pg.updated_at || Date.now())
+        });
+      }
+    }
+
+    if (Array.isArray(snap.daget)) {
+      const stmt = db.prepare(`
+        INSERT INTO daget (id, creator_id, creator_name, creator_username, dana_url, max_slots, status, created_at)
+        VALUES (@id, @creator_id, @creator_name, @creator_username, @dana_url, @max_slots, @status, @created_at)
+        ON CONFLICT(id) DO UPDATE SET
+          status = CASE WHEN daget.status = 'finished' OR excluded.status = 'finished' THEN 'finished' ELSE excluded.status END
+      `);
+      for (const dg of snap.daget) {
+        if (!dg || !dg.id || !dg.dana_url) continue;
+        stmt.run({
+          id: Number(dg.id),
+          creator_id: String(dg.creator_id || ''),
+          creator_name: String(dg.creator_name || 'Pengguna'),
+          creator_username: String(dg.creator_username || '').replace(/^@+/, '').trim(),
+          dana_url: String(dg.dana_url),
+          max_slots: Math.max(1, Number(dg.max_slots || 1)),
+          status: String(dg.status || 'active'),
+          created_at: Number(dg.created_at || Date.now())
+        });
+      }
+    }
+
+    if (Array.isArray(snap.daget_claims)) {
+      const stmt = db.prepare(`
+        INSERT OR IGNORE INTO daget_claims (daget_id, user_id, user_name, username, claimed_at)
+        VALUES (@daget_id, @user_id, @user_name, @username, @claimed_at)
+      `);
+      for (const dc of snap.daget_claims) {
+        if (!dc || !dc.daget_id || !dc.user_id) continue;
+        stmt.run({
+          daget_id: Number(dc.daget_id),
+          user_id: String(dc.user_id),
+          user_name: String(dc.user_name || 'Pengguna'),
+          username: String(dc.username || '').replace(/^@+/, '').trim(),
+          claimed_at: Number(dc.claimed_at || Date.now())
         });
       }
     }
@@ -2183,7 +2244,11 @@ module.exports = {
   savePengaduanReply,
   savePengaduanUserFeedback,
   resetAllPengaduan,
-  setPengaduanOwnerMsgId
+  setPengaduanOwnerMsgId,
+  createDaget,
+  getDaget,
+  getDagetClaimCount,
+  claimDagetAtomically
 };
 
 function createPengaduan(type, userId, userProfile = {}, content = '') {
@@ -2260,4 +2325,79 @@ function resetAllPengaduan() {
     return count;
   });
   return { ok: true, deleted: tx() };
+}
+
+function createDaget(creatorId, creatorProfile = {}, danaUrl = '', maxSlots = 1) {
+  const cleanUrl = String(danaUrl || '').trim();
+  const slots = Math.max(1, Math.min(500, Math.floor(Number(maxSlots) || 1)));
+  if (!cleanUrl) return null;
+  const uid = normalizeScalarId(creatorId);
+  const name = (
+    creatorProfile.name ||
+    [creatorProfile.first_name, creatorProfile.last_name].filter(Boolean).join(' ') ||
+    creatorProfile.username ||
+    'Pengguna'
+  ).trim();
+  const username = String(creatorProfile.username || creatorProfile.push_name || '').replace(/^@+/, '').trim();
+  const res = db.prepare(`
+    INSERT INTO daget (creator_id, creator_name, creator_username, dana_url, max_slots, status, created_at)
+    VALUES (?, ?, ?, ?, ?, 'active', ?)
+  `).run(uid, name, username, cleanUrl, slots, Date.now());
+  return db.prepare('SELECT * FROM daget WHERE id = ?').get(res.lastInsertRowid);
+}
+
+function getDaget(id) {
+  return db.prepare('SELECT * FROM daget WHERE id = ?').get(Number(id)) || null;
+}
+
+function getDagetClaimCount(dagetId) {
+  return db.prepare('SELECT COUNT(*) AS c FROM daget_claims WHERE daget_id = ?').get(Number(dagetId)).c;
+}
+
+function claimDagetAtomically(dagetId, userId, userProfile = {}) {
+  const tx = db.transaction(() => {
+    const id = Number(dagetId);
+    const uid = normalizeScalarId(userId);
+    const dg = db.prepare('SELECT * FROM daget WHERE id = ?').get(id);
+    if (!dg) return { ok: false, reason: 'not_found' };
+
+    const existing = db.prepare('SELECT 1 FROM daget_claims WHERE daget_id = ? AND user_id = ?').get(id, uid);
+    if (existing) {
+      return { ok: false, reason: 'already_claimed', daget: dg, count: getDagetClaimCount(id) };
+    }
+
+    const currentCount = getDagetClaimCount(id);
+    if (dg.status === 'finished' || currentCount >= Number(dg.max_slots || 1)) {
+      if (dg.status !== 'finished') {
+        db.prepare("UPDATE daget SET status = 'finished' WHERE id = ?").run(id);
+      }
+      return { ok: false, reason: 'full', daget: dg, count: currentCount };
+    }
+
+    const name = (
+      userProfile.name ||
+      [userProfile.first_name, userProfile.last_name].filter(Boolean).join(' ') ||
+      userProfile.username ||
+      'Pengguna'
+    ).trim();
+    const username = String(userProfile.username || userProfile.push_name || '').replace(/^@+/, '').trim();
+    db.prepare(`
+      INSERT INTO daget_claims (daget_id, user_id, user_name, username, claimed_at)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(id, uid, name, username, Date.now());
+
+    const newCount = currentCount + 1;
+    const isFull = newCount >= Number(dg.max_slots || 1);
+    if (isFull) {
+      db.prepare("UPDATE daget SET status = 'finished' WHERE id = ?").run(id);
+    }
+    return {
+      ok: true,
+      daget: db.prepare('SELECT * FROM daget WHERE id = ?').get(id),
+      count: newCount,
+      remaining: Math.max(0, Number(dg.max_slots || 1) - newCount),
+      isFull
+    };
+  });
+  return tx();
 }

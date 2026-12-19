@@ -174,6 +174,7 @@ const MENU_RANDOM = `MENU RANDOM
 .buylimit
 .buycoin
 /buatgiveaway
+.buatdaget
 .laporan
 .saran
 .reqfitur
@@ -186,6 +187,7 @@ Harga Limit / Coin (QRIS Otomatis):
 Cara pakai:
 • Ketik .buylimit 200 atau .buycoin 500 -> kirim bukti bayar QRIS untuk dicek otomatis!
 • Ketik /buatgiveaway di chat pribadi bot untuk bikin giveaway real-time!
+• Ketik /buatdaget <link daget> <jumlah slot> untuk lindungi link Dana Kaget!
 • Ketik .laporan <pesan>, .saran <pesan>, atau .reqfitur <pesan> untuk kirim langsung ke owner faiz!`;
 
 const MENU_AI = `MENU AI
@@ -201,7 +203,6 @@ const MENU_OWNER = `MENU OWNER
 .eventbc
 .eventend
 .deleteevent
-.resetevent
 .leaderboarduser
 .leaderboardgc
 .leaderboardgrup

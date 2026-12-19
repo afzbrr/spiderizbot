@@ -290,7 +290,11 @@ const {
   savePengaduanReply,
   savePengaduanUserFeedback,
   resetAllPengaduan,
-  setPengaduanOwnerMsgId
+  setPengaduanOwnerMsgId,
+  createDaget,
+  getDaget,
+  getDagetClaimCount,
+  claimDagetAtomically
 } = require('./db');
 
 const {
@@ -3206,6 +3210,91 @@ if (bot) {
     return true;
   }
 
+  function getBotDagetLink(dagetId) {
+    const cleanUname = String((bot && bot.botInfo && bot.botInfo.username) || botUsername || 'spideriz_bot').replace(/^@+/, '').trim() || 'spideriz_bot';
+    return `https://t.me/${cleanUname}?start=daget_${String(dagetId)}`;
+  }
+
+  function isValidDanaUrl(rawUrl) {
+    try {
+      const parsed = new URL(String(rawUrl || '').trim());
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+      const host = parsed.hostname.toLowerCase();
+      return host === 'dana.id' || host.endsWith('.dana.id');
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function handleDagetStart(ctx, rawPayload) {
+    if (!ctx || !ctx.from || isGroupChat(ctx)) return false;
+    if (ctx.state && ctx.state.dagetHandled) return true;
+    const payload = String(rawPayload || '').trim();
+    const match = payload.match(/^daget_(\d+)$/i);
+    if (!match) return false;
+    if (ctx.state) ctx.state.dagetHandled = true;
+
+    const dagetId = parseInt(match[1], 10);
+    if (isRemoteStoreConfigured()) {
+      await hydrateDbFromRemote(true, true).catch(() => {});
+    }
+
+    const res = claimDagetAtomically(dagetId, ctx.from.id, ctx.from);
+    if (!res.ok) {
+      if (res.reason === 'already_claimed') {
+        await ctx.reply('⚠️ Kamu sudah pernah mengklaim Dana Kaget ini! 1 akun hanya bisa claim 1 kali.');
+        return true;
+      }
+      if (res.reason === 'full') {
+        await ctx.reply('😔 Maaf, slot Dana Kaget ini sudah habis!');
+        return true;
+      }
+      await ctx.reply('❌ Link Dana Kaget tidak ditemukan atau sudah tidak berlaku.');
+      return true;
+    }
+
+    const dg = res.daget;
+    const claimText =
+      `🎁 <b>DANA KAGET #${dg.id}</b>\n\n` +
+      `Berhasil diklaim! Slot kamu: <b>${res.count}/${dg.max_slots}</b>\n` +
+      `🔒 <i>Pesan ini dilindungi: tidak bisa disalin, diteruskan, atau di-screenshot.</i>\n\n` +
+      `Klik tombol di bawah untuk langsung membuka amplop di aplikasi DANA:`;
+
+    await ctx.reply(claimText, {
+      parse_mode: 'HTML',
+      protect_content: true,
+      link_preview_options: { is_disabled: true },
+      ...Markup.inlineKeyboard([
+        [Markup.button.url('🎁 Buka Amplop DANA Kaget', dg.dana_url)]
+      ])
+    });
+
+    const claimerUname = ctx.from.username
+      ? ` (@${String(ctx.from.username).replace(/^@+/, '')})`
+      : '';
+    const slotNote = res.isFull
+      ? '🔴 Slot sudah habis!'
+      : `🟢 Sisa slot: ${res.remaining}`;
+    const creatorNotif =
+      `🎁 <b>ADA YANG CLAIM DANA KAGET #${dg.id}!</b>\n\n` +
+      `👤 User: <b>${escapeHtml(plainTelegramName(ctx.from))}</b>${escapeHtml(claimerUname)}\n` +
+      `🆔 ID: <code>${escapeHtml(String(ctx.from.id))}</code>\n` +
+      `📊 Slot Terpakai: <b>${res.count}/${dg.max_slots}</b>\n` +
+      `${slotNote}`;
+    try {
+      await ctx.telegram.sendMessage(dg.creator_id, creatorNotif, { parse_mode: 'HTML' });
+    } catch (err) {
+      console.error(`[${formatWib()}] Failed sending daget claim notification to ${dg.creator_id}:`, err && err.message ? err.message : err);
+    }
+
+    if (isRemoteStoreConfigured()) {
+      await flushDbToRemote().catch(() => {});
+    } else {
+      scheduleRemoteSync();
+    }
+    return true;
+  }
+
   bot.start(async (ctx, next) => {
     if (isPrivateBotBlocked(ctx)) {
       return ctx.reply(PRIVATE_BOT_BLOCKED_TEXT);
@@ -3217,6 +3306,12 @@ if (bot) {
     }
     if (/^gw_\d+$/i.test(payload)) {
       return next();
+    }
+    if (/^daget_\d+$/i.test(payload)) {
+      await handleDagetStart(ctx, payload).catch((err) => {
+        console.error(`[${formatWib()}] bot.start daget error:`, err && err.message ? err.message : err);
+      });
+      return;
     }
     if (/^ref_\d+$/i.test(payload)) {
       await handleReferralStart(ctx, payload).catch((err) => {
@@ -3357,7 +3452,6 @@ if (bot) {
         `• .eventoff — Sembunyikan (owner only)\n` +
         `• .eventend1 — Akhiri event jadi selesai\n` +
         `• .eventbc — Broadcast event\n` +
-        `• .resetevent — Reset semua ke 0\n` +
         `• .event &lt;teks&gt; — Ubah info event`
       : '';
 
@@ -3850,6 +3944,9 @@ if (bot) {
   }
 
   function buildPengaduanOwnerKeyboard(pg) {
+    if (pg && pg.status === 'done') {
+      return { reply_markup: { inline_keyboard: [] } };
+    }
     return Markup.inlineKeyboard([
       [
         Markup.button.callback('✅ Setujui', `pg_set:${pg.id}:approved`),
@@ -5761,7 +5858,7 @@ if (bot) {
         'chpost', 'channelbuat', 'addpost', 'addclaim', 'addtime', 'addwaktu', 'data', 'post',
         'mygiveaway', 'cancel', 'manualinfowin', 'catatan', 'menurandom',
         'event', 'eventon', 'eventoff', 'eventbc', 'eventend', 'deleteevent', 'resetevent', 'invite', 'undang', 'ref',
-        'laporan', 'saran', 'reqfitur', 'pengaduan', 'resetpengaduan',
+        'laporan', 'saran', 'reqfitur', 'pengaduan', 'resetpengaduan', 'buatdaget',
         'leaderboarduser', 'leaderboardgc', 'leaderboardgrup', 'leaderboardinvite',
         'leaderboardlimit', 'leaderboardcoin'
       ]);
@@ -5893,6 +5990,12 @@ if (bot) {
         } else {
           scheduleRemoteSync();
         }
+        return;
+      }
+      if (/^daget_\d+$/i.test(startPayload)) {
+        await handleDagetStart(ctx, startPayload).catch((err) => {
+          console.error(`[${formatWib()}] text start daget error:`, err && err.message ? err.message : err);
+        });
         return;
       }
       if (/^ref_\d+$/i.test(startPayload)) {
@@ -6555,6 +6658,48 @@ if (bot) {
           return ctx.reply('Belum ada teman sah yang masuk ke leaderboard invite event ini.');
         }
         return ctx.reply(rendered.text, rendered.extra);
+      }
+
+      // --- PROTECTED DANA KAGET (/buatdaget <link> <slot>) ---
+      if (cmd === 'buatdaget') {
+        const rawUrl = String(args[0] || '').trim();
+        const rawSlot = String(args[1] || '').trim();
+        if (!rawUrl || !rawSlot) {
+          return ctx.reply(
+            'Format salah!\nGunakan: /buatdaget <link daget> <jumlah slot>\nContoh: /buatdaget https://link.dana.id/kaget?c=xxxx 10'
+          );
+        }
+        if (!isValidDanaUrl(rawUrl)) {
+          return ctx.reply('❌ Link harus berupa link Dana Kaget yang valid (dana.id / link.dana.id).');
+        }
+        const slots = parseInt(rawSlot, 10);
+        if (!/^\d+$/.test(rawSlot) || !Number.isInteger(slots) || slots < 1 || slots > 500) {
+          return ctx.reply('❌ Jumlah slot harus berupa angka bulat antara 1 sampai 500.');
+        }
+
+        // Best-effort remove raw link message so it cannot be copied or forwarded
+        try {
+          await ctx.deleteMessage();
+        } catch (_) {}
+
+        const dg = createDaget(ctx.from.id, ctx.from, rawUrl, slots);
+        if (!dg) {
+          return ctx.reply('Gagal membuat link Dana Kaget terlindungi, coba ulangi lagi.');
+        }
+        if (isRemoteStoreConfigured()) {
+          await flushDbToRemote().catch(() => {});
+        } else {
+          scheduleRemoteSync();
+        }
+        const protectedLink = getBotDagetLink(dg.id);
+        return ctx.reply(
+          `✅ <b>DANA KAGET TERLINDUNGI #${dg.id} BERHASIL DIBUAT!</b>\n\n` +
+          `🔗 <b>Link Bagikan:</b>\n<code>${escapeHtml(protectedLink)}</code>\n` +
+          `👥 Slot Maksimal: <b>${dg.max_slots} orang</b> (1 akun = 1x claim)\n` +
+          `🔒 Link asli DANA disimpan rahasia &amp; pesan klaim memakai proteksi anti-salin/forward/screenshot Telegram.\n\n` +
+          `Kamu akan otomatis dapat notifikasi setiap ada user yang mengklaim!`,
+          { parse_mode: 'HTML', link_preview_options: { is_disabled: true } }
+        );
       }
 
       // --- USER FEEDBACK COMMANDS (.laporan, .saran, .reqfitur) ---
