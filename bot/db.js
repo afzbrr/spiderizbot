@@ -398,6 +398,22 @@ function initDb() {
     setKv.run('event_text', '', ts);
     setKv.run('event_reset_v2', '1', ts);
   }
+
+  // One-time reset so DANA Kaget creation starts fresh from ID #1
+  const dagetResetRow = db.prepare("SELECT value FROM settings WHERE key = 'daget_reset_v1'").get();
+  if (!dagetResetRow || dagetResetRow.value !== '1') {
+    db.prepare('DELETE FROM daget_claims').run();
+    db.prepare('DELETE FROM daget').run();
+    try {
+      db.prepare("DELETE FROM sqlite_sequence WHERE name = 'daget'").run();
+    } catch (_) {}
+    const ts = Date.now();
+    db.prepare(`
+      INSERT INTO settings (key, value, updated_at)
+      VALUES ('daget_reset_v1', '1', ?)
+      ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at
+    `).run(ts);
+  }
 }
 
 initDb();
@@ -1474,6 +1490,11 @@ function importDbSnapshot(snap) {
     const localHasEventResetV2 = getSetting('event_reset_v2', '0') === '1';
     const skipPreResetEvents = localHasEventResetV2 && !snapHasEventResetV2;
 
+    const snapHasDagetResetV1 = Array.isArray(snap.settings) &&
+      snap.settings.some(s => String(s && s.key) === 'daget_reset_v1' && String(s && s.value) === '1');
+    const localHasDagetResetV1 = getSetting('daget_reset_v1', '0') === '1';
+    const skipPreResetDaget = localHasDagetResetV1 && !snapHasDagetResetV1;
+
     if (Array.isArray(snap.settings)) {
       const stmt = db.prepare(`
         INSERT INTO settings (key, value, updated_at)
@@ -1775,7 +1796,7 @@ function importDbSnapshot(snap) {
       }
     }
 
-    if (Array.isArray(snap.daget)) {
+    if (Array.isArray(snap.daget) && !skipPreResetDaget) {
       const stmt = db.prepare(`
         INSERT INTO daget (id, creator_id, creator_name, creator_username, dana_url, max_slots, status, created_at)
         VALUES (@id, @creator_id, @creator_name, @creator_username, @dana_url, @max_slots, @status, @created_at)
@@ -1797,7 +1818,7 @@ function importDbSnapshot(snap) {
       }
     }
 
-    if (Array.isArray(snap.daget_claims)) {
+    if (Array.isArray(snap.daget_claims) && !skipPreResetDaget) {
       const stmt = db.prepare(`
         INSERT OR IGNORE INTO daget_claims (daget_id, user_id, user_name, username, claim_slot, chat_id, message_id, opened_at, claimed_at)
         VALUES (@daget_id, @user_id, @user_name, @username, @claim_slot, @chat_id, @message_id, @opened_at, @claimed_at)
@@ -2262,7 +2283,8 @@ module.exports = {
   getDagetClaimCount,
   claimDagetAtomically,
   setDagetClaimMessage,
-  markDagetClaimOpened
+  markDagetClaimOpened,
+  resetAllDaget
 };
 
 function createPengaduan(type, userId, userProfile = {}, content = '') {
@@ -2444,4 +2466,18 @@ function markDagetClaimOpened(dagetId, userId) {
     };
   });
   return tx();
+}
+
+function resetAllDaget() {
+  const tx = db.transaction(() => {
+    const count = db.prepare('SELECT COUNT(*) AS c FROM daget').get().c;
+    db.prepare('DELETE FROM daget_claims').run();
+    db.prepare('DELETE FROM daget').run();
+    try {
+      db.prepare("DELETE FROM sqlite_sequence WHERE name = 'daget'").run();
+    } catch (_) {}
+    setSetting('daget_reset_v1', '1');
+    return count;
+  });
+  return { ok: true, deleted: tx() };
 }

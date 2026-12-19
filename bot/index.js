@@ -296,7 +296,8 @@ const {
   getDagetClaimCount,
   claimDagetAtomically,
   setDagetClaimMessage,
-  markDagetClaimOpened
+  markDagetClaimOpened,
+  resetAllDaget
 } = require('./db');
 
 const {
@@ -6026,7 +6027,7 @@ if (bot) {
         'chpost', 'channelbuat', 'addpost', 'addclaim', 'addtime', 'addwaktu', 'data', 'post',
         'mygiveaway', 'cancel', 'manualinfowin', 'catatan', 'menurandom',
         'event', 'eventon', 'eventoff', 'eventbc', 'eventend', 'deleteevent', 'resetevent', 'invite', 'undang', 'ref',
-        'laporan', 'saran', 'reqfitur', 'pengaduan', 'resetpengaduan', 'buatdaget',
+        'laporan', 'saran', 'reqfitur', 'pengaduan', 'resetpengaduan', 'buatdaget', 'resetdaget',
         'leaderboarduser', 'leaderboardgc', 'leaderboardgrup', 'leaderboardinvite',
         'leaderboardlimit', 'leaderboardcoin'
       ]);
@@ -6864,7 +6865,7 @@ if (bot) {
         const protectedLink = getBotDagetLink(dg.id);
         return ctx.reply(
           `Aku lagi sebar DANA Kaget nih! Yuk, sikat segera sebelum melayang 💸💸💸\n\n` +
-          `🔗 Link Daget:\n${escapeHtml(protectedLink)}\n\n` +
+          `🔗 Link Daget:\n${escapeHtml(protectedLink)}\n` +
           `👥 Slot Daget: ${dg.max_slots} orang (1 akun = 1x claim)\n` +
           `🔒 Link DAGET asli disimpan rahasia &amp; pesan claim memakai proteksi gabisa salin, gabisa forward dan gabisa screenshot link\n\n` +
           `Kamu akan otomatis dapat notifikasi setiap ada user yang mengklaim!`,
@@ -6913,10 +6914,20 @@ if (bot) {
         'broadcastbot', 'broadcastgrup',
         'event', 'eventon', 'eventoff', 'eventbc', 'eventend', 'deleteevent', 'resetevent',
         'leaderboarduser', 'leaderboardgc', 'leaderboardgrup', 'leaderboardinvite',
-        'leaderboardlimit', 'leaderboardcoin', 'pengaduan', 'resetpengaduan', 'pribadibot', 'publicbot', 'delete', 'del'
+        'leaderboardlimit', 'leaderboardcoin', 'pengaduan', 'resetpengaduan', 'resetdaget', 'pribadibot', 'publicbot', 'delete', 'del'
       ].includes(cmd)) {
         if (!isOwner(ctx)) {
           return ctx.reply('Kamu bukan owner!');
+        }
+
+        if (cmd === 'resetdaget') {
+          const res = resetAllDaget();
+          if (isRemoteStoreConfigured()) {
+            await flushDbToRemote().catch(() => {});
+          } else {
+            scheduleRemoteSync();
+          }
+          return ctx.reply(`🗑 Semua data DANA Kaget berhasil direset dari 0! (${res.deleted} data dihapus, pembuatan berikutnya mulai dari #1)`);
         }
 
         if (cmd === 'resetpengaduan') {
