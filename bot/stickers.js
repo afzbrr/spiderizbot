@@ -675,15 +675,15 @@ async function createStikerTeksIpSticker(rawText) {
   const boldFont = getBoldFont();
   if (!regFont || !boldFont) throw new Error('Font NotoSans tidak ditemukan.');
 
-  // Exact tall portrait phone ratio matching reference (555x1200 -> 0.4625 -> 237x512).
-  // Render at 2x (474x1024) for razor-sharp text/icons, then downsample to 237x512 WebP.
-  const W = 474;
+  // Tall portrait phone ratio matching reference (240x512, even dims for clean lossless WebP).
+  // Render at 2x (480x1024) for crisp anti-aliased text/icons, then downsample with lanczos3.
+  const W = 480;
   const H = 1024;
-  const OUT_W = 237;
+  const OUT_W = 240;
   const OUT_H = 512;
   const timeText = getCurrentWibTimeDot();
 
-  // 1. Blurred dark WhatsApp wallpaper background matching the vertical rhythm of the reference
+  // 1. Blurred dark WhatsApp wallpaper background (full-bleed straight edges, no white corner artifacts)
   const bgSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
     <rect width="${W}" height="${H}" fill="#141316"/>
     <!-- Subtle blurred top header bar & avatar -->
@@ -691,18 +691,18 @@ async function createStikerTeksIpSticker(rawText) {
     <circle cx="116" cy="74" r="30" fill="#3D392E" opacity="0.58"/>
     <rect x="160" y="60" width="130" height="22" rx="11" fill="#2B2A2F" opacity="0.55"/>
     <!-- Subtle blurred outgoing dark-green WhatsApp bubbles on right -->
-    <rect x="260" y="138" width="194" height="108" rx="28" fill="#1F4A36" opacity="0.70"/>
-    <rect x="218" y="348" width="236" height="44" rx="22" fill="#24523C" opacity="0.68"/>
-    <rect x="180" y="746" width="274" height="62" rx="26" fill="#1C4633" opacity="0.66"/>
-    <rect x="305" y="832" width="149" height="48" rx="24" fill="#244E3A" opacity="0.62"/>
+    <rect x="266" y="138" width="194" height="108" rx="28" fill="#1F4A36" opacity="0.72"/>
+    <rect x="224" y="348" width="236" height="44" rx="22" fill="#24523C" opacity="0.70"/>
+    <rect x="186" y="746" width="274" height="62" rx="26" fill="#1C4633" opacity="0.68"/>
+    <rect x="311" y="832" width="149" height="48" rx="24" fill="#244E3A" opacity="0.64"/>
     <!-- Subtle blurred incoming dark-grey bubbles & warm muted tints -->
     <rect x="26" y="256" width="220" height="60" rx="24" fill="#252429" opacity="0.64"/>
     <rect x="24" y="640" width="270" height="84" rx="24" fill="#27252B" opacity="0.52"/>
     <ellipse cx="90" cy="870" rx="135" ry="46" fill="#242328" opacity="0.56"/>
-    <ellipse cx="360" cy="515" rx="110" ry="70" fill="#2A262D" opacity="0.46"/>
-    <ellipse cx="310" cy="185" rx="75" ry="45" fill="#46412E" opacity="0.34"/>
+    <ellipse cx="366" cy="515" rx="110" ry="70" fill="#2A262D" opacity="0.46"/>
+    <ellipse cx="316" cy="185" rx="75" ry="45" fill="#46412E" opacity="0.34"/>
     <!-- Subtle blurred bottom input bar -->
-    <rect x="18" y="948" width="438" height="48" rx="24" fill="#222126" opacity="0.78"/>
+    <rect x="18" y="948" width="444" height="48" rx="24" fill="#222126" opacity="0.78"/>
   </svg>`;
 
   const blurredBg = await sharp(Buffer.from(bgSvg))
@@ -710,21 +710,28 @@ async function createStikerTeksIpSticker(rawText) {
     .png()
     .toBuffer();
 
-  // 2. Minimal dark iOS Status Bar: ONLY Jam (left) + Wi-Fi + Baterai (right)
-  const statusTimePath = buildTextPathSvg(boldFont, timeText, 34, 42, 24, { fill: '#F5F5F7' });
+  // 2. Dark iOS Status Bar: Jam (left) + Garis Jaringan (Signal) + Wi-Fi + Baterai (right)
+  const statusTimePath = buildTextPathSvg(boldFont, timeText, 30, 42, 24.5, { fill: '#FFFFFF' });
   const statusBarSvg = `
     ${statusTimePath}
-    <!-- Wi-Fi icon -->
-    <g fill="none" stroke="#F5F5F7" stroke-width="2.7" stroke-linecap="round">
-      <path d="M 368 29.5 Q 380 19.5 392 29.5"/>
-      <path d="M 372.2 34.4 Q 380 27.6 387.8 34.4"/>
-      <path d="M 376.4 39.2 Q 380 35.8 383.6 39.2"/>
+    <!-- Cellular signal bars (garis jaringan) -->
+    <g fill="#FFFFFF">
+      <rect x="336" y="35" width="4.6" height="9" rx="1.6"/>
+      <rect x="343.6" y="31" width="4.6" height="13" rx="1.6"/>
+      <rect x="351.2" y="26.5" width="4.6" height="17.5" rx="1.6"/>
+      <rect x="358.8" y="22" width="4.6" height="22" rx="1.6"/>
     </g>
-    <circle cx="380" cy="43.2" r="2.2" fill="#F5F5F7"/>
+    <!-- Wi-Fi icon -->
+    <g fill="none" stroke="#FFFFFF" stroke-width="2.8" stroke-linecap="round">
+      <path d="M 375 29 Q 388 18 401 29"/>
+      <path d="M 379.5 34.2 Q 388 26.8 396.5 34.2"/>
+      <path d="M 384 39.2 Q 388 35.6 392 39.2"/>
+    </g>
+    <circle cx="388" cy="43.2" r="2.3" fill="#FFFFFF"/>
     <!-- Battery icon -->
-    <rect x="404" y="25" width="38" height="20" rx="5.2" fill="none" stroke="#F5F5F7" stroke-opacity="0.72" stroke-width="2"/>
-    <rect x="407.6" y="28.6" width="24" height="12.8" rx="2.8" fill="#F5F5F7"/>
-    <path d="M 444.8 31.2 L 444.8 38.8" stroke="#F5F5F7" stroke-opacity="0.72" stroke-width="2.6" stroke-linecap="round"/>
+    <rect x="414" y="24" width="38" height="20" rx="5" fill="none" stroke="#FFFFFF" stroke-opacity="0.82" stroke-width="2.1"/>
+    <rect x="417.6" y="27.6" width="24.5" height="12.8" rx="2.6" fill="#FFFFFF"/>
+    <path d="M 454.8 30.2 L 454.8 37.8" stroke="#FFFFFF" stroke-opacity="0.82" stroke-width="2.8" stroke-linecap="round"/>
   `;
 
   // 3. Emoji reaction pill (6 emojis ONLY, NO + button, matching the new screenshot)
@@ -842,43 +849,41 @@ async function createStikerTeksIpSticker(rawText) {
   const menuFontSize = Math.min(18.5, rowH * 0.41);
   const iconScale = Math.min(0.95, rowH / 46);
 
-  const menuInnerSvgs = [];
+  const menuInnerSvgsFixed = [];
   for (let i = 0; i < menuItems.length; i++) {
     const item = menuItems[i];
     const rowTop = menuY + i * rowH;
     const cy = rowTop + rowH / 2;
 
-    menuInnerSvgs.push(
+    menuInnerSvgsFixed.push(
       buildTextPathSvg(regFont, item.label, menuX + 20, cy + menuFontSize * 0.34, menuFontSize, {
-        fill: item.color
+        fill: item.color === '#FF453A' ? '#FF4F45' : '#FFFFFF'
       })
     );
-    menuInnerSvgs.push(buildIpMenuIconSvg(item.icon, menuX + menuW - 30, cy, item.color, iconScale));
+    menuInnerSvgsFixed.push(
+      buildIpMenuIconSvg(item.icon, menuX + menuW - 30, cy, item.color === '#FF453A' ? '#FF4F45' : '#FFFFFF', iconScale)
+    );
 
     if (i < menuItems.length - 1) {
       const divY = rowTop + rowH;
-      menuInnerSvgs.push(
-        `<line x1="${menuX}" y1="${divY}" x2="${menuX + menuW}" y2="${divY}" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1"/>`
+      menuInnerSvgsFixed.push(
+        `<line x1="${menuX}" y1="${divY}" x2="${menuX + menuW}" y2="${divY}" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1.2"/>`
       );
     }
   }
 
   const menuSvg = `
-    <rect x="${menuX}" y="${menuY + 6}" width="${menuW}" height="${menuH}" rx="18" fill="#000000" opacity="0.38"/>
-    <rect x="${menuX}" y="${menuY}" width="${menuW}" height="${menuH}" rx="18" fill="#242426" fill-opacity="0.96" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="1"/>
-    ${menuInnerSvgs.join('')}
+    <rect x="${menuX}" y="${menuY + 6}" width="${menuW}" height="${menuH}" rx="18" fill="#000000" opacity="0.40"/>
+    <rect x="${menuX}" y="${menuY}" width="${menuW}" height="${menuH}" rx="18" fill="#242426" fill-opacity="0.98" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="1.2"/>
+    ${menuInnerSvgsFixed.join('')}
   `;
 
-  // 6. Subtle iPhone Home Indicator bar at bottom
-  const homeBarSvg = `<rect x="${(W - 166) / 2}" y="${H - 20}" width="166" height="5" rx="2.5" fill="#FFFFFF" opacity="0.78"/>`;
-
+  // Full-bleed straight edges (no rounded mask, no white border, no bottom white home bar)
   const overlaySvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
     ${statusBarSvg}
     ${pillSvg}
     ${bubbleSvg}
     ${menuSvg}
-    ${homeBarSvg}
-    <rect x="0.5" y="0.5" width="${W - 1}" height="${H - 1}" rx="28" fill="none" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="1"/>
   </svg>`;
 
   const composites = [{ input: Buffer.from(overlaySvg), top: 0, left: 0 }];
@@ -895,25 +900,25 @@ async function createStikerTeksIpSticker(rawText) {
 
   const flatCardPng = await sharp(blurredBg)
     .composite(composites)
+    .flatten({ background: '#141316' })
     .png()
     .toBuffer();
 
-  const roundedMask = Buffer.from(
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}"><rect x="0" y="0" width="${W}" height="${H}" rx="28" fill="#FFFFFF"/></svg>`
-  );
-
-  const maskedHiRes = await sharp(flatCardPng)
-    .composite([{ input: roundedMask, blend: 'dest-in' }])
-    .png()
+  // Downscale cleanly with lanczos3 and encode as LOSSLESS WebP so text & icons stay razor-sharp
+  const resized = await sharp(flatCardPng)
+    .resize(OUT_W, OUT_H, { fit: 'fill', kernel: 'lanczos3' })
     .toBuffer();
 
-  // Downscale smoothly to exact tall sticker size 237x512 WebP (< 512 KB)
-  const qualities = [88, 78, 66, 54, 42, 30];
+  const losslessBuf = await sharp(resized)
+    .webp({ lossless: true, effort: 6 })
+    .toBuffer();
+  if (losslessBuf.length < STATIC_HARD_LIMIT_BYTES) return losslessBuf;
+
+  const qualities = [98, 92, 85, 76, 65];
   let outBuf = null;
   for (const q of qualities) {
-    outBuf = await sharp(maskedHiRes)
-      .resize(OUT_W, OUT_H, { fit: 'fill' })
-      .webp({ quality: q, effort: 4 })
+    outBuf = await sharp(resized)
+      .webp({ quality: q, alphaQuality: 100, smartSubsample: false, effort: 6 })
       .toBuffer();
     if (outBuf.length < STATIC_HARD_LIMIT_BYTES) return outBuf;
   }
@@ -1652,7 +1657,7 @@ async function handleStickerCommand(ctx, cmd, argsText) {
       }
       await sendProcessingReply(ctx);
       const buf = await createStikerTeksIpSticker(text);
-      await sendStickerFile(ctx, buf, 'sticker.webp', { exactSquare: false, transparent: true });
+      await sendStickerFile(ctx, buf, 'sticker.webp', { exactSquare: false, transparent: false });
       return true;
     }
 
