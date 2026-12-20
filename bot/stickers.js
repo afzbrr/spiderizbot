@@ -280,18 +280,18 @@ async function encodeStaticWebp512(inputBuffer, options = {}) {
 function buildBratSvg(text, wordOpacities = null) {
   const font = getRegularFont();
   if (!font) throw new Error('Font NotoSans tidak ditemukan.');
-  const padX = 34;
-  const padY = 34;
-  const scaleX = 0.84;
-  const scaleY = 1.08;
+  const padX = 28;
+  const padY = 30;
+  const scaleX = 0.80;
+  const scaleY = 1.07;
   const logicalMaxW = (STICKER_SIZE - padX * 2) / scaleX;
   const logicalMaxH = (STICKER_SIZE - padY * 2) / scaleY;
 
   const layout = fitTextLayout(font, text, logicalMaxW, logicalMaxH, {
     minSize: 22,
-    maxSize: 108,
-    lineHeightRatio: 1.08,
-    letterSpacing: -0.6
+    maxSize: 136,
+    lineHeightRatio: 1.06,
+    letterSpacing: -0.8
   });
 
   const paths = [];
@@ -304,13 +304,13 @@ function buildBratSvg(text, wordOpacities = null) {
       paths.push(
         buildTextPathSvg(font, line, padX / scaleX, baselineY, layout.fontSize, {
           fill: '#000000',
-          letterSpacing: -0.6
+          letterSpacing: -0.8
         })
       );
     } else {
       const words = line.split(' ');
       let cursorX = padX / scaleX;
-      const spaceW = measureTextWidth(font, ' ', layout.fontSize, -0.6);
+      const spaceW = measureTextWidth(font, ' ', layout.fontSize, -0.8);
       for (let wIdx = 0; wIdx < words.length; wIdx++) {
         const w = words[wIdx];
         const op = wordOpacities[wordCounter] !== undefined ? wordOpacities[wordCounter] : 0;
@@ -318,12 +318,12 @@ function buildBratSvg(text, wordOpacities = null) {
           paths.push(
             buildTextPathSvg(font, w, cursorX, baselineY, layout.fontSize, {
               fill: '#000000',
-              letterSpacing: -0.6,
+              letterSpacing: -0.8,
               opacity: op
             })
           );
         }
-        cursorX += measureTextWidth(font, w, layout.fontSize, -0.6) + spaceW;
+        cursorX += measureTextWidth(font, w, layout.fontSize, -0.8) + spaceW;
         wordCounter++;
       }
     }
@@ -341,7 +341,7 @@ async function createBratSticker(rawText) {
   const svg = buildBratSvg(text, null);
   const png = await sharp(Buffer.from(svg))
     .png()
-    .blur(1.15)
+    .blur(1.25)
     .toBuffer();
   return encodeStaticWebp512(png, { transparent: false, exactSquare: true });
 }
@@ -353,15 +353,15 @@ async function createBratVidSticker(rawText) {
 
   // Count wrapped words so opacity indices match buildBratSvg line-splitting
   const font = getRegularFont();
-  const scaleX = 0.84;
-  const scaleY = 1.08;
-  const padX = 34;
-  const padY = 34;
+  const scaleX = 0.80;
+  const scaleY = 1.07;
+  const padX = 28;
+  const padY = 30;
   const layout = fitTextLayout(font, text, (STICKER_SIZE - padX * 2) / scaleX, (STICKER_SIZE - padY * 2) / scaleY, {
     minSize: 22,
-    maxSize: 108,
-    lineHeightRatio: 1.08,
-    letterSpacing: -0.6
+    maxSize: 136,
+    lineHeightRatio: 1.06,
+    letterSpacing: -0.8
   });
   const totalWords = layout.lines.reduce((acc, l) => acc + (l ? l.split(' ').length : 0), 0);
   if (totalWords === 0) throw new Error('Teks kosong.');
@@ -370,7 +370,8 @@ async function createBratVidSticker(rawText) {
   try {
     const fps = 12;
     const totalFrames = 34; // ~2.83s (strictly under Telegram 3.0s video sticker cap)
-    const revealSpanFrames = Math.max(6, Math.min(24, totalWords * 4));
+    // Reserve last ~8 frames (~0.66s) holding the complete phrase before looping
+    const revealSpanFrames = Math.max(6, Math.min(24, totalWords * 6));
     const perWordFrames = revealSpanFrames / totalWords;
 
     const frameSvgs = [];
@@ -378,7 +379,7 @@ async function createBratVidSticker(rawText) {
       const opacities = [];
       for (let w = 0; w < totalWords; w++) {
         const startF = w * perWordFrames;
-        const fadeLen = Math.max(2, Math.min(4, perWordFrames * 1.4));
+        const fadeLen = Math.max(2, Math.min(4, perWordFrames * 0.75));
         if (f < startF) {
           opacities.push(0);
         } else if (f >= startF + fadeLen) {
@@ -395,7 +396,7 @@ async function createBratVidSticker(rawText) {
     for (let f = 0; f < frameSvgs.length; f++) {
       const outPath = path.join(dir, `frame_${String(f).padStart(3, '0')}.png`);
       await sharp(Buffer.from(frameSvgs[f]))
-        .blur(1.1)
+        .blur(1.2)
         .png({ compressionLevel: 6 })
         .toFile(outPath);
     }
@@ -496,22 +497,22 @@ async function createQcSticker(ctx, fromUser, colorKey, rawText) {
     'Pengguna'
   ).trim().slice(0, 32);
 
-  const avatarSize = 66;
-  const marginX = 18;
-  const gap = 14;
+  const avatarSize = 88;
+  const marginX = 14;
+  const gap = 12;
   const bubbleX = marginX + avatarSize + gap;
   const bubbleMaxW = STICKER_SIZE - bubbleX - marginX;
-  const padX = 24;
-  const padTop = 18;
-  const padBot = 20;
-  const nameSize = 23;
+  const padX = 28;
+  const padTop = 22;
+  const padBot = 26;
+  const nameSize = 30;
   const innerMaxW = bubbleMaxW - padX * 2;
-  const maxTextH = 330;
+  const maxTextH = 340;
 
   const textLayout = fitTextLayout(regFont, text, innerMaxW, maxTextH, {
-    minSize: 18,
-    maxSize: 30,
-    lineHeightRatio: 1.28
+    minSize: 20,
+    maxSize: 44,
+    lineHeightRatio: 1.24
   });
 
   // Measure actual bubble width tightly to text/name
@@ -520,16 +521,21 @@ async function createQcSticker(ctx, fromUser, colorKey, rawText) {
   for (const line of textLayout.lines) {
     widestLine = Math.max(widestLine, measureTextWidth(regFont, line, textLayout.fontSize));
   }
-  const bubbleW = Math.min(bubbleMaxW, Math.max(190, Math.ceil(widestLine + padX * 2)));
+  const bubbleW = Math.min(bubbleMaxW, Math.max(220, Math.ceil(widestLine + padX * 2)));
   const bubbleH = Math.min(
-    STICKER_SIZE - 40,
-    Math.ceil(padTop + nameSize * 1.18 + 8 + textLayout.totalHeight + padBot)
+    STICKER_SIZE - 36,
+    Math.ceil(padTop + nameSize * 1.18 + 10 + textLayout.totalHeight + padBot)
   );
   const bubbleY = Math.round((STICKER_SIZE - bubbleH) / 2);
   const avatarY = bubbleY + bubbleH - avatarSize;
 
-  // Tail at bottom-left pointing smoothly toward the avatar
-  const tailPath = `M ${bubbleX + 2} ${bubbleY + bubbleH - 22} L ${bubbleX + 2} ${bubbleY + bubbleH} L ${bubbleX - 13} ${bubbleY + bubbleH - 2} Q ${bubbleX - 2} ${bubbleY + bubbleH - 10} ${bubbleX + 2} ${bubbleY + bubbleH - 22} Z`;
+  // Seamless Telegram-style bottom-left tail fused into the rounded bubble corner
+  const bBottom = bubbleY + bubbleH;
+  const tailPath =
+    `M ${bubbleX + 34} ${bBottom} ` +
+    `L ${bubbleX - 14} ${bBottom} ` +
+    `Q ${bubbleX} ${bBottom - 10} ${bubbleX} ${bBottom - 30} ` +
+    `L ${bubbleX + 34} ${bBottom - 30} Z`;
 
   const nameSvg = buildTextPathSvg(
     boldFont,
@@ -541,7 +547,7 @@ async function createQcSticker(ctx, fromUser, colorKey, rawText) {
   );
 
   const bodySvgs = [];
-  const bodyStartY = bubbleY + padTop + nameSize * 1.18 + 8;
+  const bodyStartY = bubbleY + padTop + nameSize * 1.18 + 10;
   for (let i = 0; i < textLayout.lines.length; i++) {
     const line = textLayout.lines[i];
     if (!line) continue;
@@ -559,7 +565,7 @@ async function createQcSticker(ctx, fromUser, colorKey, rawText) {
 
   const cardSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${STICKER_SIZE}" height="${STICKER_SIZE}" viewBox="0 0 ${STICKER_SIZE} ${STICKER_SIZE}">
     <path d="${tailPath}" fill="${theme.bg}"/>
-    <rect x="${bubbleX}" y="${bubbleY}" width="${bubbleW}" height="${bubbleH}" rx="22" ry="22" fill="${theme.bg}"/>
+    <rect x="${bubbleX}" y="${bubbleY}" width="${bubbleW}" height="${bubbleH}" rx="28" ry="28" fill="${theme.bg}"/>
     ${nameSvg}
     ${bodySvgs.join('')}
   </svg>`;
@@ -715,10 +721,16 @@ async function convertStickerToPhotoPng(ctx, sticker) {
       fs.writeFileSync(inPath, buf);
       await runFfmpeg([
         '-y',
+        '-c:v', 'libvpx-vp9',
         '-i', inPath,
         '-frames:v', '1',
         outPath
-      ]);
+      ]).catch(() => runFfmpeg([
+        '-y',
+        '-i', inPath,
+        '-frames:v', '1',
+        outPath
+      ]));
       return fs.readFileSync(outPath);
     } finally {
       cleanupDir(dir);
@@ -735,14 +747,27 @@ function buildCenteredBoldTextSvg(text, colorHex) {
   const pad = 28;
   const maxW = STICKER_SIZE - pad * 2;
   const maxH = STICKER_SIZE - pad * 2;
-  const layout = fitTextLayout(bold, text, maxW, maxH, {
-    minSize: 22,
-    maxSize: 96,
-    lineHeightRatio: 1.18
-  });
+
+  // Match reference .ttp / .attp look: keep short phrases on one sleek horizontal line when possible
+  let layout = null;
+  if (!text.includes('\n') && text.length <= 22) {
+    for (let size = 66; size >= 34; size -= 2) {
+      if (measureTextWidth(bold, text, size) <= maxW) {
+        const lineHeight = size * 1.2;
+        layout = { fontSize: size, lines: [text], lineHeight, totalHeight: lineHeight };
+        break;
+      }
+    }
+  }
+  if (!layout) {
+    layout = fitTextLayout(bold, text, maxW, maxH, {
+      minSize: 22,
+      maxSize: 64,
+      lineHeightRatio: 1.2
+    });
+  }
 
   const startY = (STICKER_SIZE - layout.totalHeight) / 2;
-  const strokeWidth = Math.max(5, Math.round(layout.fontSize * 0.14));
   const paths = [];
   for (let i = 0; i < layout.lines.length; i++) {
     const line = layout.lines[i];
@@ -752,9 +777,7 @@ function buildCenteredBoldTextSvg(text, colorHex) {
     const baselineY = startY + (i + 0.84) * layout.lineHeight;
     paths.push(
       buildTextPathSvg(bold, line, x, baselineY, layout.fontSize, {
-        fill: colorHex,
-        stroke: '#000000',
-        strokeWidth
+        fill: colorHex
       })
     );
   }
