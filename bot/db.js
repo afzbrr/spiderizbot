@@ -294,6 +294,8 @@ function initDb() {
       creator_username TEXT DEFAULT '',
       dana_url TEXT NOT NULL,
       max_slots INTEGER NOT NULL,
+      required_channel TEXT DEFAULT '',
+      required_channel_label TEXT DEFAULT '',
       status TEXT DEFAULT 'active',
       created_at INTEGER NOT NULL
     );
@@ -365,6 +367,8 @@ function initDb() {
   ensureColumn('daget_claims', 'chat_id', "TEXT DEFAULT ''");
   ensureColumn('daget_claims', 'message_id', 'INTEGER DEFAULT 0');
   ensureColumn('daget_claims', 'opened_at', 'INTEGER DEFAULT 0');
+  ensureColumn('daget', 'required_channel', "TEXT DEFAULT ''");
+  ensureColumn('daget', 'required_channel_label', "TEXT DEFAULT ''");
 
   // Clean up malformed / non-user / bot / channel rows from earlier runs
   db.prepare(`
@@ -1811,10 +1815,12 @@ function importDbSnapshot(snap) {
 
     if (Array.isArray(snap.daget) && !skipPreResetDaget) {
       const stmt = db.prepare(`
-        INSERT INTO daget (id, creator_id, creator_name, creator_username, dana_url, max_slots, status, created_at)
-        VALUES (@id, @creator_id, @creator_name, @creator_username, @dana_url, @max_slots, @status, @created_at)
+        INSERT INTO daget (id, creator_id, creator_name, creator_username, dana_url, max_slots, required_channel, required_channel_label, status, created_at)
+        VALUES (@id, @creator_id, @creator_name, @creator_username, @dana_url, @max_slots, @required_channel, @required_channel_label, @status, @created_at)
         ON CONFLICT(id) DO UPDATE SET
-          status = CASE WHEN daget.status = 'finished' OR excluded.status = 'finished' THEN 'finished' ELSE excluded.status END
+          status = CASE WHEN daget.status = 'finished' OR excluded.status = 'finished' THEN 'finished' ELSE excluded.status END,
+          required_channel = CASE WHEN COALESCE(daget.required_channel, '') = '' THEN excluded.required_channel ELSE daget.required_channel END,
+          required_channel_label = CASE WHEN COALESCE(daget.required_channel_label, '') = '' THEN excluded.required_channel_label ELSE daget.required_channel_label END
       `);
       for (const dg of snap.daget) {
         if (!dg || !dg.id || !dg.dana_url) continue;
@@ -1825,6 +1831,8 @@ function importDbSnapshot(snap) {
           creator_username: String(dg.creator_username || '').replace(/^@+/, '').trim(),
           dana_url: String(dg.dana_url),
           max_slots: Math.max(1, Number(dg.max_slots || 1)),
+          required_channel: String(dg.required_channel || '').trim(),
+          required_channel_label: String(dg.required_channel_label || '').trim(),
           status: String(dg.status || 'active'),
           created_at: Number(dg.created_at || Date.now())
         });
@@ -2325,6 +2333,7 @@ module.exports = {
   createDaget,
   getDaget,
   getDagetClaimCount,
+  hasClaimedDaget,
   claimDagetAtomically,
   setDagetClaimMessage,
   markDagetClaimOpened,
@@ -2412,7 +2421,7 @@ function resetAllPengaduan() {
   return { ok: true, deleted: tx() };
 }
 
-function createDaget(creatorId, creatorProfile = {}, danaUrl = '', maxSlots = 1) {
+function createDaget(creatorId, creatorProfile = {}, danaUrl = '', maxSlots = 1, requiredChannel = '', requiredChannelLabel = '') {
   const cleanUrl = String(danaUrl || '').trim();
   const slots = Math.max(1, Math.min(500, Math.floor(Number(maxSlots) || 1)));
   if (!cleanUrl) return null;
@@ -2424,10 +2433,12 @@ function createDaget(creatorId, creatorProfile = {}, danaUrl = '', maxSlots = 1)
     'Pengguna'
   ).trim();
   const username = String(creatorProfile.username || creatorProfile.push_name || '').replace(/^@+/, '').trim();
+  const cleanChannel = String(requiredChannel || '').trim();
+  const cleanLabel = String(requiredChannelLabel || cleanChannel).trim();
   const res = db.prepare(`
-    INSERT INTO daget (creator_id, creator_name, creator_username, dana_url, max_slots, status, created_at)
-    VALUES (?, ?, ?, ?, ?, 'active', ?)
-  `).run(uid, name, username, cleanUrl, slots, Date.now());
+    INSERT INTO daget (creator_id, creator_name, creator_username, dana_url, max_slots, required_channel, required_channel_label, status, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)
+  `).run(uid, name, username, cleanUrl, slots, cleanChannel, cleanLabel, Date.now());
   return db.prepare('SELECT * FROM daget WHERE id = ?').get(res.lastInsertRowid);
 }
 
@@ -2437,6 +2448,10 @@ function getDaget(id) {
 
 function getDagetClaimCount(dagetId) {
   return db.prepare('SELECT COUNT(*) AS c FROM daget_claims WHERE daget_id = ?').get(Number(dagetId)).c;
+}
+
+function hasClaimedDaget(dagetId, userId) {
+  return Boolean(db.prepare('SELECT 1 FROM daget_claims WHERE daget_id = ? AND user_id = ?').get(Number(dagetId), normalizeScalarId(userId)));
 }
 
 function claimDagetAtomically(dagetId, userId, userProfile = {}) {

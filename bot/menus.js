@@ -175,6 +175,7 @@ const MENU_RANDOM = `MENU RANDOM
 .buycoin
 /buatgiveaway
 .buatdaget
+.buatdagetch
 .laporan
 .saran
 .reqfitur
@@ -188,6 +189,7 @@ Cara pakai:
 • Ketik .buylimit 200 atau .buycoin 500 -> kirim bukti bayar QRIS untuk dicek otomatis!
 • Ketik /buatgiveaway di chat pribadi bot untuk bikin giveaway real-time!
 • Ketik /buatdaget <link daget> <jumlah slot> untuk lindungi link Dana Kaget!
+• Ketik /buatdagetch <link daget> <jumlah slot> <@channel/link> untuk DANA Kaget khusus subs channel!
 • Ketik .laporan <pesan>, .saran <pesan>, atau .reqfitur <pesan> untuk kirim langsung ke owner faiz!`;
 
 const MENU_AI = `MENU AI

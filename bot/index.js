@@ -294,6 +294,7 @@ const {
   createDaget,
   getDaget,
   getDagetClaimCount,
+  hasClaimedDaget,
   claimDagetAtomically,
   setDagetClaimMessage,
   markDagetClaimOpened,
@@ -3444,6 +3445,56 @@ if (bot) {
     return `🚫 <b>Daftar Banned DANA Kaget (${bans.length}):</b>\n\n${lines.join('\n')}`;
   }
 
+  function parseDagetRequiredChannel(rawInput) {
+    const raw = String(rawInput || '').trim();
+    if (!raw) return { ok: false, reason: 'empty' };
+    if (/t\.me\/(\+|joinchat\/)/i.test(raw)) {
+      return { ok: false, reason: 'private_invite' };
+    }
+    let username = '';
+    const urlMatch = raw.match(/^(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me)\/([a-zA-Z0-9_]{4,32})(?:\/|\?|$)/i);
+    if (urlMatch) {
+      username = urlMatch[1];
+    } else if (/^@?[a-zA-Z0-9_]{4,32}$/.test(raw)) {
+      username = raw.replace(/^@+/, '');
+    } else {
+      return { ok: false, reason: 'invalid' };
+    }
+    const lower = username.toLowerCase();
+    if (['joinchat', 'addstickers', 'share', 'proxy', 'socks', 'c', 's', 'iv', 'msg'].includes(lower)) {
+      return { ok: false, reason: 'invalid' };
+    }
+    const chatId = `@${username}`;
+    const url = `https://t.me/${username}`;
+    const display = raw.startsWith('@') ? chatId : (/t\.me\//i.test(raw) ? url : chatId);
+    return { ok: true, chatId, username, url, display };
+  }
+
+  async function checkUserJoinedDagetChannel(telegram, channelChatId, userId) {
+    const uid = Number(userId);
+    if (!channelChatId || !Number.isFinite(uid)) {
+      return { ok: false, reason: 'check_failed' };
+    }
+    try {
+      const member = await telegram.getChatMember(channelChatId, uid);
+      const st = member && member.status;
+      if (['member', 'administrator', 'creator'].includes(st)) {
+        return { ok: true };
+      }
+      if (st === 'restricted' && member.is_member === true) {
+        return { ok: true };
+      }
+      return { ok: false, reason: 'not_member' };
+    } catch (err) {
+      const desc = String((err && (err.description || err.message)) || '').toLowerCase();
+      if (/user not found|member not found|participant_id_invalid|user_not_participant/.test(desc)) {
+        return { ok: false, reason: 'not_member' };
+      }
+      console.error(`[${formatWib()}] Daget channel check failed for ${channelChatId} / ${uid}:`, desc);
+      return { ok: false, reason: 'check_failed' };
+    }
+  }
+
   async function handleDagetStart(ctx, rawPayload) {
     if (!ctx || !ctx.from || isGroupChat(ctx)) return false;
     if (ctx.state && ctx.state.dagetHandled) return true;
@@ -3463,6 +3514,47 @@ if (bot) {
       if (activeBan) {
         const notice = buildDagetBanUserNotice(activeBan);
         await ctx.reply(notice.text, notice.extra);
+        return true;
+      }
+    }
+
+    const dgCheck = getDaget(dagetId);
+    if (!dgCheck) {
+      await ctx.reply('❌ Link Dana Kaget tidak ditemukan atau sudah tidak berlaku.', noPreviewOpts);
+      return true;
+    }
+    if (hasClaimedDaget(dagetId, ctx.from.id)) {
+      await ctx.reply('⚠️ Kamu sudah pernah mengklaim Dana Kaget ini! 1 akun hanya bisa claim 1 kali.', noPreviewOpts);
+      return true;
+    }
+    if (dgCheck.status === 'finished' || getDagetClaimCount(dagetId) >= Number(dgCheck.max_slots || 1)) {
+      await ctx.reply('😔 Maaf, slot Dana Kaget ini sudah habis!', noPreviewOpts);
+      return true;
+    }
+
+    if (dgCheck.required_channel) {
+      const chChatId = String(dgCheck.required_channel).trim();
+      const chLabel = String(dgCheck.required_channel_label || chChatId).trim();
+      const chParsed = parseDagetRequiredChannel(chChatId);
+      const chUrl = chParsed.ok ? chParsed.url : `https://t.me/${chChatId.replace(/^@+/, '')}`;
+      const joined = await checkUserJoinedDagetChannel(ctx.telegram, chChatId, ctx.from.id);
+      if (!joined.ok) {
+        const failText = joined.reason === 'check_failed'
+          ? `⚠️ <b>Gagal memverifikasi status subscribe!</b>\n\n` +
+            `DANA Kaget ini khusus subscriber channel <b>${escapeHtml(chLabel)}</b>.\n` +
+            `Pastikan kamu sudah subscribe channel tersebut dan pembuat DANA Kaget sudah menjadikan bot sebagai admin channel.`
+          : `❌ <b>Gagal claim DANA Kaget!</b>\n\n` +
+            `DANA Kaget ini khusus untuk subscriber channel <b>${escapeHtml(chLabel)}</b>.\n` +
+            `Silakan subscribe/join channel dulu, lalu klik tombol <b>Sudah Subs, Claim Sekarang</b> di bawah.`;
+        await ctx.reply(failText, {
+          parse_mode: 'HTML',
+          link_preview_options: { is_disabled: true },
+          disable_web_page_preview: true,
+          ...Markup.inlineKeyboard([
+            [Markup.button.url('📢 Join Channel', chUrl)],
+            [Markup.button.callback('✅ Sudah Subs, Claim Sekarang', `daget_retry_${dagetId}`)]
+          ])
+        });
         return true;
       }
     }
@@ -3543,6 +3635,15 @@ if (bot) {
     }
     return true;
   }
+
+  bot.action(/^daget_retry_(\d+)$/, async (ctx) => {
+    const dagetId = Number(ctx.match[1]);
+    await ctx.answerCbQuery('Mengecek status subscribe...').catch(() => {});
+    if (ctx.state) ctx.state.dagetHandled = false;
+    await handleDagetStart(ctx, `daget_${dagetId}`).catch((err) => {
+      console.error(`[${formatWib()}] daget_retry error:`, err && err.message ? err.message : err);
+    });
+  });
 
   bot.action(/^daget_ban_(\d+)_(\d+)$/, async (ctx) => {
     const dagetId = Number(ctx.match[1]);
@@ -6271,7 +6372,7 @@ if (bot) {
         'chpost', 'channelbuat', 'addpost', 'addclaim', 'addtime', 'addwaktu', 'data', 'post',
         'mygiveaway', 'cancel', 'manualinfowin', 'catatan', 'menurandom',
         'event', 'eventon', 'eventoff', 'eventbc', 'eventend', 'deleteevent', 'resetevent', 'invite', 'undang', 'ref',
-        'laporan', 'saran', 'reqfitur', 'pengaduan', 'resetpengaduan', 'buatdaget', 'resetdaget', 'bandaget', 'unbandaget',
+        'laporan', 'saran', 'reqfitur', 'pengaduan', 'resetpengaduan', 'buatdaget', 'buatdagetch', 'resetdaget', 'bandaget', 'unbandaget',
         'leaderboarduser', 'leaderboardgc', 'leaderboardgrup', 'leaderboardinvite',
         'leaderboardlimit', 'leaderboardcoin'
       ]);
@@ -7078,16 +7179,18 @@ if (bot) {
         return ctx.reply(rendered.text, rendered.extra);
       }
 
-      // --- PROTECTED DANA KAGET (/buatdaget <link> <slot>) ---
-      if (cmd === 'buatdaget') {
+      // --- PROTECTED DANA KAGET (/buatdaget & /buatdagetch) ---
+      if (cmd === 'buatdaget' || cmd === 'buatdagetch') {
+        const isChannelMode = cmd === 'buatdagetch';
         const noPreviewOpts = { link_preview_options: { is_disabled: true }, disable_web_page_preview: true };
         const rawUrl = String(args[0] || '').trim();
         const rawSlot = String(args[1] || '').trim();
-        if (!rawUrl || !rawSlot) {
-          return ctx.reply(
-            'Format salah!\nGunakan: /buatdaget <link daget> <jumlah slot>\nContoh: /buatdaget https://link.dana.id/kaget?c=xxxx 10',
-            noPreviewOpts
-          );
+        const rawChannel = isChannelMode ? String(args[2] || '').trim() : '';
+        if (!rawUrl || !rawSlot || (isChannelMode && !rawChannel)) {
+          const fmtMsg = isChannelMode
+            ? 'Format salah!\nGunakan: /buatdagetch <link daget> <jumlah slot> <username/link channel>\nContoh: /buatdagetch https://link.dana.id/kaget?c=xxxx 10 @namachannel'
+            : 'Format salah!\nGunakan: /buatdaget <link daget> <jumlah slot>\nContoh: /buatdaget https://link.dana.id/kaget?c=xxxx 10';
+          return ctx.reply(fmtMsg, noPreviewOpts);
         }
         if (!isValidDanaUrl(rawUrl)) {
           return ctx.reply('❌ Link harus berupa link Dana Kaget yang valid (dana.id / link.dana.id).', noPreviewOpts);
@@ -7097,12 +7200,30 @@ if (bot) {
           return ctx.reply('❌ Jumlah slot harus berupa angka bulat antara 1 sampai 500.', noPreviewOpts);
         }
 
+        let parsedChannel = null;
+        if (isChannelMode) {
+          parsedChannel = parseDagetRequiredChannel(rawChannel);
+          if (!parsedChannel.ok) {
+            const chErr = parsedChannel.reason === 'private_invite'
+              ? '❌ Channel privat (t.me/+... / joinchat) tidak bisa dicek otomatis oleh bot. Gunakan username/link channel publik seperti @namachannel atau https://t.me/namachannel.'
+              : '❌ Format username/link channel tidak valid! Contoh: @namachannel atau https://t.me/namachannel';
+            return ctx.reply(chErr, noPreviewOpts);
+          }
+        }
+
         // Best-effort remove raw link message so it cannot be copied or forwarded
         try {
           await ctx.deleteMessage();
         } catch (_) {}
 
-        const dg = createDaget(ctx.from.id, ctx.from, rawUrl, slots);
+        const dg = createDaget(
+          ctx.from.id,
+          ctx.from,
+          rawUrl,
+          slots,
+          parsedChannel ? parsedChannel.chatId : '',
+          parsedChannel ? parsedChannel.display : ''
+        );
         if (!dg) {
           return ctx.reply('Gagal membuat link Dana Kaget terlindungi, coba ulangi lagi.', noPreviewOpts);
         }
@@ -7111,15 +7232,41 @@ if (bot) {
         } else {
           scheduleRemoteSync();
         }
+
         const protectedLink = getBotDagetLink(dg.id);
-        return ctx.reply(
+        const channelHeader = parsedChannel
+          ? `DAGET KHUSUS SUBS CHANNEL ${escapeHtml(parsedChannel.display)}\n`
+          : '';
+        await ctx.reply(
           `Aku lagi sebar DANA Kaget nih! Yuk, sikat segera sebelum melayang 💸💸💸\n\n` +
+          channelHeader +
           `🔗 Link Daget:\n${escapeHtml(protectedLink)}\n` +
           `👥 Slot Daget: ${dg.max_slots} orang (1 akun = 1x claim)\n` +
           `🔒 Link DAGET asli disimpan rahasia &amp; pesan claim memakai proteksi gabisa salin, gabisa forward dan gabisa screenshot link\n\n` +
           `Kamu akan otomatis dapat notifikasi setiap ada user yang mengklaim!`,
           { parse_mode: 'HTML', link_preview_options: { is_disabled: true }, disable_web_page_preview: true }
         );
+
+        if (parsedChannel) {
+          try {
+            const botId = (bot && bot.botInfo && bot.botInfo.id) || null;
+            if (botId) {
+              const bm = await ctx.telegram.getChatMember(parsedChannel.chatId, botId);
+              if (!bm || !['administrator', 'creator'].includes(bm.status)) {
+                await ctx.reply(
+                  `⚠️ Pengingat: Jadikan bot (@${String((bot && bot.botInfo && bot.botInfo.username) || botUsername || 'spideriz_bot').replace(/^@+/, '')}) sebagai <b>admin</b> di channel ${escapeHtml(parsedChannel.display)} agar pengecekan subscriber otomatis berjalan lancar!`,
+                  { parse_mode: 'HTML', link_preview_options: { is_disabled: true }, disable_web_page_preview: true }
+                );
+              }
+            }
+          } catch (_) {
+            await ctx.reply(
+              `⚠️ Pengingat: Bot belum terdeteksi sebagai admin di ${escapeHtml(parsedChannel.display)}. Pastikan channel publik dan jadikan bot sebagai admin agar pengecekan subscriber otomatis berhasil!`,
+              { parse_mode: 'HTML', link_preview_options: { is_disabled: true }, disable_web_page_preview: true }
+            );
+          }
+        }
+        return;
       }
 
       // --- USER FEEDBACK COMMANDS (.laporan, .saran, .reqfitur) ---
