@@ -36,7 +36,6 @@ function getMainMenu(user, isOwnerFlag) {
 │ ▸ .menu grup
 │ ▸ .menu fun
 │ ▸ .menu stiker
-│ ▸ .menu edukasi
 │ ▸ .menu anonymous
 │ ▸ .menu random
 │ ▸ .menu ai
@@ -158,12 +157,6 @@ const MENU_STIKER = `╭━━〔 🖼 MENU STIKER 〕━━
 │ ▸ .ttp
 ╰━━━━━━━━━━━━━━━━━━`;
 
-const MENU_EDUKASI = `╭━━〔 📚 MENU EDUKASI 〕━━
-│ ▸ .kbbi
-│ ▸ .sinonim
-│ ▸ .antonim
-╰━━━━━━━━━━━━━━━━━━`;
-
 const MENU_ANONYMOUS = `╭━━〔 🎭 MENU ANONYMOUS 〕━━
 │ ▸ .start
 │ ▸ .leave
@@ -178,18 +171,18 @@ Khusus chat pribadi bot aja.
 • .next untuk ganti pasangan`;
 
 const MENU_RANDOM = `╭━━〔 🧩 MENU RANDOM 〕━━
-│ ▸ .igstalk (username ig)
+│ ▸ .sosmedstalk (ig/tiktok/x dll) (username)
 │ ▸ .menfess
-│ ▸ .translate
-│ ▸ .kalkulator
-│ ▸ .buylimit
-│ ▸ .buycoin
-│ ▸ /buatgiveaway
 │ ▸ .buatdaget
 │ ▸ .buatdagetch
+│ ▸ .buatgiveaway
+│ ▸ .translate
+│ ▸ .kalkulator
 │ ▸ .laporan
 │ ▸ .saran
 │ ▸ .reqfitur
+│ ▸ .buylimit
+│ ▸ .buycoin
 ╰━━━━━━━━━━━━━━━━━━
 
 Harga Limit / Coin (QRIS Otomatis):
@@ -244,7 +237,6 @@ module.exports = {
   MENU_GRUP,
   MENU_FUN,
   MENU_STIKER,
-  MENU_EDUKASI,
   MENU_ANONYMOUS,
   MENU_RANDOM,
   MENU_AI,

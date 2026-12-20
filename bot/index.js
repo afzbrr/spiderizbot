@@ -318,7 +318,6 @@ const {
   MENU_GRUP,
   MENU_FUN,
   MENU_STIKER,
-  MENU_EDUKASI,
   MENU_ANONYMOUS,
   MENU_RANDOM,
   MENU_AI,
@@ -332,20 +331,18 @@ const {
 
 const {
   TOOLS_COMMANDS,
-  IGSTALK_COMMANDS,
-  handleToolCommand,
-  handleIgStalkCommand
+  handleToolCommand
 } = require('./tools');
+
+const {
+  SOSMEDSTALK_COMMANDS,
+  handleSosmedStalkCommand
+} = require('./sosmedstalk');
 
 const {
   FUN_EXTRA_COMMANDS,
   handleFunExtraCommand
 } = require('./fun');
-
-const {
-  EDUKASI_COMMANDS,
-  handleEdukasiCommand
-} = require('./edukasi');
 
 const {
   parseMenfessFormat,
@@ -6390,14 +6387,15 @@ if (bot) {
       const cleanBotUname = botUsername.replace(/^@/, '').toLowerCase();
       const slashAllowedCmds = new Set([
         'menu', 'me', 'help', 'pasangantoday', 'jadian', 'couplegc', 'lagu', 'play', 'song', 'mp3',
-        'menudownload', 'menustiker', 'menusticker', 'menuedukasi', 'menuedu', 'stiker', 'sticker', 's', 'brat', 'bratvid', 'ttp', 'attp',
-        'kbbi', 'sinonim', 'antonim', 'artimimpi', 'cekjin', 'menfess', 'mf',
+        'menudownload', 'menustiker', 'menusticker', 'stiker', 'sticker', 's', 'brat', 'bratvid', 'ttp', 'attp',
+        'artimimpi', 'cekjin', 'menfess', 'mf', 'batal',
         'translate', 'tr', 'kalkulator', 'calc', 'hitung',
         'qc', 'qc2', 'stikergc', 'stikerteks', 'stikerssip', 'stikercampuran',
         'stikerteksip', 'stikerteksip2', 'emojimix', 'toimage', 'toimg', 'wm',
         'instagram', 'ig', 'tiktok', 'tt', 'spotify', 'facebook', 'fb',
         'threads', 'x', 'twitter', 'capcut', 'am', 'pinterest', 'pin', 'toaudio',
-        'igstalk', 'stalkig', 'cekganteng', 'cekcantik', 'cekimut', 'pantun', 'puisi', 'faktaunik', 'katabijak',
+        'sosmedstalk', 'stalk', 'igstalk', 'stalkig', 'ttstalk', 'stalktt', 'tiktokstalk', 'xstalk', 'stalkx', 'twstalk', 'ghstalk', 'githubstalk', 'threadsstalk', 'ytstalk',
+        'cekganteng', 'cekcantik', 'cekimut', 'pantun', 'puisi', 'faktaunik', 'katabijak',
         'kick', 'warn', 'ban', 'unban', 'mute', 'unmute',
         'buatgiveaway', 'new', 'addhadiah', 'delhadiah', 'addsyarat', 'delsyarat',
         'chpost', 'channelbuat', 'addpost', 'addclaim', 'addtime', 'addwaktu', 'data', 'post',
@@ -6636,7 +6634,6 @@ if (bot) {
         if (sub === 'grup') return ctx.reply(MENU_GRUP);
         if (sub === 'fun') return ctx.reply(MENU_FUN);
         if (sub === 'stiker' || sub === 'sticker') return ctx.reply(MENU_STIKER);
-        if (sub === 'edukasi' || sub === 'edu') return ctx.reply(MENU_EDUKASI);
         if (sub === 'anonymous' || sub === 'anon') return ctx.reply(MENU_ANONYMOUS);
         if (sub === 'random') return ctx.reply(MENU_RANDOM);
         if (sub === 'ai') return ctx.reply(MENU_AI);
@@ -6648,7 +6645,6 @@ if (bot) {
       if (cmd === 'menugrup') return ctx.reply(MENU_GRUP);
       if (cmd === 'menufun') return ctx.reply(MENU_FUN);
       if (cmd === 'menustiker' || cmd === 'menusticker') return ctx.reply(MENU_STIKER);
-      if (cmd === 'menuedukasi' || cmd === 'menuedu') return ctx.reply(MENU_EDUKASI);
       if (cmd === 'menuanonymous' || cmd === 'menuanon') return ctx.reply(MENU_ANONYMOUS);
       if (cmd === 'menurandom') return ctx.reply(MENU_RANDOM);
       if (cmd === 'menuai') return ctx.reply(MENU_AI);
@@ -7837,9 +7833,9 @@ if (bot) {
         });
       }
 
-      // --- IG STALK (bot/tools.js) ---
-      if (IGSTALK_COMMANDS.has(cmd)) {
-        return handleIgStalkCommand(ctx, argsText, {
+      // --- SOSMED STALK (bot/sosmedstalk.js) ---
+      if (SOSMEDSTALK_COMMANDS.has(cmd)) {
+        return handleSosmedStalkCommand(ctx, cmd, argsText, {
           checkAndUseLimit: () => {
             const r = useLimit(ctx.from.id, 1);
             return r.ok ? r : { ok: false, message: LIMIT_EXHAUSTED_TEXT };
@@ -7853,17 +7849,6 @@ if (bot) {
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         return handleFunExtraCommand(ctx, cmd, argsText, displayNameWithOwner(freshUser));
-      }
-
-      // --- EDUKASI COMMANDS (bot/edukasi.js) ---
-      if (EDUKASI_COMMANDS.has(cmd)) {
-        return handleEdukasiCommand(ctx, cmd, argsText, {
-          checkAndUseLimit: () => {
-            const r = useLimit(ctx.from.id, 1);
-            return r.ok ? r : { ok: false, message: LIMIT_EXHAUSTED_TEXT };
-          },
-          refundLimit: () => addLimit(ctx.from.id, 1)
-        });
       }
 
       // --- MENFESS (bot/menfess.js) ---
@@ -9202,16 +9187,17 @@ if (bot) {
 
     // 5. Non-command text in Private: Menfess Reply/Submit, then Anonymous Paired Chat
     if (!isGroupChat(ctx)) {
-      if (await handleMenfessPendingReply(ctx, text, user)) return;
+      const mfHooks = {
+        checkAndUseLimit: () => {
+          const r = useLimit(ctx.from.id, 1);
+          return r.ok ? r : { ok: false, message: LIMIT_EXHAUSTED_TEXT };
+        },
+        refundLimit: () => addLimit(ctx.from.id, 1)
+      };
+      if (await handleMenfessPendingReply(ctx, text, user, mfHooks)) return;
       const parsedMf = parseMenfessFormat(text);
       if (parsedMf) {
-        return handleFormattedMenfessSubmit(ctx, parsedMf, user, {
-          checkAndUseLimit: () => {
-            const r = useLimit(ctx.from.id, 1);
-            return r.ok ? r : { ok: false, message: LIMIT_EXHAUSTED_TEXT };
-          },
-          refundLimit: () => addLimit(ctx.from.id, 1)
-        });
+        return handleFormattedMenfessSubmit(ctx, parsedMf, user, mfHooks);
       }
       const anon = getAnonymousSession(ctx.from.id);
       if (anon && anon.status === 'paired' && anon.partner_id) {
