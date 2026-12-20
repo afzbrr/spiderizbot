@@ -60,21 +60,15 @@ bot dibuat oleh faiz @istamina`;
 
 const MENU_DOWNLOAD = `MENU DOWNLOAD
 .instagram (link)
-.tiktok (link)
 .spotify (link)
 .youtube (link)
 .facebook (link)
+.pinterest (link)
 .threads (link)
-.x (link)
 .capcut (link)
 .am (link)
-.pinterest (link)
-.lagu (judul)
-
-Cara pakai: .tiktok <link> atau .lagu <judul>
-Bisa foto, video, reels, sesuai link yang dikirim, atau download audio lagu full.
-Tanpa watermark semua.
-Untuk video, reply video dengan .toaudio untuk download audionya.`;
+.x (link)
+.lagu (judul)`;
 
 const MENU_GAME = `MENU GAME
 .ww (khusus grup)

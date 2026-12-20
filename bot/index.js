@@ -336,7 +336,10 @@ const {
   getTruthOrDare
 } = require('./games');
 
-const { downloadMedia, downloadUrlAsBuffer, downloadUrlWithMeta, downloadSongByTitle } = require('./downloader');
+const {
+  DOWNLOAD_COMMANDS: NEW_DOWNLOAD_COMMANDS,
+  handleDownloadCommand
+} = require('./downloader');
 
 const DEFAULT_WM = 'SPIDERIZ BOT ON TELEGRAM @spideriz_bot';
 const GROUP_REJECT_TEXT = 'halo kak maaf permintaan masukin bot ke grup di tolak, silahkan kirim permintaan masukin bot lagi';
@@ -6542,7 +6545,7 @@ if (bot) {
         }
         const sub = (args[0] || '').toLowerCase();
         if (!sub) return ctx.reply(getMainMenu(freshUser, isOwner(ctx)));
-        if (sub === 'download') return ctx.reply(DOWNLOAD_STICKER_MAINTENANCE ? MENU_MAINTENANCE_TEXT : MENU_DOWNLOAD);
+        if (sub === 'download') return ctx.reply(MENU_DOWNLOAD);
         if (sub === 'game') return ctx.reply(MENU_GAME);
         if (sub === 'grup') return ctx.reply(MENU_GRUP);
         if (sub === 'fun') return ctx.reply(MENU_FUN);
@@ -6553,7 +6556,7 @@ if (bot) {
         if (sub === 'owner') return ctx.reply(MENU_OWNER);
         return ctx.reply(getMainMenu(freshUser, isOwner(ctx)));
       }
-      if (cmd === 'menudownload') return ctx.reply(DOWNLOAD_STICKER_MAINTENANCE ? MENU_MAINTENANCE_TEXT : MENU_DOWNLOAD);
+      if (cmd === 'menudownload') return ctx.reply(MENU_DOWNLOAD);
       if (cmd === 'menugame') return ctx.reply(MENU_GAME);
       if (cmd === 'menugrup') return ctx.reply(MENU_GRUP);
       if (cmd === 'menufun') return ctx.reply(MENU_FUN);
@@ -7598,422 +7601,20 @@ if (bot) {
         }
       }
 
-      // --- DOWNLOADER COMMANDS (1 link = 1 limit, not per photo) ---
-      const downloaderMap = {
-        instagram: 'instagram',
-        ig: 'instagram',
-        tiktok: 'tiktok',
-        tt: 'tiktok',
-        spotify: 'spotify',
-        youtube: 'youtube',
-        yt: 'youtube',
-        facebook: 'facebook',
-        fb: 'facebook',
-        threads: 'threads',
-        x: 'x',
-        twitter: 'x',
-        capcut: 'capcut',
-        am: 'am',
-        pinterest: 'pinterest',
-        pin: 'pinterest'
-      };
-
-      if (downloaderMap[cmd]) {
-        if (DOWNLOAD_STICKER_MAINTENANCE) {
-          return ctx.reply(MENU_MAINTENANCE_TEXT);
-        }
-        const platform = downloaderMap[cmd];
-        const urlMatch = String(argsText || '').match(/https?:\/\/\S+/i);
-        const url = urlMatch ? urlMatch[0] : args[0];
-        if (!url || !/^https?:\/\//i.test(url)) {
-          return ctx.reply(`Contoh pemakaian: .${cmd} https://...`);
-        }
-
-        const limitCheck = useLimit(ctx.from.id, 1);
-        if (!limitCheck.ok) {
-          return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-        }
-
-        const reportDownloaderFailure = async (stage, errInfo) => {
-          const status = errInfo?.status || errInfo?.httpStatus || null;
-          const code = errInfo?.code || '';
-          const message = String(errInfo?.error || errInfo?.message || 'Unknown error').trim();
-          const bodySnippet = String(errInfo?.responseBody || errInfo?.bodySnippet || '').slice(0, 220);
-          const debugTrace = String(errInfo?.debug || '').slice(0, 350);
-          const isAuthExpired = Boolean(errInfo?.authExpired);
-          const isTimeout =
-            String(code).toUpperCase() === 'ECONNABORTED' ||
-            String(code).toUpperCase() === 'ETIMEDOUT' ||
-            /timeout|aborted/i.test(message);
-
-          console.error(
-            `[${formatWib()}] [DOWNLOADER_ERROR:${platform.toUpperCase()}] stage=${stage} cmd=.${cmd} user=${ctx.from?.id} ` +
-            `status=${status || '-'} code=${code || '-'} authExpired=${isAuthExpired} url=${url} ` +
-            `error="${message}" body="${bodySnippet}" debug="${debugTrace}"`
-          );
-
-          if (String(ctx.from?.id || '') !== String(OWNER_ID)) {
-            const ownerMsg =
-              `⚠️ DOWNLOADER ERROR [${platform.toUpperCase()}]\n` +
-              `Cmd: .${cmd} | User: ${ctx.from?.id || '-'}\n` +
-              `Stage: ${stage} | Status: ${status || '-'} | Code: ${code || '-'}\n` +
-              `Error: ${message.slice(0, 160)}\n` +
-              (bodySnippet ? `Body: ${bodySnippet.slice(0, 160)}\n` : '') +
-              `URL: ${url.slice(0, 180)}`;
-            ctx.telegram.sendMessage(OWNER_ID, ownerMsg).catch(() => {});
+      // --- DOWNLOADER COMMANDS (reset clean engine: independent per user, no global lock) ---
+      if (NEW_DOWNLOAD_COMMANDS.has(cmd)) {
+        return handleDownloadCommand(ctx, cmd, argsText, {
+          checkAndUseLimit: () => {
+            const limitCheck = useLimit(ctx.from.id, 1);
+            if (!limitCheck.ok) {
+              return { ok: false, message: LIMIT_EXHAUSTED_TEXT };
+            }
+            return { ok: true };
+          },
+          refundLimit: () => {
+            try { addLimit(ctx.from.id, 1); } catch (_) {}
           }
-
-          addLimit(ctx.from.id, 1);
-
-          if (isAuthExpired) {
-            return ctx.reply(
-              `Gagal download ${platform.toUpperCase()}: Konten privat atau dibatasi login oleh sumber${status ? ` (HTTP ${status})` : ''}. (Limit kamu sudah dikembalikan)`
-            );
-          }
-          if (isTimeout) {
-            return ctx.reply(
-              `Gagal download ${platform.toUpperCase()}: Timeout saat menghubungi server sumber/API${status ? ` (HTTP ${status})` : ''}. (Limit kamu sudah dikembalikan)`
-            );
-          }
-          if (status === 413 || /melebihi batas Telegram/i.test(message)) {
-            return ctx.reply(`Gagal download ${platform.toUpperCase()}: Ukuran file melebihi batas Telegram (48MB). (Limit kamu sudah dikembalikan)`);
-          }
-          const statusPrefix = status ? `[HTTP ${status}] ` : (code ? `[${code}] ` : '');
-          return ctx.reply(
-            `Gagal download ${platform.toUpperCase()}: ${statusPrefix}${message.slice(0, 180)}. (Limit kamu sudah dikembalikan)`
-          );
-        };
-
-        await ctx.reply('⏳ Sedang mengunduh tanpa watermark...');
-        const dlDeadlineAt = Date.now() + 36000;
-        const remainingDlMs = () => Math.max(1000, dlDeadlineAt - Date.now());
-        const withDlCap = (promise) => {
-          let t = null;
-          return Promise.race([
-            promise,
-            new Promise((_, rej) => {
-              t = setTimeout(() => {
-                const e = new Error('Download timeout (melebihi batas waktu respon)');
-                e.code = 'ETIMEDOUT';
-                rej(e);
-              }, remainingDlMs());
-            })
-          ]).finally(() => { if (t) clearTimeout(t); });
-        };
-
-        let result;
-        try {
-          result = await withDlCap(withHeavyLock(() => downloadMedia(platform, url), Math.min(26000, remainingDlMs())));
-        } catch (err) {
-          return await reportDownloaderFailure('extract', {
-            httpStatus: err?.httpStatus || err?.response?.status || null,
-            code: err?.code || '',
-            message: err?.message || 'Exception saat ekstraksi link',
-            responseBody: err?.bodySnippet || serializeErrorBodySnippet(err?.response?.data, 200),
-            authExpired: Boolean(err?.authExpired)
-          });
-        }
-
-        if (!result || !result.success) {
-          return await reportDownloaderFailure('extract', result || { message: `Semua source ${platform.toUpperCase()} gagal` });
-        }
-
-        try {
-          await withDlCap((async () => {
-          const remuxHlsToMp4Buffer = async (hlsUrl, allowFfmpeg = true) => {
-            const parsedUrl = new URL(hlsUrl);
-            if (!['https:', 'http:'].includes(parsedUrl.protocol)) {
-              throw new Error('Invalid HLS protocol');
-            }
-            const hlsUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
-            const tmpDir = ensureTempDir('sp_hls_');
-            const outPath = path.join(tmpDir, 'video.mp4');
-            try {
-              if (allowFfmpeg) {
-                const runFfmpeg = (args) => new Promise((resolve, reject) => {
-                  execFile(FFMPEG_BIN, args, { timeout: 25000 }, (err) => (err ? reject(err) : resolve()));
-                });
-                try {
-                  await runFfmpeg(['-y', '-user_agent', hlsUa, '-i', hlsUrl, '-c', 'copy', '-bsf:a', 'aac_adtstoasc', '-movflags', '+faststart', outPath]);
-                } catch (_) {
-                  try {
-                    await runFfmpeg(['-y', '-user_agent', hlsUa, '-i', hlsUrl, '-c', 'copy', '-movflags', '+faststart', outPath]);
-                  } catch (_) {}
-                }
-                if (fs.existsSync(outPath) && fs.statSync(outPath).size > 2048) {
-                  return fs.readFileSync(outPath);
-                }
-              }
-
-              // Pure-JS CMAF/HLS fallback (for single-file .cmfv or fragmented MP4 segments)
-              const reqHeaders = { 'User-Agent': hlsUa };
-              let variantUrl = hlsUrl;
-              let playlistText = String((await axios.get(hlsUrl, { headers: reqHeaders, timeout: 10000 })).data || '');
-              if (playlistText.includes('#EXT-X-STREAM-INF')) {
-                const lines = playlistText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-                const variants = [];
-                for (let i = 0; i < lines.length; i++) {
-                  if (lines[i].startsWith('#EXT-X-STREAM-INF')) {
-                    const bwMatch = lines[i].match(/BANDWIDTH=(\d+)/i);
-                    const nextLine = lines[i + 1];
-                    if (nextLine && !nextLine.startsWith('#')) {
-                      variants.push({
-                        bandwidth: bwMatch ? Number(bwMatch[1]) : 0,
-                        uri: new URL(nextLine, hlsUrl).toString()
-                      });
-                    }
-                  }
-                }
-                variants.sort((a, b) => b.bandwidth - a.bandwidth);
-                if (variants.length > 0) {
-                  variantUrl = variants[0].uri;
-                  playlistText = String((await axios.get(variantUrl, { headers: reqHeaders, timeout: 10000 })).data || '');
-                }
-              }
-
-              const vLines = playlistText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-              const segUrls = [];
-              let mapUrl = null;
-              for (const line of vLines) {
-                if (line.startsWith('#EXT-X-MAP:')) {
-                  const mUri = line.match(/URI="([^"]+)"/i);
-                  if (mUri && mUri[1]) mapUrl = new URL(mUri[1], variantUrl).toString();
-                } else if (!line.startsWith('#')) {
-                  segUrls.push(new URL(line, variantUrl).toString());
-                }
-              }
-
-              const uniqueUrls = Array.from(new Set([mapUrl, ...segUrls].filter(Boolean)));
-              if (uniqueUrls.length === 1 && /\.(cmfv|mp4|m4s)(\?|$)/i.test(uniqueUrls[0])) {
-                const fullRes = await axios.get(uniqueUrls[0], { headers: reqHeaders, responseType: 'arraybuffer', timeout: 15000, maxContentLength: 48 * 1024 * 1024 });
-                return Buffer.from(fullRes.data);
-              }
-
-              const chunks = [];
-              let totalBytes = 0;
-              if (mapUrl) {
-                const mRes = await axios.get(mapUrl, { headers: reqHeaders, responseType: 'arraybuffer', timeout: 10000 });
-                const mBuf = Buffer.from(mRes.data);
-                chunks.push(mBuf);
-                totalBytes += mBuf.length;
-              }
-              for (const sUrl of segUrls) {
-                const sRes = await axios.get(sUrl, { headers: reqHeaders, responseType: 'arraybuffer', timeout: 10000 });
-                const sBuf = Buffer.from(sRes.data);
-                totalBytes += sBuf.length;
-                if (totalBytes > 48 * 1024 * 1024) {
-                  const err413 = new Error('Ukuran file melebihi batas Telegram (48MB)');
-                  err413.httpStatus = 413;
-                  throw err413;
-                }
-                chunks.push(sBuf);
-              }
-              if (chunks.length > 0) return Buffer.concat(chunks);
-              throw new Error('Empty HLS stream');
-            } finally {
-              try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
-            }
-          };
-
-          const sendSingleByMeta = async (mediaUrl, hintType, titleText, extraHeaders, forceBuffer, isHls = false) => {
-            const caption = hintType === 'video' ? `${titleText || ''}\n\nSPIDERIZ BOT`.trim() : (titleText || '');
-            if (isHls) {
-              const hlsMp4 = await remuxHlsToMp4Buffer(mediaUrl);
-              return await ctx.replyWithVideo({ source: hlsMp4, filename: 'video.mp4' }, { caption, supports_streaming: true });
-            }
-            if (!forceBuffer) {
-              try {
-                if (hintType === 'photo') return await ctx.replyWithPhoto(mediaUrl, { caption });
-                if (hintType === 'audio') return await ctx.replyWithAudio(mediaUrl, { title: titleText || 'SPIDERIZ Audio' });
-                return await ctx.replyWithVideo(mediaUrl, { caption, supports_streaming: true });
-              } catch (_) {}
-            }
-            const { buffer, contentType } = await downloadUrlWithMeta(mediaUrl, extraHeaders, 48 * 1024 * 1024);
-            const actualType = hintType === 'audio'
-              ? 'audio'
-              : (contentType.startsWith('image/')
-                  ? 'photo'
-                  : (contentType.startsWith('audio/') ? 'audio' : (contentType.startsWith('video/') ? 'video' : hintType)));
-            if (actualType === 'photo') {
-              return await ctx.replyWithPhoto({ source: buffer, filename: 'photo.jpg' }, { caption: titleText || '' });
-            }
-            if (actualType === 'audio') {
-              const safeTitle = String(titleText || 'SPIDERIZ Audio').replace(/[\\/:*?"<>|]/g, '').trim() || 'audio';
-              return await ctx.replyWithAudio({ source: buffer, filename: `${safeTitle}.m4a` }, { title: titleText || 'SPIDERIZ Audio' });
-            }
-            return await ctx.replyWithVideo({ source: buffer, filename: 'video.mp4' }, { caption: `${titleText || ''}\n\nSPIDERIZ BOT`.trim(), supports_streaming: true });
-          };
-
-          if (result.type === 'mixed' && Array.isArray(result.items)) {
-            for (const item of result.items.slice(0, 10)) {
-              await sendSingleByMeta(
-                item.url,
-                item.type,
-                item.type === 'video' ? result.title : '',
-                result.headers,
-                Boolean(result.requiresBufferUpload),
-                Boolean(item.isHls)
-              );
-            }
-            return;
-          }
-
-          if (result.type === 'photos' && Array.isArray(result.urls)) {
-            for (const photoUrl of result.urls.slice(0, 10)) {
-              await sendSingleByMeta(photoUrl, 'photo', '', result.headers, Boolean(result.requiresBufferUpload), false);
-            }
-            return;
-          }
-
-          if (result.type === 'audio' && result.buffer) {
-            const safeTitle = String(result.title || 'SPIDERIZ Audio').replace(/[\\/:*?"<>|]/g, '').trim() || 'audio';
-            const ext = String(result.contentType || '').includes('mpeg') ? 'mp3' : 'm4a';
-            return await ctx.replyWithAudio(
-              { source: result.buffer, filename: `${safeTitle}.${ext}` },
-              {
-                title: result.title || 'SPIDERIZ Audio',
-                ...(result.artist ? { performer: result.artist } : {}),
-                ...(result.duration > 0 ? { duration: Math.round(result.duration) } : {})
-              }
-            );
-          }
-
-          const candidateUrls = [
-            result.url,
-            ...(Array.isArray(result.fallbackUrls) ? result.fallbackUrls : [])
-          ].filter(Boolean);
-          let lastMediaErr = null;
-          for (let cIdx = 0; cIdx < candidateUrls.length; cIdx++) {
-            try {
-              return await sendSingleByMeta(
-                candidateUrls[cIdx],
-                result.type,
-                result.title,
-                result.headers,
-                Boolean(result.requiresBufferUpload),
-                Boolean(result.isHls)
-              );
-            } catch (candidateErr) {
-              lastMediaErr = candidateErr;
-              if (cIdx < candidateUrls.length - 1) {
-                console.warn(`[${formatWib()}] downloader fallback (${platform}) #${cIdx + 1}:`, formatDetailedError(candidateErr));
-              }
-            }
-          }
-          throw lastMediaErr || new Error('No playable media URL');
-          })());
-          return;
-        } catch (sendErr) {
-          return await reportDownloaderFailure('transfer', {
-            httpStatus: sendErr?.httpStatus || sendErr?.response?.status || null,
-            code: sendErr?.code || '',
-            message: sendErr?.message || 'Gagal mengunduh/mengirim media',
-            responseBody: sendErr?.bodySnippet || serializeErrorBodySnippet(sendErr?.response?.data, 200),
-            authExpired: Boolean(sendErr?.authExpired)
-          });
-        }
-      }
-
-      if (cmd === 'lagu' || cmd === 'play' || cmd === 'song') {
-        if (DOWNLOAD_STICKER_MAINTENANCE) {
-          return ctx.reply(MENU_MAINTENANCE_TEXT);
-        }
-        const songQuery = String(argsText || '').trim();
-        if (!songQuery) {
-          return ctx.reply('Masukkan judul lagunya!\nContoh: .lagu Komang Raim Laode\nAtau: .lagu Gone Gone Gone Phillip Phillips');
-        }
-
-        const limitCheck = useLimit(ctx.from.id, 1);
-        if (!limitCheck.ok) {
-          return ctx.reply(LIMIT_EXHAUSTED_TEXT);
-        }
-
-        const noticePromise = safeTelegramCall(
-          () => ctx.reply(`🎵 Sedang mencari lagu resmi "${songQuery}"...`, { reply_to_message_id: ctx.message.message_id }),
-          () => ctx.reply(`🎵 Sedang mencari lagu resmi "${songQuery}"...`)
-        ).catch(() => {});
-
-        const songDeadlineAt = Date.now() + 36000;
-        const remainingSongMs = () => Math.max(1000, songDeadlineAt - Date.now());
-        const withSongCap = (promise) => {
-          let t = null;
-          return Promise.race([
-            promise,
-            new Promise((_, rej) => {
-              t = setTimeout(() => {
-                const e = new Error('Pencarian/pengiriman lagu timeout');
-                e.code = 'ETIMEDOUT';
-                rej(e);
-              }, remainingSongMs());
-            })
-          ]).finally(() => { if (t) clearTimeout(t); });
-        };
-
-        let result;
-        try {
-          result = await withSongCap(withHeavyLock(() => downloadSongByTitle(songQuery), Math.min(22000, remainingSongMs())));
-        } catch (err) {
-          console.error(`[${formatWib()}] downloadSongByTitle error:`, err.message);
-          result = { success: false };
-        }
-        await noticePromise;
-
-        if (!result || !result.success || (!result.url && !result.buffer)) {
-          addLimit(ctx.from.id, 1);
-          return ctx.reply(`Lagu "${songQuery}" tidak ditemukan atau sedang dibatasi. Coba tulis judul + nama penyanyinya! (Limit kamu sudah dikembalikan)`);
-        }
-
-        try {
-          return await withSongCap((async () => {
-            let buffer = result.buffer || null;
-            let contentType = String(result.contentType || '').toLowerCase();
-            if (!buffer) {
-              const dl = await withHeavyLock(() =>
-                downloadUrlWithMeta(result.url, result.headers || {}, 48 * 1024 * 1024),
-                Math.min(20000, remainingSongMs())
-              );
-              buffer = dl.buffer;
-              contentType = String(dl.contentType || '').toLowerCase();
-            }
-            if (!buffer || buffer.length < 4096) {
-              throw new Error('Empty audio buffer');
-            }
-
-            let thumbBuf = null;
-            if (result.thumbnailUrl) {
-              try {
-                const tRes = await axios.get(result.thumbnailUrl, { responseType: 'arraybuffer', timeout: 3500 });
-                if (tRes.data && Buffer.byteLength(tRes.data) > 512) {
-                  thumbBuf = await sharp(Buffer.from(tRes.data))
-                    .resize(320, 320, { fit: 'cover' })
-                    .jpeg({ quality: 82 })
-                    .toBuffer();
-                }
-              } catch (_) {}
-            }
-
-            const songTitle = String(result.title || songQuery).trim();
-            const songArtist = String(result.artist || 'Original Artist').trim();
-            const safeBase = `${songArtist} - ${songTitle}`.replace(/[\\/:*?"<>|]/g, '').trim().slice(0, 72) || 'lagu';
-            const ext = contentType.includes('mpeg') ? 'mp3' : (contentType.includes('ogg') ? 'ogg' : 'm4a');
-            const audioExtra = {
-              title: songTitle,
-              performer: songArtist,
-              caption: `🎵 ${songTitle} — ${songArtist}\n\nSPIDERIZ BOT`,
-              ...(result.duration > 0 ? { duration: Math.round(result.duration) } : {}),
-              ...(thumbBuf ? { thumbnail: { source: thumbBuf } } : {})
-            };
-
-            return await safeTelegramCall(
-              () => ctx.replyWithAudio({ source: buffer, filename: `${safeBase}.${ext}` }, { ...audioExtra, reply_to_message_id: ctx.message.message_id }),
-              () => ctx.replyWithAudio({ source: buffer, filename: `${safeBase}.${ext}` }, audioExtra)
-            );
-          })());
-        } catch (sendErr) {
-          console.error(`[${formatWib()}] .lagu send error:`, sendErr.message);
-          addLimit(ctx.from.id, 1);
-          return ctx.reply(`Gagal mengirim audio "${songQuery}". Silakan coba lagi sebentar lagi! (Limit kamu sudah dikembalikan)`);
-        }
+        });
       }
 
       if (cmd === 'toaudio') {
@@ -9252,11 +8853,11 @@ if (bot) {
       return;
     }
 
-    if (DOWNLOAD_STICKER_MAINTENANCE && /^(?:menu\s+download|menudownload)$/i.test(text)) {
+    if (/^(?:menu\s+download|menudownload)$/i.test(text)) {
       if (!isGroupChat(ctx) && !(await isJoinedInfoChannel(ctx, ctx.from.id))) {
         return replyMustJoinInfoChannel(ctx);
       }
-      return ctx.reply(MENU_MAINTENANCE_TEXT);
+      return ctx.reply(MENU_DOWNLOAD);
     }
 
     // 5. Non-command text in Private: Anonymous Paired Chat
