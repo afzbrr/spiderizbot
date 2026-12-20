@@ -59,11 +59,11 @@ bot dibuat oleh faiz @istamina`;
 }
 
 const MENU_DOWNLOAD = `MENU DOWNLOAD
+.tiktok (link)
 .instagram (link)
-.spotify (link)
-.youtube (link)
-.facebook (link)
 .pinterest (link)
+.spotify (link)
+.facebook (link)
 .threads (link)
 .capcut (link)
 .am (link)

@@ -26,6 +26,8 @@ const YT_VR_UA =
   'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
 
 const PUBLIC_APIS = {
+  tikwm: 'https://www.tikwm.com/api/',
+  davidcyrilTiktok: 'https://apis.davidcyriltech.my.id/download/tiktok',
   siputzxSssInstagram: 'https://api.siputzx.my.id/api/d/sssinstagram',
   siputzxFacebook: 'https://api.siputzx.my.id/api/d/facebook',
   siputzxTwitter: 'https://api.siputzx.my.id/api/d/twitter',
@@ -36,20 +38,19 @@ const PUBLIC_APIS = {
   davidcyrilFacebook: 'https://apis.davidcyriltech.my.id/facebook',
   davidcyrilPinterest: 'https://apis.davidcyriltech.my.id/pinterest',
   davidcyrilCapcut: 'https://apis.davidcyriltech.my.id/capcut',
-  davidcyrilSpotify: 'https://apis.davidcyriltech.my.id/spotifydl',
-  davidcyrilYtmp4: 'https://apis.davidcyriltech.my.id/download/ytmp4'
+  davidcyrilSpotify: 'https://apis.davidcyriltech.my.id/spotifydl'
 };
 
 const COMMAND_ALIAS_MAP = {
+  tiktok: 'tiktok',
+  tt: 'tiktok',
   instagram: 'instagram',
   ig: 'instagram',
-  spotify: 'spotify',
-  youtube: 'youtube',
-  yt: 'youtube',
-  facebook: 'facebook',
-  fb: 'facebook',
   pinterest: 'pinterest',
   pin: 'pinterest',
+  spotify: 'spotify',
+  facebook: 'facebook',
+  fb: 'facebook',
   threads: 'threads',
   capcut: 'capcut',
   am: 'am',
@@ -64,25 +65,25 @@ const COMMAND_ALIAS_MAP = {
 const DOWNLOAD_COMMANDS = new Set(Object.keys(COMMAND_ALIAS_MAP));
 
 const PLATFORM_RULES = {
+  tiktok: {
+    hosts: ['tiktok.com', 'vm.tiktok.com', 'vt.tiktok.com', 'm.tiktok.com'],
+    usage: 'Kirim linknya abangku, contoh: .tiktok https://vt.tiktok.com/xxxx'
+  },
   instagram: {
     hosts: ['instagram.com', 'instagr.am'],
     usage: 'Kirim linknya abangku, contoh: .instagram https://www.instagram.com/reel/xxxx'
+  },
+  pinterest: {
+    hosts: ['pinterest.com', 'pin.it', 'pinterest.co.id', 'id.pinterest.com'],
+    usage: 'Kirim linknya abangku, contoh: .pinterest https://pin.it/xxxx'
   },
   spotify: {
     hosts: ['spotify.com', 'open.spotify.com', 'spotify.link', 'spoti.fi'],
     usage: 'Kirim linknya abangku, contoh: .spotify https://open.spotify.com/track/xxxx'
   },
-  youtube: {
-    hosts: ['youtube.com', 'youtu.be', 'music.youtube.com'],
-    usage: 'Kirim linknya abangku, contoh: .youtube https://youtu.be/xxxx'
-  },
   facebook: {
     hosts: ['facebook.com', 'fb.watch', 'fb.com'],
     usage: 'Kirim linknya abangku, contoh: .facebook https://www.facebook.com/reel/xxxx'
-  },
-  pinterest: {
-    hosts: ['pinterest.com', 'pin.it', 'pinterest.co.id', 'id.pinterest.com'],
-    usage: 'Kirim linknya abangku, contoh: .pinterest https://pin.it/xxxx'
   },
   threads: {
     hosts: ['threads.net', 'threads.com'],
@@ -762,7 +763,7 @@ async function fetchYouTubeDirect(videoId, audioOnly = false) {
       };
       const res = await http.post('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', payload, {
         headers: { 'Content-Type': 'application/json', 'User-Agent': cfg.ua },
-        timeout: 5500
+        timeout: 2800
       });
       const data = res.data || {};
       const status = data.playabilityStatus?.status;
@@ -909,53 +910,212 @@ async function fetchYouTubeViaNotube(videoId, format = 'mp4') {
   return firstValidMedia(bases.map((b) => tryBase(b)), 12500);
 }
 
-async function downloadYouTube(url, tracker = null) {
-  const videoId = extractYouTubeId(url);
-  if (!videoId) {
-    tracker?.record('yt-parse', { status: 400, message: 'ID video YouTube tidak ditemukan' });
-    return null;
-  }
+// ---------- 2. .tiktok ----------
+function normalizeTikTokUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.startsWith('//')) return `https:${s}`;
+  if (s.startsWith('/')) return `https://www.tikwm.com${s}`;
+  return s;
+}
 
-  const fromDirect = fetchYouTubeDirect(videoId, false).then((r) => {
-    if (!r) tracker?.record('yt-innertube', { message: 'no direct stream' });
-    return r;
-  });
-
-  const fromNotube = fetchYouTubeViaNotube(videoId, 'mp4').then((r) => {
-    if (!r) tracker?.record('notube-mp4', { message: 'no mp4 link' });
-    return r;
-  });
-
-  const fromDavid = (async () => {
+async function downloadTikTok(url, tracker = null) {
+  const fromTikwm = (async () => {
     try {
-      const res = await http.get(`${PUBLIC_APIS.davidcyrilYtmp4}?url=${encodeURIComponent(url)}`, { timeout: 9000 });
-      const d = res.data?.result || res.data?.data || {};
-      const dlUrl = d.download_url || d.url;
-      if (dlUrl && isSafeRemoteUrl(dlUrl)) {
+      const form = new URLSearchParams({ url, hd: '1' });
+      const res = await http.post(PUBLIC_APIS.tikwm, form.toString(), {
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          Accept: 'application/json, text/plain, */*',
+          'User-Agent': BROWSER_UA,
+          Referer: 'https://www.tikwm.com/'
+        },
+        timeout: 8000
+      });
+      const code = Number(res.data?.code);
+      const msg = String(res.data?.msg || '');
+      if (code !== 0 || !res.data?.data) {
+        const isPriv = /private|deleted|not exist|not found|removed|unavailable|parsing failed/i.test(msg);
+        tracker?.record('tikwm', { status: isPriv ? 404 : res.status, message: msg || 'empty tikwm data', privateOrDeleted: isPriv && /private|deleted|not exist|removed|unavailable/i.test(msg) });
+        return null;
+      }
+      const d = res.data.data;
+      const title = String(d.title || 'TikTok Media').trim().slice(0, 300);
+      const duration = Number(d.duration || 0) || 0;
+      const thumbnailUrl = normalizeTikTokUrl(d.cover || d.origin_cover || '');
+
+      if (Array.isArray(d.images) && d.images.length > 0) {
+        const imgs = d.images.map(normalizeTikTokUrl).filter((u) => u && isSafeRemoteUrl(u));
+        if (imgs.length === 1) {
+          return {
+            success: true,
+            source: 'tikwm-photo',
+            type: 'photo',
+            url: imgs[0],
+            title,
+            requiresBufferUpload: false
+          };
+        }
+        if (imgs.length > 1) {
+          return {
+            success: true,
+            source: 'tikwm-album',
+            type: 'album',
+            items: imgs.slice(0, 10).map((u) => ({ type: 'photo', url: u })),
+            title,
+            requiresBufferUpload: false
+          };
+        }
+      }
+
+      const candidates = [d.hdplay, d.play, d.wmplay]
+        .map(normalizeTikTokUrl)
+        .filter((u, idx, arr) => u && isSafeRemoteUrl(u) && arr.indexOf(u) === idx);
+      if (candidates.length > 0) {
         return {
           success: true,
-          source: 'davidcyril-ytmp4',
+          source: 'tikwm-video',
           type: 'video',
-          url: dlUrl,
-          title: d.title || 'YouTube Video',
-          thumbnailUrl: isSafeRemoteUrl(d.thumbnail) ? d.thumbnail : '',
-          requiresBufferUpload: true
+          url: candidates[0],
+          fallbackUrls: candidates.slice(1),
+          title,
+          duration,
+          thumbnailUrl: isSafeRemoteUrl(thumbnailUrl) ? thumbnailUrl : '',
+          requiresBufferUpload: false
         };
       }
-      tracker?.record('davidcyril-ytmp4', { status: res.status, message: 'empty mp4 url' });
+      tracker?.record('tikwm', { status: res.status, message: 'no video/images in tikwm payload' });
     } catch (err) {
-      tracker?.record('davidcyril-ytmp4', err);
+      tracker?.record('tikwm', err);
+    }
+    return null;
+  })();
+
+  const primary = await fromTikwm;
+  if (primary) return primary;
+
+  const fromHtmlFallback = (async () => {
+    try {
+      const res = await http.get(url, {
+        headers: {
+          'User-Agent': BROWSER_UA,
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+        },
+        timeout: 7000
+      });
+      const finalUrl = res.request?.res?.responseUrl || url;
+      const html = String(res.data || '');
+      if (detectPrivateOrDeleted(res.status, html.slice(0, 3000))) {
+        tracker?.record('tiktok-html', { status: res.status, message: 'video unavailable', privateOrDeleted: true });
+        return null;
+      }
+      const scriptMatch = html.match(/<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/i);
+      if (scriptMatch && scriptMatch[1]) {
+        const parsed = JSON.parse(scriptMatch[1]);
+        const item = parsed?.__DEFAULT_SCOPE__?.['webapp.video-detail']?.itemInfo?.itemStruct;
+        if (item) {
+          const title = String(item.desc || 'TikTok Media').trim().slice(0, 300);
+          const duration = Number(item.video?.duration || 0) || 0;
+          const imgList = (item.imagePost?.images || [])
+            .map((im) => im?.imageURL?.urlList?.[0] || '')
+            .filter((u) => u && isSafeRemoteUrl(u));
+          if (imgList.length === 1) {
+            return { success: true, source: 'tiktok-html-photo', type: 'photo', url: imgList[0], title, requiresBufferUpload: true, headers: { Referer: finalUrl, 'User-Agent': BROWSER_UA } };
+          }
+          if (imgList.length > 1) {
+            return {
+              success: true,
+              source: 'tiktok-html-album',
+              type: 'album',
+              items: imgList.slice(0, 10).map((u) => ({ type: 'photo', url: u })),
+              title,
+              requiresBufferUpload: true,
+              headers: { Referer: finalUrl, 'User-Agent': BROWSER_UA }
+            };
+          }
+          const vidUrl = item.video?.playAddr || item.video?.downloadAddr || '';
+          if (vidUrl && isSafeRemoteUrl(vidUrl)) {
+            return {
+              success: true,
+              source: 'tiktok-html-video',
+              type: 'video',
+              url: vidUrl,
+              title,
+              duration,
+              thumbnailUrl: isSafeRemoteUrl(item.video?.cover) ? item.video.cover : '',
+              requiresBufferUpload: true,
+              headers: { Referer: 'https://www.tiktok.com/', 'User-Agent': BROWSER_UA }
+            };
+          }
+        }
+      }
+      tracker?.record('tiktok-html', { status: res.status, message: 'no itemStruct in tiktok html' });
+    } catch (err) {
+      tracker?.record('tiktok-html', err);
+    }
+    return null;
+  })();
+
+  const fromDavidVerified = (async () => {
+    try {
+      const res = await http.get(`${PUBLIC_APIS.davidcyrilTiktok}?url=${encodeURIComponent(url)}`, { timeout: 6500 });
+      const d = res.data?.result || res.data?.data || {};
+      const title = String(d.title || d.desc || 'TikTok Media').trim().slice(0, 300);
+      const rawImgs = Array.isArray(d.images) ? d.images : (Array.isArray(d.photo) ? d.photo : []);
+      const imgs = rawImgs
+        .map((it) => normalizeTikTokUrl(typeof it === 'string' ? it : (it?.url || '')))
+        .filter((u) => u && isSafeRemoteUrl(u));
+      if (imgs.length === 1) {
+        return { success: true, source: 'davidcyril-tt-photo', type: 'photo', url: imgs[0], title, requiresBufferUpload: false };
+      }
+      if (imgs.length > 1) {
+        return {
+          success: true,
+          source: 'davidcyril-tt-album',
+          type: 'album',
+          items: imgs.slice(0, 10).map((u) => ({ type: 'photo', url: u })),
+          title,
+          requiresBufferUpload: false
+        };
+      }
+      const vids = [d.videoHD, d.video, d.video_hd, d.video_nowm, d.nowm, d.play, d.url]
+        .map((v) => normalizeTikTokUrl(typeof v === 'string' ? v : (v?.url || '')))
+        .filter((u, idx, arr) => u && isSafeRemoteUrl(u) && arr.indexOf(u) === idx);
+      if (vids.length > 0) {
+        const probe = await axios.get(vids[0], {
+          responseType: 'arraybuffer',
+          headers: { Range: 'bytes=0-128', 'User-Agent': BROWSER_UA },
+          timeout: 3500
+        });
+        const head = Buffer.from(probe.data || []).toString('utf8').slice(0, 64).toLowerCase();
+        if (head.includes('<html') || head.includes('access denied') || (probe.data && probe.data.byteLength < 64)) {
+          tracker?.record('davidcyril-tt', { status: 403, message: 'proxy returned access denied html' });
+          return null;
+        }
+        return {
+          success: true,
+          source: 'davidcyril-tt-video',
+          type: 'video',
+          url: vids[0],
+          fallbackUrls: vids.slice(1, 3),
+          title,
+          thumbnailUrl: isSafeRemoteUrl(d.thumbnail || d.cover) ? (d.thumbnail || d.cover) : '',
+          requiresBufferUpload: false
+        };
+      }
+      tracker?.record('davidcyril-tt', { status: res.status, message: 'empty davidcyril tt response' });
+    } catch (err) {
+      tracker?.record('davidcyril-tt', err);
     }
     return null;
   })();
 
   return firstValidMedia([
-    fromDirect,
-    fromNotube,
-    fromDavid,
-    fetchViaSiputzxSavefrom(url, tracker, 'YouTube Video'),
-    fetchViaSiputzx9xBuddy(url, tracker, 'YouTube Video')
-  ], 15000);
+    fromHtmlFallback,
+    fromDavidVerified,
+    fetchViaSiputzxSavefrom(url, tracker, 'TikTok Media'),
+    fetchViaSiputzx9xBuddy(url, tracker, 'TikTok Media')
+  ], 10000);
 }
 
 // ---------- 3. .facebook ----------
@@ -1698,11 +1858,52 @@ async function resolveOfficialSongMetadata(rawQuery) {
   const qLower = query.toLowerCase();
   const qTokens = qLower.replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter((t) => t.length >= 2);
 
-  const [itunesIdRes, itunesUsRes, deezerRes] = await Promise.allSettled([
-    http.get(`https://itunes.apple.com/search?term=${encodeURIComponent(query)}&entity=song&limit=6&country=ID`, { timeout: 5500 }),
-    http.get(`https://itunes.apple.com/search?term=${encodeURIComponent(query)}&entity=song&limit=6&country=US`, { timeout: 5500 }),
-    http.get(`https://api.deezer.com/search?q=${encodeURIComponent(query)}&limit=6`, { timeout: 5500 })
-  ]);
+  const idPromise = http.get(`https://itunes.apple.com/search?term=${encodeURIComponent(query)}&entity=song&limit=6&country=ID`, { timeout: 2800 });
+  const usPromise = http.get(`https://itunes.apple.com/search?term=${encodeURIComponent(query)}&entity=song&limit=6&country=US`, { timeout: 2800 });
+  const dzPromise = http.get(`https://api.deezer.com/search?q=${encodeURIComponent(query)}&limit=6`, { timeout: 2200 });
+
+  // Return promptly once iTunes ID responds with candidates (wait at most 180ms extra for US/Deezer), hard cap 2400ms
+  const raceSettled = await new Promise((resolve) => {
+    let itunesIdRes = { status: 'rejected' };
+    let itunesUsRes = { status: 'rejected' };
+    let deezerRes = { status: 'rejected' };
+    let done = false;
+    let remaining = 3;
+    let graceTimer = null;
+
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (graceTimer) clearTimeout(graceTimer);
+      clearTimeout(hardTimer);
+      resolve([itunesIdRes, itunesUsRes, deezerRes]);
+    };
+
+    const hardTimer = setTimeout(finish, 2400);
+    const checkAll = () => { if (--remaining <= 0) finish(); };
+
+    idPromise
+      .then((v) => {
+        itunesIdRes = { status: 'fulfilled', value: v };
+        if (Array.isArray(v?.data?.results) && v.data.results.length > 0 && !graceTimer) {
+          graceTimer = setTimeout(finish, 180);
+        }
+      })
+      .catch(() => {})
+      .finally(checkAll);
+
+    usPromise
+      .then((v) => { itunesUsRes = { status: 'fulfilled', value: v }; })
+      .catch(() => {})
+      .finally(checkAll);
+
+    dzPromise
+      .then((v) => { deezerRes = { status: 'fulfilled', value: v }; })
+      .catch(() => {})
+      .finally(checkAll);
+  });
+
+  const [itunesIdRes, itunesUsRes, deezerRes] = raceSettled;
 
   const candidates = [];
   const pushItunes = (res, sourceBonus = 0) => {
@@ -1849,26 +2050,28 @@ function scoreSongCandidate(title, uploader, durationSec, sourceBonus, rawQuery,
 }
 
 async function searchYouTubeSongCandidates(queries, rawQuery, meta) {
+  const uniqueQ = [...new Set(queries.filter(Boolean))].slice(0, 2);
   const seen = new Set();
   const collected = [];
-  for (const q of queries) {
-    if (!q) continue;
-    try {
-      const res = await http.post(
+  const results = await Promise.allSettled(
+    uniqueQ.map((q) =>
+      http.post(
         'https://www.youtube.com/youtubei/v1/search?prettyPrint=false',
         {
           query: q,
           context: { client: { clientName: 'WEB', clientVersion: '2.20241126.01.00', hl: 'id', gl: 'ID' } }
         },
-        { headers: { 'Content-Type': 'application/json' }, timeout: 6500 }
-      );
-      for (const item of collectYouTubeVideoRenderers(res.data)) {
-        if (!item.videoId || seen.has(item.videoId)) continue;
-        seen.add(item.videoId);
-        collected.push(item);
-      }
-      if (collected.length >= 12) break;
-    } catch (_) {}
+        { headers: { 'Content-Type': 'application/json' }, timeout: 3200 }
+      )
+    )
+  );
+  for (const r of results) {
+    if (r.status !== 'fulfilled') continue;
+    for (const item of collectYouTubeVideoRenderers(r.value.data)) {
+      if (!item.videoId || seen.has(item.videoId)) continue;
+      seen.add(item.videoId);
+      collected.push(item);
+    }
   }
 
   return collected
@@ -1884,10 +2087,10 @@ let _audiusHostCache = { url: '', expiresAt: 0 };
 async function getAudiusHost() {
   if (_audiusHostCache.url && _audiusHostCache.expiresAt > Date.now()) return _audiusHostCache.url;
   try {
-    const res = await http.get('https://api.audius.co', { timeout: 4500 });
+    const res = await http.get('https://api.audius.co', { timeout: 2500 });
     const picked = res.data?.data?.[0];
     if (picked && isSafeRemoteUrl(picked)) {
-      _audiusHostCache = { url: picked, expiresAt: Date.now() + 60 * 60 * 1000 };
+      _audiusHostCache = { url: picked, expiresAt: Date.now() + 6 * 60 * 60 * 1000 };
       return picked;
     }
   } catch (_) {}
@@ -1899,9 +2102,8 @@ async function fetchAudiusBestSong(queries, rawQuery, meta) {
     const host = await getAudiusHost();
     const seen = new Set();
     const items = [];
-    for (const q of queries.slice(0, 2)) {
-      if (!q) continue;
-      const sr = await http.get(`${host}/v1/tracks/search?query=${encodeURIComponent(q)}`, { timeout: 5500 }).catch(() => null);
+    for (const q of [...new Set(queries.filter(Boolean))].slice(0, 2)) {
+      const sr = await http.get(`${host}/v1/tracks/search?query=${encodeURIComponent(q)}`, { timeout: 3200 }).catch(() => null);
       for (const t of (sr?.data?.data || [])) {
         if (!t || !t.id || seen.has(t.id)) continue;
         seen.add(t.id);
@@ -1910,6 +2112,7 @@ async function fetchAudiusBestSong(queries, rawQuery, meta) {
         const sc = scoreSongCandidate(t.title, t.user?.name || '', dur, 0, rawQuery, meta);
         items.push({ track: t, dur, score: sc });
       }
+      if (items.some((x) => x.score >= 20)) break;
     }
     items.sort((a, b) => b.score - a.score);
     for (const best of items.slice(0, 2)) {
@@ -1941,21 +2144,34 @@ async function fetchAudiusBestSong(queries, rawQuery, meta) {
 }
 
 let _scClientIdCache = { id: '', expiresAt: 0 };
+let _scClientIdInflight = null;
 async function getSoundCloudClientId() {
   if (_scClientIdCache.id && _scClientIdCache.expiresAt > Date.now()) return _scClientIdCache.id;
-  try {
-    const home = await http.get('https://soundcloud.com/', { timeout: 5500, headers: { 'User-Agent': BROWSER_UA } });
-    const scripts = [...String(home.data || '').matchAll(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"']+\.js/g)].map((m) => m[0]);
-    for (const sUrl of scripts.slice(-5)) {
-      const js = await http.get(sUrl, { timeout: 5000 }).catch(() => null);
-      const m = String(js?.data || '').match(/client_id:"([a-zA-Z0-9_-]{24,40})"/);
-      if (m && m[1]) {
-        _scClientIdCache = { id: m[1], expiresAt: Date.now() + 6 * 60 * 60 * 1000 };
-        return m[1];
+  if (_scClientIdInflight) return _scClientIdInflight;
+  _scClientIdInflight = (async () => {
+    try {
+      const home = await http.get('https://soundcloud.com/', { timeout: 3800, headers: { 'User-Agent': BROWSER_UA } });
+      const scripts = [...String(home.data || '').matchAll(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"']+\.js/g)].map((m) => m[0]);
+      const targets = scripts.slice(-6).reverse();
+      if (targets.length === 0) return '';
+      const found = await Promise.any(
+        targets.map(async (sUrl) => {
+          const js = await http.get(sUrl, { timeout: 3000 });
+          const m = String(js?.data || '').match(/client_id:"([a-zA-Z0-9_-]{24,40})"/);
+          if (m && m[1]) return m[1];
+          throw new Error('no cid');
+        })
+      ).catch(() => '');
+      if (found) {
+        _scClientIdCache = { id: found, expiresAt: Date.now() + 12 * 60 * 60 * 1000 };
+        return found;
       }
-    }
-  } catch (_) {}
-  return '';
+    } catch (_) {}
+    return '';
+  })().finally(() => {
+    _scClientIdInflight = null;
+  });
+  return _scClientIdInflight;
 }
 
 async function fetchSoundCloudBestSong(queries, rawQuery, meta) {
@@ -1964,11 +2180,10 @@ async function fetchSoundCloudBestSong(queries, rawQuery, meta) {
     if (!cid) return null;
     const seen = new Set();
     const items = [];
-    for (const q of queries.slice(0, 2)) {
-      if (!q) continue;
+    for (const q of [...new Set(queries.filter(Boolean))].slice(0, 2)) {
       const sr = await http.get('https://api-v2.soundcloud.com/search/tracks', {
         params: { q, client_id: cid, limit: 12 },
-        timeout: 5500
+        timeout: 3500
       }).catch(() => null);
       for (const t of (sr?.data?.collection || [])) {
         if (!t || !t.id || seen.has(t.id) || t.policy !== 'ALLOW') continue;
@@ -1978,6 +2193,7 @@ async function fetchSoundCloudBestSong(queries, rawQuery, meta) {
         const sc = scoreSongCandidate(t.title, t.user?.username || '', dur, t.user?.verified ? 15 : 0, rawQuery, meta);
         items.push({ track: t, dur, score: sc });
       }
+      if (items.some((x) => x.score >= 20)) break;
     }
     items.sort((a, b) => b.score - a.score);
     for (const best of items.slice(0, 2)) {
@@ -1990,7 +2206,7 @@ async function fetchSoundCloudBestSong(queries, rawQuery, meta) {
 
       const resolved = await http.get(chosen.url, {
         params: { client_id: cid, track_authorization: best.track.track_authorization },
-        timeout: 5500
+        timeout: 3500
       }).catch(() => null);
       const streamUrl = resolved?.data?.url;
       if (!streamUrl || !isSafeRemoteUrl(streamUrl)) continue;
@@ -1999,7 +2215,7 @@ async function fetchSoundCloudBestSong(queries, rawQuery, meta) {
         const res = await axios.get(streamUrl, {
           responseType: 'arraybuffer',
           maxContentLength: SAFE_UPLOAD_MAX_BYTES,
-          timeout: 15000
+          timeout: 12000
         }).catch(() => null);
         if (res && res.data && res.data.byteLength > 32768) {
           return {
@@ -2016,7 +2232,7 @@ async function fetchSoundCloudBestSong(queries, rawQuery, meta) {
           };
         }
       } else {
-        const m3u8Res = await http.get(streamUrl, { timeout: 5500 }).catch(() => null);
+        const m3u8Res = await http.get(streamUrl, { timeout: 3500 }).catch(() => null);
         const m3u8Text = String(m3u8Res?.data || '');
         const segUrls = [];
         const initMatch = m3u8Text.match(/#EXT-X-MAP:URI="([^"]+)"/);
@@ -2028,10 +2244,10 @@ async function fetchSoundCloudBestSong(queries, rawQuery, meta) {
         if (segUrls.length === 0) continue;
         const chunks = [];
         let ok = true;
-        for (let i = 0; i < segUrls.length; i += 10) {
-          const batch = segUrls.slice(i, i + 10);
+        for (let i = 0; i < segUrls.length; i += 24) {
+          const batch = segUrls.slice(i, i + 24);
           const bufs = await Promise.all(
-            batch.map((u) => axios.get(u, { responseType: 'arraybuffer', timeout: 7000 }).then((r) => Buffer.from(r.data)))
+            batch.map((u) => axios.get(u, { responseType: 'arraybuffer', timeout: 4500 }).then((r) => Buffer.from(r.data)))
           ).catch(() => null);
           if (!bufs) { ok = false; break; }
           chunks.push(...bufs);
@@ -2064,6 +2280,10 @@ async function downloadSongByTitle(rawQuery, forcedMeta = null) {
   if (!query) return { success: false };
 
   const task = (async () => {
+    // Warm SoundCloud client_id and Audius host in parallel with metadata lookup
+    getSoundCloudClientId().catch(() => '');
+    getAudiusHost().catch(() => '');
+
     const meta = forcedMeta || (await resolveOfficialSongMetadata(query).catch(() => null));
     const ytQueries = [];
     const altQueries = [];
@@ -2101,7 +2321,7 @@ async function downloadSongByTitle(rawQuery, forcedMeta = null) {
       };
     })();
 
-    const fastWin = await firstValidMedia([ytDirectPromise, scPromise, audiusPromise], 11000);
+    const fastWin = await firstValidMedia([scPromise, audiusPromise, ytDirectPromise], 6500);
     if (fastWin) return fastWin;
 
     const ytRanked = await ytRankedPromise;
@@ -2355,7 +2575,7 @@ async function prepareThumbJpeg(thumbnailUrl, maxSize = 320) {
   try {
     const res = await axios.get(thumbnailUrl, {
       responseType: 'arraybuffer',
-      timeout: 4000,
+      timeout: 2000,
       maxContentLength: 5 * 1024 * 1024,
       headers: { 'User-Agent': BROWSER_UA }
     });
@@ -2818,11 +3038,11 @@ async function downloadMedia(platform, rawUrl) {
   const tracker = createAttemptTracker(platform);
 
   const runExtractor = async () => {
+    if (platform === 'tiktok') return downloadTikTok(url, tracker);
     if (platform === 'instagram') return downloadInstagram(url, tracker);
-    if (platform === 'spotify') return downloadSpotify(url, tracker);
-    if (platform === 'youtube') return downloadYouTube(url, tracker);
-    if (platform === 'facebook') return downloadFacebook(url, tracker);
     if (platform === 'pinterest') return downloadPinterest(url, tracker);
+    if (platform === 'spotify') return downloadSpotify(url, tracker);
+    if (platform === 'facebook') return downloadFacebook(url, tracker);
     if (platform === 'threads') return downloadThreads(url, tracker);
     if (platform === 'capcut') return downloadCapCut(url, tracker);
     if (platform === 'am') return downloadAlightMotion(url, tracker);
