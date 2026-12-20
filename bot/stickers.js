@@ -584,45 +584,383 @@ async function createQcSticker(ctx, fromUser, colorKey, rawText) {
   return encodeStaticWebp512(composed, { transparent: true, exactSquare: true });
 }
 
-// ---------- 4. .stikerteksip ----------
+// ---------- 4. .stikerteksip (iPhone WhatsApp Dark Mode) ----------
+const EMOJI_ASSETS_DIR = path.join(__dirname, 'assets', 'emoji');
+const IP_REACTION_EMOJI_FILES = [
+  '1f44d.png',     // 👍
+  '2764-fe0f.png', // ❤️
+  '1f602.png',     // 😂
+  '1f62e.png',     // 😮
+  '1f622.png',     // 😢
+  '1f64f.png'      // 🙏
+];
+const _ipEmojiCache = new Map();
+
+async function getResizedEmojiPng(filename, size) {
+  const key = `${filename}_${size}`;
+  if (_ipEmojiCache.has(key)) return _ipEmojiCache.get(key);
+  const fullPath = path.join(EMOJI_ASSETS_DIR, filename);
+  if (!fs.existsSync(fullPath)) return null;
+  const buf = await sharp(fullPath)
+    .resize(size, size, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
+    .png()
+    .toBuffer();
+  _ipEmojiCache.set(key, buf);
+  return buf;
+}
+
+function getCurrentWibTimeDot() {
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Jakarta',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
+    }).formatToParts(new Date());
+    const hh = (parts.find((p) => p.type === 'hour') || { value: '12' }).value;
+    const mm = (parts.find((p) => p.type === 'minute') || { value: '43' }).value;
+    return `${hh}.${mm}`;
+  } catch (_) {
+    return '12.43';
+  }
+}
+
+function buildIpMenuIconSvg(type, cx, cy, color = '#F2F2F7', scale = 1) {
+  const s = scale.toFixed(3);
+  const t = `translate(${cx.toFixed(2)}, ${cy.toFixed(2)}) scale(${s})`;
+  const sw = '1.8';
+  switch (type) {
+    case 'reply':
+      return `<g transform="${t}" fill="none" stroke="${color}" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M -2 -8 L -10 -1 L -2 6"/>
+        <path d="M -9 -1 L 1 -1 C 6.5 -1 10 2.2 10 7.5 C 7.6 4.4 4.5 3.1 -0.5 3.1 L -2 3.1"/>
+      </g>`;
+    case 'forward':
+      return `<g transform="${t}" fill="none" stroke="${color}" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M 2 -8 L 10 -1 L 2 6"/>
+        <path d="M 9 -1 L -1 -1 C -6.5 -1 -10 2.2 -10 7.5 C -7.6 4.4 -4.5 3.1 0.5 3.1 L 2 3.1"/>
+      </g>`;
+    case 'copy':
+      return `<g transform="${t}" fill="none" stroke="${color}" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="-8" y="-9" width="11" height="13.5" rx="2.2"/>
+        <path d="M -3 -4.5 L 5 -4.5 C 6.2 -4.5 7.2 -3.5 7.2 -2.3 L 7.2 7 C 7.2 8.2 6.2 9.2 5 9.2 L -1.5 9.2 C -2.7 9.2 -3.7 8.2 -3.7 7 L -3.7 -2.3"/>
+      </g>`;
+    case 'note':
+      return `<g transform="${t}" fill="none" stroke="${color}" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="-9" y="-8" width="15" height="14" rx="2.2"/>
+        <line x1="-5.5" y1="-3.5" x2="2.5" y2="-3.5"/>
+        <line x1="-5.5" y1="0.2" x2="0.5" y2="0.2"/>
+        <line x1="-5.5" y1="3.8" x2="-1" y2="3.8"/>
+        <circle cx="5.8" cy="5.2" r="4.5" fill="#262629" stroke="none"/>
+        <circle cx="5.8" cy="5.2" r="4" stroke="${color}" stroke-width="1.5"/>
+        <line x1="5.8" y1="3.2" x2="5.8" y2="7.2" stroke-width="1.5"/>
+        <line x1="3.8" y1="5.2" x2="7.8" y2="5.2" stroke-width="1.5"/>
+      </g>`;
+    case 'star':
+      return `<g transform="${t}" fill="none" stroke="${color}" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round">
+        <polygon points="0,-9.5 2.7,-3.2 9.5,-2.5 4.4,2 5.9,8.7 0,5.2 -5.9,8.7 -4.4,2 -9.5,-2.5 -2.7,-3.2"/>
+      </g>`;
+    case 'trash':
+      return `<g transform="${t}" fill="none" stroke="${color}" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round">
+        <line x1="-8.5" y1="-6" x2="8.5" y2="-6"/>
+        <path d="M -3.5 -6 L -3.5 -8.2 C -3.5 -8.9 -2.9 -9.5 -2.2 -9.5 L 2.2 -9.5 C 2.9 -9.5 3.5 -8.9 3.5 -8.2 L 3.5 -6"/>
+        <path d="M -6.3 -6 L -5.5 7 C -5.4 8.2 -4.4 9.1 -3.2 9.1 L 3.2 9.1 C 4.4 9.1 5.4 8.2 5.5 7 L 6.3 -6"/>
+        <line x1="-2.2" y1="-2.5" x2="-1.9" y2="5.4"/>
+        <line x1="2.2" y1="-2.5" x2="1.9" y2="5.4"/>
+      </g>`;
+    case 'more':
+      return `<g transform="${t}" fill="none" stroke="${color}" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="0" cy="0" r="9.2"/>
+        <circle cx="-4" cy="0" r="1.15" fill="${color}" stroke="none"/>
+        <circle cx="0" cy="0" r="1.15" fill="${color}" stroke="none"/>
+        <circle cx="4" cy="0" r="1.15" fill="${color}" stroke="none"/>
+      </g>`;
+    default:
+      return '';
+  }
+}
+
 async function createStikerTeksIpSticker(rawText) {
-  const text = sanitizeText(rawText, 220);
+  const text = sanitizeText(rawText, 180);
   if (!text) throw new Error('Teks kosong.');
-  const font = getRegularFont();
-  const bold = getBoldFont();
-  if (!font) throw new Error('Font NotoSans tidak ditemukan.');
+  const regFont = getRegularFont();
+  const boldFont = getBoldFont();
+  if (!regFont || !boldFont) throw new Error('Font NotoSans tidak ditemukan.');
 
-  const pad = 34;
-  const maxW = STICKER_SIZE - pad * 2;
-  const maxH = STICKER_SIZE - pad * 2;
-  const layout = fitTextLayout(bold, text, maxW, maxH, {
-    minSize: 22,
-    maxSize: 66,
-    lineHeightRatio: 1.24
-  });
+  const S = STICKER_SIZE;
+  const timeText = getCurrentWibTimeDot();
 
-  const startY = (STICKER_SIZE - layout.totalHeight) / 2;
-  const paths = [];
-  for (let i = 0; i < layout.lines.length; i++) {
-    const line = layout.lines[i];
-    if (!line) continue;
-    const w = measureTextWidth(bold, line, layout.fontSize);
-    const x = (STICKER_SIZE - w) / 2;
-    const baselineY = startY + (i + 0.82) * layout.lineHeight;
-    paths.push(
-      buildTextPathSvg(bold, line, x, baselineY, layout.fontSize, {
-        fill: '#FFFFFF',
-        stroke: '#111827',
-        strokeWidth: Math.max(4, Math.round(layout.fontSize * 0.14))
-      })
-    );
+  // 1. Blurred dark WhatsApp wallpaper background (evokes the reference screenshot in dark mode)
+  const bgSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${S}" height="${S}" viewBox="0 0 ${S} ${S}">
+    <rect width="${S}" height="${S}" fill="#101315"/>
+    <ellipse cx="265" cy="145" rx="220" ry="88" fill="#2A2B26" opacity="0.58"/>
+    <ellipse cx="255" cy="90" rx="145" ry="48" fill="#3D382B" opacity="0.48"/>
+    <rect x="0" y="0" width="${S}" height="52" fill="#171C1F" opacity="0.85"/>
+    <circle cx="118" cy="36" r="24" fill="#32383D" opacity="0.65"/>
+    <ellipse cx="420" cy="285" rx="150" ry="70" fill="#144432" opacity="0.72"/>
+    <ellipse cx="430" cy="365" rx="115" ry="52" fill="#1B5A42" opacity="0.42"/>
+    <circle cx="385" cy="355" r="34" fill="#7D682C" opacity="0.40"/>
+    <circle cx="438" cy="350" r="28" fill="#6F5928" opacity="0.34"/>
+    <ellipse cx="145" cy="400" rx="140" ry="55" fill="#1F2428" opacity="0.55"/>
+    <rect x="28" y="458" width="456" height="44" rx="22" fill="#1C2124" opacity="0.8"/>
+    <circle cx="468" cy="480" r="24" fill="#2F353A" opacity="0.7"/>
+    <rect x="24" y="54" width="388" height="66" rx="33" fill="#000000" opacity="0.42"/>
+  </svg>`;
+
+  const blurredBg = await sharp(Buffer.from(bgSvg))
+    .blur(18)
+    .png()
+    .toBuffer();
+
+  // 2. iOS Status Bar (top)
+  const statusTimePath = buildTextPathSvg(boldFont, timeText, 36, 30, 17.5, { fill: '#F5F5F7' });
+  const statusBarSvg = `
+    ${statusTimePath}
+    <!-- Dual-SIM signal bars + dots -->
+    <g fill="#F5F5F7">
+      <rect x="404" y="21.5" width="3.2" height="5" rx="1"/>
+      <rect x="409.5" y="18.5" width="3.2" height="8" rx="1"/>
+      <rect x="415" y="15.5" width="3.2" height="11" rx="1"/>
+      <rect x="420.5" y="12.5" width="3.2" height="14" rx="1" opacity="0.45"/>
+      <circle cx="405.6" cy="29.5" r="1.4" opacity="0.8"/>
+      <circle cx="411.1" cy="29.5" r="1.4" opacity="0.8"/>
+      <circle cx="416.6" cy="29.5" r="1.4" opacity="0.8"/>
+      <circle cx="422.1" cy="29.5" r="1.4" opacity="0.4"/>
+    </g>
+    <!-- Wi-Fi icon -->
+    <g fill="none" stroke="#F5F5F7" stroke-width="2" stroke-linecap="round">
+      <path d="M 430 18.5 Q 438.5 11.5 447 18.5"/>
+      <path d="M 432.8 22 Q 438.5 17 444.2 22"/>
+      <path d="M 435.7 25.4 Q 438.5 23 441.3 25.4"/>
+    </g>
+    <circle cx="438.5" cy="28.3" r="1.5" fill="#F5F5F7"/>
+    <!-- Battery icon -->
+    <rect x="453" y="15.5" width="25" height="13.5" rx="3.8" fill="none" stroke="#F5F5F7" stroke-opacity="0.6" stroke-width="1.4"/>
+    <rect x="455.2" y="17.7" width="14.5" height="9.1" rx="2" fill="#F5F5F7"/>
+    <path d="M 479.8 19.8 L 479.8 24.7" stroke="#F5F5F7" stroke-opacity="0.55" stroke-width="2" stroke-linecap="round"/>
+  `;
+
+  // 3. Emoji reaction pill (floating dark elevated capsule above chat bubble)
+  const pillX = 28;
+  const pillY = 56;
+  const pillH = 60;
+  const pillW = 382;
+  const emojiSize = 36;
+  const emojiStep = 51;
+  const emojiStartX = pillX + 20;
+  const emojiY = pillY + Math.round((pillH - emojiSize) / 2);
+  const plusCx = pillX + pillW - 31;
+  const plusCy = pillY + Math.round(pillH / 2);
+
+  const pillSvg = `
+    <rect x="${pillX}" y="${pillY + 4}" width="${pillW}" height="${pillH}" rx="30" fill="#000000" opacity="0.34"/>
+    <rect x="${pillX}" y="${pillY}" width="${pillW}" height="${pillH}" rx="30" fill="#262629" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1"/>
+    <circle cx="${plusCx}" cy="${plusCy}" r="20" fill="#3A3A3E"/>
+    <g stroke="#F5F5F7" stroke-width="2.3" stroke-linecap="round">
+      <line x1="${plusCx - 8}" y1="${plusCy}" x2="${plusCx + 8}" y2="${plusCy}"/>
+      <line x1="${plusCx}" y1="${plusCy - 8}" x2="${plusCx}" y2="${plusCy + 8}"/>
+    </g>
+  `;
+
+  // 4. Incoming dark WhatsApp chat bubble
+  const bubbleX = 32;
+  const bubbleY = 128;
+  const bubbleMaxW = 442;
+  const bPadX = 18;
+  const bPadY = 11;
+  const timeFontSize = 13;
+  const timeW = measureTextWidth(regFont, timeText, timeFontSize);
+
+  const singleLineW = measureTextWidth(regFont, text, 21);
+  const fitsSingleLineWithTime =
+    !text.includes('\n') &&
+    (bPadX + singleLineW + 16 + timeW + bPadX <= bubbleMaxW);
+
+  let msgLayout;
+  let bubbleW;
+  let bubbleH;
+  let timeX;
+  let timeBaselineY;
+
+  if (fitsSingleLineWithTime) {
+    const fontSize = 21;
+    msgLayout = { fontSize, lines: [text], lineHeight: 26, totalHeight: 26 };
+    bubbleW = Math.max(150, Math.ceil(bPadX + singleLineW + 18 + timeW + bPadX));
+    bubbleH = 48;
+    timeX = bubbleX + bubbleW - bPadX - timeW;
+    timeBaselineY = bubbleY + bubbleH - 13;
+  } else {
+    msgLayout = fitTextLayout(regFont, text, bubbleMaxW - bPadX * 2, 112, {
+      minSize: 15,
+      maxSize: 20,
+      lineHeightRatio: 1.24
+    });
+    let widest = 0;
+    for (const line of msgLayout.lines) {
+      widest = Math.max(widest, measureTextWidth(regFont, line, msgLayout.fontSize));
+    }
+    const lastLine = msgLayout.lines[msgLayout.lines.length - 1] || '';
+    const lastLineW = measureTextWidth(regFont, lastLine, msgLayout.fontSize);
+    const sameRowTime = lastLineW + 16 + timeW <= (bubbleMaxW - bPadX * 2);
+
+    if (sameRowTime) {
+      bubbleW = Math.min(bubbleMaxW, Math.max(165, Math.ceil(bPadX + Math.max(widest, lastLineW + 16 + timeW) + bPadX)));
+      bubbleH = Math.ceil(bPadY * 2 + msgLayout.totalHeight);
+      timeX = bubbleX + bubbleW - bPadX - timeW;
+      timeBaselineY = bubbleY + bubbleH - 11;
+    } else {
+      bubbleW = Math.min(bubbleMaxW, Math.max(165, Math.ceil(bPadX + widest + bPadX)));
+      bubbleH = Math.ceil(bPadY * 2 + msgLayout.totalHeight + 16);
+      timeX = bubbleX + bubbleW - bPadX - timeW;
+      timeBaselineY = bubbleY + bubbleH - 9;
+    }
   }
 
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${STICKER_SIZE}" height="${STICKER_SIZE}" viewBox="0 0 ${STICKER_SIZE} ${STICKER_SIZE}">
-    ${paths.join('')}
+  const bBottom = bubbleY + bubbleH;
+  const bubbleTailPath =
+    `M ${bubbleX + 20} ${bBottom} ` +
+    `L ${bubbleX - 10} ${bBottom} ` +
+    `Q ${bubbleX} ${bBottom - 5} ${bubbleX} ${bBottom - 16} ` +
+    `L ${bubbleX + 20} ${bBottom - 16} Z`;
+
+  const bubbleTextPaths = [];
+  const textStartY = fitsSingleLineWithTime
+    ? bubbleY + 11
+    : bubbleY + bPadY;
+  for (let i = 0; i < msgLayout.lines.length; i++) {
+    const line = msgLayout.lines[i];
+    if (!line) continue;
+    bubbleTextPaths.push(
+      buildTextPathSvg(
+        regFont,
+        line,
+        bubbleX + bPadX,
+        textStartY + (i + 0.80) * msgLayout.lineHeight,
+        msgLayout.fontSize,
+        { fill: '#F5F5F7' }
+      )
+    );
+  }
+  const bubbleTimePath = buildTextPathSvg(regFont, timeText, timeX, timeBaselineY, timeFontSize, {
+    fill: '#98989D'
+  });
+
+  const bubbleSvg = `
+    <path d="${bubbleTailPath}" fill="#000000" opacity="0.28" transform="translate(0,3)"/>
+    <rect x="${bubbleX}" y="${bubbleY + 3}" width="${bubbleW}" height="${bubbleH}" rx="18" fill="#000000" opacity="0.28"/>
+    <path d="${bubbleTailPath}" fill="#262629"/>
+    <rect x="${bubbleX}" y="${bubbleY}" width="${bubbleW}" height="${bubbleH}" rx="18" fill="#262629" stroke="#FFFFFF" stroke-opacity="0.07" stroke-width="1"/>
+    ${bubbleTextPaths.join('')}
+    ${bubbleTimePath}
+  `;
+
+  // 5. Dark iOS Context Menu Card (adapts height cleanly to available space below bubble)
+  const menuX = 32;
+  const menuY = bubbleY + bubbleH + 13;
+  const maxMenuH = S - 18 - menuY; // Keep clean bottom margin inside 512px
+  const baseMenuH = 304;
+  const menuScale = Math.max(0.72, Math.min(1, maxMenuH / baseMenuH));
+  const menuW = Math.round(272);
+  const menuH = Math.round(baseMenuH * menuScale);
+
+  const menuItems = [
+    { icon: 'reply', lines: ['Balas'], color: '#F2F2F7' },
+    { icon: 'forward', lines: ['Teruskan'], color: '#F2F2F7' },
+    { icon: 'copy', lines: ['Salin'], color: '#F2F2F7' },
+    { icon: 'note', lines: ['Tambah teks', 'ke catatan'], color: '#F2F2F7' },
+    { icon: 'star', lines: ['Beri bintang'], color: '#F2F2F7' },
+    { icon: 'trash', lines: ['Hapus'], color: '#FF453A' },
+    { divider: true },
+    { icon: 'more', lines: ['Lainnya...'], color: '#F2F2F7' }
+  ];
+
+  const menuFontSize = 18 * menuScale;
+  const singleRowH = 37 * menuScale;
+  const doubleRowH = 51 * menuScale;
+  const dividerGap = 11 * menuScale;
+  let curY = menuY + 10 * menuScale;
+  const menuInnerSvgs = [];
+
+  for (const item of menuItems) {
+    if (item.divider) {
+      const lineY = curY + dividerGap * 0.45;
+      menuInnerSvgs.push(
+        `<line x1="${menuX + 18}" y1="${lineY.toFixed(2)}" x2="${menuX + menuW - 18}" y2="${lineY.toFixed(2)}" stroke="#FFFFFF" stroke-opacity="0.11" stroke-width="1"/>`
+      );
+      curY += dividerGap;
+      continue;
+    }
+
+    const rowH = item.lines.length > 1 ? doubleRowH : singleRowH;
+    const centerY = curY + rowH / 2;
+    menuInnerSvgs.push(buildIpMenuIconSvg(item.icon, menuX + 34, centerY, item.color, menuScale * 0.96));
+
+    if (item.lines.length === 1) {
+      menuInnerSvgs.push(
+        buildTextPathSvg(regFont, item.lines[0], menuX + 64, centerY + menuFontSize * 0.34, menuFontSize, {
+          fill: item.color
+        })
+      );
+    } else {
+      const lineStep = menuFontSize * 1.2;
+      const firstBaseline = centerY - lineStep * 0.5 + menuFontSize * 0.34;
+      menuInnerSvgs.push(
+        buildTextPathSvg(regFont, item.lines[0], menuX + 64, firstBaseline, menuFontSize, {
+          fill: item.color
+        })
+      );
+      menuInnerSvgs.push(
+        buildTextPathSvg(regFont, item.lines[1], menuX + 64, firstBaseline + lineStep, menuFontSize, {
+          fill: item.color
+        })
+      );
+    }
+
+    curY += rowH;
+  }
+
+  const menuSvg = `
+    <rect x="${menuX}" y="${menuY + 6}" width="${menuW}" height="${menuH}" rx="20" fill="#000000" opacity="0.38"/>
+    <rect x="${menuX}" y="${menuY}" width="${menuW}" height="${menuH}" rx="20" fill="#262629" fill-opacity="0.96" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1"/>
+    ${menuInnerSvgs.join('')}
+  `;
+
+  // 6. Compose UI overlay + bundled color emoji PNGs, then clip to sleek rounded 512x512 card
+  const overlaySvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${S}" height="${S}" viewBox="0 0 ${S} ${S}">
+    ${statusBarSvg}
+    ${pillSvg}
+    ${bubbleSvg}
+    ${menuSvg}
+    <rect x="0.5" y="0.5" width="${S - 1}" height="${S - 1}" rx="30" fill="none" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1"/>
   </svg>`;
-  const png = await sharp(Buffer.from(svg)).png().toBuffer();
-  return encodeStaticWebp512(png, { transparent: true, exactSquare: true });
+
+  const composites = [{ input: Buffer.from(overlaySvg), top: 0, left: 0 }];
+  for (let i = 0; i < IP_REACTION_EMOJI_FILES.length; i++) {
+    const emojiBuf = await getResizedEmojiPng(IP_REACTION_EMOJI_FILES[i], emojiSize);
+    if (emojiBuf) {
+      composites.push({
+        input: emojiBuf,
+        left: emojiStartX + i * emojiStep,
+        top: emojiY
+      });
+    }
+  }
+
+  const flatCardPng = await sharp(blurredBg)
+    .composite(composites)
+    .png()
+    .toBuffer();
+
+  const roundedMask = Buffer.from(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${S}" height="${S}"><rect x="0" y="0" width="${S}" height="${S}" rx="30" fill="#FFFFFF"/></svg>`
+  );
+
+  const finalPng = await sharp(flatCardPng)
+    .composite([{ input: roundedMask, blend: 'dest-in' }])
+    .png()
+    .toBuffer();
+
+  return encodeStaticWebp512(finalPng, { transparent: true, exactSquare: true });
 }
 
 // ---------- 5. .emojimix ----------
