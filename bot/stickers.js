@@ -510,21 +510,24 @@ async function createQcSticker(ctx, fromUser, colorKey, rawText) {
     'Pengguna'
   ).trim().slice(0, 32);
 
-  const avatarSize = 112;
-  const marginX = 8;
-  const gap = 12;
+  const avatarSize = 80;
+  const marginX = 12;
+  const gap = 10;
+  const rightSafe = 24;
+  const topSafe = 16;
+  const bottomSafe = 54;
   const bubbleX = marginX + avatarSize + gap;
-  const bubbleMaxW = STICKER_SIZE - bubbleX - marginX;
-  const padX = 28;
-  const padTop = 22;
-  const padBot = 24;
-  const nameSize = 38;
+  const bubbleMaxW = STICKER_SIZE - bubbleX - rightSafe;
+  const padX = 22;
+  const padTop = 15;
+  const padBot = 17;
+  const nameSize = 26;
   const innerMaxW = bubbleMaxW - padX * 2;
-  const maxTextH = 340;
+  const maxTextH = STICKER_SIZE - topSafe - bottomSafe - padTop - padBot - Math.ceil(nameSize * 1.18) - 6;
 
-  const textLayout = fitTextLayout(regFont, text, innerMaxW, maxTextH, {
-    minSize: 22,
-    maxSize: 54,
+  const textLayout = fitTextLayout(regFont, text, innerMaxW, Math.max(120, maxTextH), {
+    minSize: 18,
+    maxSize: 34,
     lineHeightRatio: 1.22
   });
 
@@ -534,23 +537,24 @@ async function createQcSticker(ctx, fromUser, colorKey, rawText) {
   for (const line of textLayout.lines) {
     widestLine = Math.max(widestLine, measureTextWidth(regFont, line, textLayout.fontSize));
   }
-  const bubbleW = Math.min(bubbleMaxW, Math.max(240, Math.ceil(widestLine + padX * 2)));
+  const bubbleW = Math.min(bubbleMaxW, Math.max(180, Math.ceil(widestLine + padX * 2)));
   const bubbleH = Math.min(
-    STICKER_SIZE - 24,
-    Math.ceil(padTop + nameSize * 1.18 + 8 + textLayout.totalHeight + padBot)
+    STICKER_SIZE - topSafe - bottomSafe,
+    Math.ceil(padTop + nameSize * 1.18 + 6 + textLayout.totalHeight + padBot)
   );
-  // Fit canvas tightly vertically so Telegram renders the quote bubble large & crisp like the reference
-  const canvasH = Math.max(Math.max(avatarSize, bubbleH) + 20, Math.min(STICKER_SIZE, bubbleH + 24));
-  const bubbleY = Math.round((canvasH - bubbleH) / 2);
+  // Reserve clean bottom-right transparent space so Telegram's floating timestamp never covers the quote card
+  const contentH = Math.max(avatarSize, bubbleH);
+  const canvasH = Math.min(STICKER_SIZE, contentH + topSafe + bottomSafe);
+  const bubbleY = topSafe + Math.max(0, Math.round((contentH - bubbleH) / 2));
   const avatarY = bubbleY + bubbleH - avatarSize;
 
   // Seamless Telegram-style bottom-left tail fused into the rounded bubble corner
   const bBottom = bubbleY + bubbleH;
   const tailPath =
-    `M ${bubbleX + 36} ${bBottom} ` +
-    `L ${bubbleX - 15} ${bBottom} ` +
-    `Q ${bubbleX} ${bBottom - 10} ${bubbleX} ${bBottom - 32} ` +
-    `L ${bubbleX + 36} ${bBottom - 32} Z`;
+    `M ${bubbleX + 26} ${bBottom} ` +
+    `L ${bubbleX - 11} ${bBottom} ` +
+    `Q ${bubbleX} ${bBottom - 8} ${bubbleX} ${bBottom - 24} ` +
+    `L ${bubbleX + 26} ${bBottom - 24} Z`;
 
   const nameSvg = buildTextPathSvg(
     boldFont,
@@ -562,7 +566,7 @@ async function createQcSticker(ctx, fromUser, colorKey, rawText) {
   );
 
   const bodySvgs = [];
-  const bodyStartY = bubbleY + padTop + nameSize * 1.18 + 8;
+  const bodyStartY = bubbleY + padTop + nameSize * 1.18 + 6;
   for (let i = 0; i < textLayout.lines.length; i++) {
     const line = textLayout.lines[i];
     if (!line) continue;
@@ -580,7 +584,7 @@ async function createQcSticker(ctx, fromUser, colorKey, rawText) {
 
   const cardSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${STICKER_SIZE}" height="${canvasH}" viewBox="0 0 ${STICKER_SIZE} ${canvasH}">
     <path d="${tailPath}" fill="${theme.bg}"/>
-    <rect x="${bubbleX}" y="${bubbleY}" width="${bubbleW}" height="${bubbleH}" rx="30" ry="30" fill="${theme.bg}"/>
+    <rect x="${bubbleX}" y="${bubbleY}" width="${bubbleW}" height="${bubbleH}" rx="22" ry="22" fill="${theme.bg}"/>
     ${nameSvg}
     ${bodySvgs.join('')}
   </svg>`;
@@ -611,10 +615,12 @@ async function getResizedEmojiPng(filename, size) {
   if (_ipEmojiCache.has(key)) return _ipEmojiCache.get(key);
   const fullPath = path.join(EMOJI_ASSETS_DIR, filename);
   if (!fs.existsSync(fullPath)) return null;
-  const buf = await sharp(fullPath)
-    .resize(size, size, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
-    .png()
-    .toBuffer();
+  let pipe = sharp(fullPath)
+    .resize(size, size, { fit: 'contain', kernel: 'lanczos3', background: { r: 0, g: 0, b: 0, alpha: 0 } });
+  if (size > 64) {
+    pipe = pipe.sharpen({ sigma: 0.45, m1: 0.4, m2: 0.8 });
+  }
+  const buf = await pipe.png().toBuffer();
   _ipEmojiCache.set(key, buf);
   return buf;
 }
@@ -678,7 +684,7 @@ function buildIpMenuIconSvg(type, cx, cy, color = '#F2F2F7', scale = 1) {
   }
 }
 
-// Bounded cache so running .toimage on a .stikerteksip sticker re-renders true vector HD (555x1200)
+// Bounded cache so running .toimage on a .stikerteksip sticker re-renders true vector HD (1200x2560)
 const _stikerTeksIpMetaCache = new Map();
 const MAX_IP_META_CACHE = 120;
 
@@ -691,20 +697,23 @@ function rememberStikerTeksIpMeta(fileUniqueId, text, timeText) {
   _stikerTeksIpMetaCache.set(String(fileUniqueId), { text, timeText });
 }
 
-async function renderStikerTeksIpFlatPng(rawText, fixedTimeText = null) {
+async function renderStikerTeksIpFlatPng(rawText, fixedTimeText = null, renderScale = 2) {
   const text = sanitizeText(rawText, 180);
   if (!text) throw new Error('Teks kosong.');
   const regFont = getRegularFont();
   const boldFont = getBoldFont();
   if (!regFont || !boldFont) throw new Error('Font NotoSans tidak ditemukan.');
 
-  // Base 2x design canvas (480x1024). Can output crisp HD PNG (555x1200) for .toimage
-  // and lossless 240x512 WebP for Telegram tall sticker.
+  // Logical design space stays 480x1024; SVG rasterizes natively at renderScale (e.g. 960x2048 or 1200x2560)
   const W = 480;
   const H = 1024;
+  const safeScale = Math.max(1, Math.min(3, Number(renderScale) || 2));
+  const outW = Math.round(W * safeScale);
+  const outH = Math.round(H * safeScale);
   const timeText = fixedTimeText || getCurrentWibTimeDot();
 
   // 1. Blurred dark WhatsApp wallpaper background (full-bleed straight edges, no white corner artifacts)
+  // Blur at base 480x1024 and smoothly scale up (fast & banding-free), while vector overlay renders natively at outW x outH.
   const bgSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
     <rect width="${W}" height="${H}" fill="#141316"/>
     <!-- Subtle blurred top header bar & avatar -->
@@ -728,6 +737,7 @@ async function renderStikerTeksIpFlatPng(rawText, fixedTimeText = null) {
 
   const blurredBg = await sharp(Buffer.from(bgSvg))
     .blur(26)
+    .resize(outW, outH, { fit: 'fill', kernel: 'lanczos3' })
     .png()
     .toBuffer();
 
@@ -900,21 +910,22 @@ async function renderStikerTeksIpFlatPng(rawText, fixedTimeText = null) {
   `;
 
   // Full-bleed straight edges (no rounded mask, no white border, no bottom white home bar)
-  const overlaySvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
+  const overlaySvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${outW}" height="${outH}" viewBox="0 0 ${W} ${H}">
     ${statusBarSvg}
     ${pillSvg}
     ${bubbleSvg}
     ${menuSvg}
   </svg>`;
 
+  const scaledEmojiSize = Math.round(emojiSize * safeScale);
   const composites = [{ input: Buffer.from(overlaySvg), top: 0, left: 0 }];
   for (let i = 0; i < IP_REACTION_EMOJI_FILES.length; i++) {
-    const emojiBuf = await getResizedEmojiPng(IP_REACTION_EMOJI_FILES[i], emojiSize);
+    const emojiBuf = await getResizedEmojiPng(IP_REACTION_EMOJI_FILES[i], scaledEmojiSize);
     if (emojiBuf) {
       composites.push({
         input: emojiBuf,
-        left: emojiStartX + i * emojiStep,
-        top: emojiY
+        left: Math.round((emojiStartX + i * emojiStep) * safeScale),
+        top: Math.round(emojiY * safeScale)
       });
     }
   }
@@ -922,16 +933,18 @@ async function renderStikerTeksIpFlatPng(rawText, fixedTimeText = null) {
   const flatCardPng = await sharp(blurredBg)
     .composite(composites)
     .flatten({ background: '#141316' })
-    .png()
+    .png({ compressionLevel: 6 })
     .toBuffer();
 
   return { png: flatCardPng, timeText };
 }
 
 async function createStikerTeksIpSticker(rawText, fixedTimeText = null) {
-  const { png } = await renderStikerTeksIpFlatPng(rawText, fixedTimeText);
+  // Supersample from crisp native 960x2048 vector render down to Telegram's 240x512 tall sticker limit
+  const { png } = await renderStikerTeksIpFlatPng(rawText, fixedTimeText, 2);
   const resized = await sharp(png)
     .resize(240, 512, { fit: 'fill', kernel: 'lanczos3' })
+    .sharpen({ sigma: 0.45, m1: 0.5, m2: 1.0 })
     .toBuffer();
 
   const losslessBuf = await sharp(resized)
@@ -951,12 +964,9 @@ async function createStikerTeksIpSticker(rawText, fixedTimeText = null) {
 }
 
 async function createStikerTeksIpPhotoHD(rawText, fixedTimeText = null) {
-  const { png } = await renderStikerTeksIpFlatPng(rawText, fixedTimeText);
-  // Output crisp HD PNG matching the user's reference photo resolution (555x1200)
-  return sharp(png)
-    .resize(555, 1200, { fit: 'fill', kernel: 'lanczos3' })
-    .png({ compressionLevel: 6 })
-    .toBuffer();
+  // True native vector HD retina render (1200x2560, zero upscaling blur)
+  const { png } = await renderStikerTeksIpFlatPng(rawText, fixedTimeText, 2.5);
+  return png;
 }
 
 // ---------- 5. .emojimix ----------
@@ -1187,7 +1197,7 @@ async function convertStickerToPhotoPng(ctx, sticker) {
   const uniqueId = sticker.file_unique_id ? String(sticker.file_unique_id) : '';
   if (uniqueId && _stikerTeksIpMetaCache.has(uniqueId)) {
     const cached = _stikerTeksIpMetaCache.get(uniqueId);
-    console.log(`[TOIMAGE] Re-rendering .stikerteksip HD 555x1200 for ${uniqueId}`);
+    console.log(`[TOIMAGE] Re-rendering .stikerteksip ultra-HD 1200x2560 for ${uniqueId}`);
     return createStikerTeksIpPhotoHD(cached.text, cached.timeText);
   }
 
@@ -1196,15 +1206,17 @@ async function convertStickerToPhotoPng(ctx, sticker) {
   const h = Number(meta.height || 0);
   const maxSide = Math.max(w, h);
 
-  // Upscale small stickers (e.g. 240x512 tall sticker) smoothly to HD ~1200px so Telegram doesn't blur them fullscreen
+  // Upscale small stickers (e.g. 240x512 tall sticker on cold start) smoothly to crisp 2K HD so Telegram doesn't blur them fullscreen
   if (w > 0 && h > 0 && maxSide <= 600) {
-    const targetMax = h > w * 1.4 ? 1200 : 1024;
+    const isTall = h > w * 1.4;
+    const targetMax = isTall ? 2048 : 1280;
     const scale = targetMax / maxSide;
     const outW = Math.max(1, Math.round(w * scale));
     const outH = Math.max(1, Math.round(h * scale));
+    console.log(`[TOIMAGE] Upscaling ${w}x${h} -> ${outW}x${outH} HD`);
     return sharp(buf)
       .resize(outW, outH, { kernel: 'lanczos3' })
-      .sharpen({ sigma: 0.65, m1: 0.7, m2: 1.5 })
+      .sharpen(isTall ? { sigma: 0.85, m1: 0.9, m2: 2.0 } : { sigma: 0.7, m1: 0.7, m2: 1.5 })
       .png({ compressionLevel: 6 })
       .toBuffer();
   }
