@@ -2576,7 +2576,7 @@ async function handleTelegramWebhook(req, res) {
     if (hasActiveWaitUntil) {
       const outcome = await Promise.race([
         workPromise.then(() => 'done'),
-        new Promise((resolve) => setTimeout(() => resolve('background'), 20000))
+        new Promise((resolve) => setTimeout(() => resolve('background'), 45000))
       ]);
       if (outcome === 'background') {
         vercelWaitUntil(workPromise);

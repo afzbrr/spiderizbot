@@ -1,6 +1,8 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const https = require('https');
+const crypto = require('crypto');
 const { execFile } = require('child_process');
 const axios = require('axios');
 const sharp = require('sharp');
@@ -8,7 +10,10 @@ const opentype = require('opentype.js');
 
 const STICKER_SIZE = 512;
 const STATIC_MAX_BYTES = 500 * 1024;
+const STATIC_HARD_LIMIT_BYTES = 512 * 1024;
 const VIDEO_MAX_BYTES = 250 * 1024;
+const STICKER_RETRY_DELAYS_MS = [1000, 2000, 3000];
+const STICKER_UPLOAD_TIMEOUT_MS = 15000;
 const PROCESSING_TEXT = 'oke siap otw proses abangku, tunggu ya';
 
 const STICKER_COMMANDS = new Set([
@@ -840,9 +845,276 @@ async function createAttpSticker(rawText) {
   }
 }
 
+// ---------- Secure error sanitization & direct HTTPS sendSticker ----------
+function resolveBotToken(ctx) {
+  return String((ctx && ctx.telegram && ctx.telegram.token) || process.env.BOT_TOKEN || '').trim();
+}
+
+function sanitizeErrorMessage(err, token = '') {
+  let msg = '';
+  if (typeof err === 'string') {
+    msg = err;
+  } else if (err) {
+    msg = String(err.description || err.message || err.code || 'error');
+  } else {
+    msg = 'error';
+  }
+
+  const secretTokens = [token, process.env.BOT_TOKEN || ''].filter((t) => t && t.length >= 6);
+  for (const t of secretTokens) {
+    msg = msg.split(t).join('[REDACTED]');
+  }
+
+  msg = msg
+    .replace(/https?:\/\/api\.telegram\.org\/bot[^/\s?#]+(?:\/[^\s?#]*)?/gi, '[telegram-api]')
+    .replace(/https?:\/\/api\.telegram\.org[^\s]*/gi, '[telegram-api]')
+    .replace(/\bbot\d+:[A-Za-z0-9_-]+\b/gi, 'bot[REDACTED]')
+    .replace(/\b\d{6,14}:[A-Za-z0-9_-]{20,}\b/g, '[REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!msg) return 'koneksi terputus';
+  return msg.slice(0, 120);
+}
+
+function isTransientNetworkError(err) {
+  if (!err) return false;
+  const code = String(err.code || (err.cause && err.cause.code) || '').toUpperCase();
+  const msg = String(err.message || err.description || '').toLowerCase();
+  if (['ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'EAI_AGAIN', 'ENOTFOUND', 'ECONNREFUSED', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT'].includes(code)) {
+    return true;
+  }
+  return /socket hang up|econnreset|etimedout|epipe|eai_again|fetch failed|network|timeout|premature close|aborted/i.test(msg);
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function ensureStickerPayload(buffer, filename, options = {}) {
+  const isWebm = String(filename || '').toLowerCase().endsWith('.webm');
+  const uploadName = isWebm ? 'sticker.webm' : 'sticker.webp';
+  const mimeType = isWebm ? 'video/webm' : 'image/webp';
+  let payloadBuf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || []);
+
+  if (!payloadBuf.length) {
+    throw new Error('Buffer stiker kosong.');
+  }
+
+  if (isWebm) {
+    console.log(`[STICKER] Ready ${uploadName} | format=webm | ${(payloadBuf.length / 1024).toFixed(2)} KB (${payloadBuf.length} bytes)`);
+    return { buffer: payloadBuf, filename: uploadName, mimeType, format: 'webm', width: STICKER_SIZE, height: STICKER_SIZE };
+  }
+
+  const { exactSquare = true, transparent = true } = options;
+  let meta = {};
+  try {
+    meta = await sharp(payloadBuf).metadata();
+  } catch (_) {
+    meta = {};
+  }
+
+  const isWebp = meta.format === 'webp';
+  const hasValidSize = exactSquare
+    ? (meta.width === STICKER_SIZE && meta.height === STICKER_SIZE)
+    : (Math.max(meta.width || 0, meta.height || 0) === STICKER_SIZE);
+  const underLimit = payloadBuf.length < STATIC_HARD_LIMIT_BYTES;
+
+  if (!isWebp || !hasValidSize || !underLimit) {
+    const qualities = [82, 70, 58, 46, 34, 24, 16];
+    let reencoded = null;
+    for (const q of qualities) {
+      let pipe = sharp(payloadBuf);
+      if (exactSquare) {
+        pipe = pipe.resize(STICKER_SIZE, STICKER_SIZE, {
+          fit: 'contain',
+          background: transparent ? { r: 0, g: 0, b: 0, alpha: 0 } : { r: 255, g: 255, b: 255, alpha: 1 }
+        });
+      } else {
+        pipe = pipe.resize(STICKER_SIZE, STICKER_SIZE, {
+          fit: 'inside',
+          withoutEnlargement: false
+        });
+      }
+      const candidate = await pipe.webp({ quality: q, effort: 4 }).toBuffer();
+      reencoded = candidate;
+      if (candidate.length < STATIC_HARD_LIMIT_BYTES) break;
+    }
+    payloadBuf = reencoded;
+    meta = await sharp(payloadBuf).metadata();
+  }
+
+  console.log(
+    `[STICKER] Ready ${uploadName} | format=${meta.format || 'unknown'} | ${meta.width || 0}x${meta.height || 0} | ${(payloadBuf.length / 1024).toFixed(2)} KB (${payloadBuf.length} bytes)`
+  );
+
+  if (payloadBuf.length >= STATIC_HARD_LIMIT_BYTES) {
+    throw new Error(`Ukuran stiker melebihi batas 512 KB (${(payloadBuf.length / 1024).toFixed(1)} KB)`);
+  }
+
+  return {
+    buffer: payloadBuf,
+    filename: uploadName,
+    mimeType,
+    format: meta.format || 'webp',
+    width: meta.width || STICKER_SIZE,
+    height: meta.height || STICKER_SIZE
+  };
+}
+
+function uploadStickerDirectHttps(token, chatId, payloadBuf, filename, mimeType, replyParamsJson, timeoutMs = STICKER_UPLOAD_TIMEOUT_MS) {
+  return new Promise((resolve, reject) => {
+    const boundary = `----SpiderizSticker${crypto.randomBytes(10).toString('hex')}`;
+    const parts = [
+      `--${boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n${String(chatId)}\r\n`
+    ];
+    if (replyParamsJson) {
+      parts.push(`--${boundary}\r\nContent-Disposition: form-data; name="reply_parameters"\r\n\r\n${replyParamsJson}\r\n`);
+    }
+    parts.push(
+      `--${boundary}\r\nContent-Disposition: form-data; name="sticker"; filename="${filename}"\r\nContent-Type: ${mimeType}\r\n\r\n`
+    );
+
+    const headBuf = Buffer.from(parts.join(''), 'utf8');
+    const tailBuf = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
+    const bodyBuf = Buffer.concat([headBuf, payloadBuf, tailBuf]);
+
+    // Fresh HTTPS agent per attempt so a dropped/hung socket is never reused
+    const freshAgent = new https.Agent({ keepAlive: false, maxSockets: 1 });
+    let settled = false;
+    let timer = null;
+
+    const cleanupAgent = () => {
+      try { freshAgent.destroy(); } catch (_) {}
+    };
+
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      cleanupAgent();
+      if (err) reject(err);
+      else resolve(val);
+    };
+
+    const req = https.request(
+      {
+        hostname: 'api.telegram.org',
+        port: 443,
+        path: `/bot${token}/sendSticker`,
+        method: 'POST',
+        agent: freshAgent,
+        headers: {
+          'Content-Type': `multipart/form-data; boundary=${boundary}`,
+          'Content-Length': String(bodyBuf.length),
+          Connection: 'close'
+        }
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8');
+          let parsed = null;
+          try { parsed = JSON.parse(raw); } catch (_) {}
+          if (res.statusCode >= 200 && res.statusCode < 300 && parsed && parsed.ok) {
+            return finish(null, parsed.result);
+          }
+          const desc = (parsed && parsed.description) || `HTTP ${res.statusCode}`;
+          const apiErr = new Error(sanitizeErrorMessage(desc, token));
+          apiErr.httpStatus = res.statusCode;
+          apiErr.description = sanitizeErrorMessage(desc, token);
+          apiErr.retryAfter = Number(parsed && parsed.parameters && parsed.parameters.retry_after) || 0;
+          finish(apiErr);
+        });
+        res.on('error', (resErr) => finish(resErr));
+      }
+    );
+
+    timer = setTimeout(() => {
+      const toErr = new Error(`sendSticker timeout setelah ${timeoutMs}ms`);
+      toErr.code = 'ETIMEDOUT';
+      try { req.destroy(toErr); } catch (_) {}
+      finish(toErr);
+    }, timeoutMs);
+
+    req.on('error', (err) => finish(err));
+    req.end(bodyBuf);
+  });
+}
+
 // ---------- Unified command dispatcher ----------
-async function sendStickerFile(ctx, buffer, filename) {
-  return ctx.replyWithSticker({ source: buffer, filename });
+async function sendStickerFile(ctx, buffer, filename, options = {}) {
+  const prepared = await ensureStickerPayload(buffer, filename, options);
+  const token = resolveBotToken(ctx);
+  const chatId = ctx && ctx.chat ? ctx.chat.id : null;
+
+  if (!token || !chatId) {
+    // Fallback only if ctx has no raw token/chatId (e.g., synthetic mock context)
+    return ctx.replyWithSticker({ source: prepared.buffer, filename: prepared.filename, contentType: prepared.mimeType });
+  }
+
+  const isGroup = ctx.chat && (ctx.chat.type === 'group' || ctx.chat.type === 'supergroup');
+  const replyMsgId = isGroup && ctx.message && ctx.message.message_id ? ctx.message.message_id : null;
+  let replyParamsJson = replyMsgId
+    ? JSON.stringify({ message_id: replyMsgId, allow_sending_without_reply: true })
+    : '';
+
+  const maxAttempts = 1 + STICKER_RETRY_DELAYS_MS.length; // 1 awal + 3 retry = 4 percobaan
+  let lastErr = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      let result;
+      try {
+        result = await uploadStickerDirectHttps(
+          token,
+          chatId,
+          prepared.buffer,
+          prepared.filename,
+          prepared.mimeType,
+          replyParamsJson,
+          STICKER_UPLOAD_TIMEOUT_MS
+        );
+      } catch (firstErr) {
+        const msg = sanitizeErrorMessage(firstErr, token);
+        if (replyParamsJson && firstErr.httpStatus === 400 && /reply|message.*not found/i.test(msg)) {
+          replyParamsJson = '';
+          result = await uploadStickerDirectHttps(
+            token,
+            chatId,
+            prepared.buffer,
+            prepared.filename,
+            prepared.mimeType,
+            '',
+            STICKER_UPLOAD_TIMEOUT_MS
+          );
+        } else if (firstErr.httpStatus === 429 && attempt < maxAttempts) {
+          const waitMs = Math.min(Math.max(1, firstErr.retryAfter || 2) * 1000, 6000);
+          console.warn(`[STICKER] 429 rate limit, menunggu ${waitMs}ms sebelum retry ${attempt}/${STICKER_RETRY_DELAYS_MS.length}`);
+          await sleep(waitMs);
+          lastErr = firstErr;
+          continue;
+        } else {
+          throw firstErr;
+        }
+      }
+      console.log(`[STICKER] Sent ${prepared.filename} ok on attempt ${attempt}/${maxAttempts} (${(prepared.buffer.length / 1024).toFixed(2)} KB)`);
+      return result;
+    } catch (err) {
+      lastErr = err;
+      const safeErrMsg = sanitizeErrorMessage(err, token);
+      if (isTransientNetworkError(err) && attempt < maxAttempts) {
+        const delayMs = STICKER_RETRY_DELAYS_MS[attempt - 1];
+        console.warn(`[STICKER] sendSticker gagal (${safeErrMsg}) attempt ${attempt}/${maxAttempts}, retry dalam ${delayMs}ms dengan koneksi baru...`);
+        await sleep(delayMs);
+        continue;
+      }
+      throw new Error(safeErrMsg);
+    }
+  }
+
+  throw new Error(sanitizeErrorMessage(lastErr, token));
 }
 
 function getRepliedText(msg) {
@@ -881,7 +1153,7 @@ async function handleStickerCommand(ctx, cmd, argsText) {
       }
       await ctx.reply(PROCESSING_TEXT);
       const buf = await createBratSticker(input);
-      await sendStickerFile(ctx, buf, 'brat.webp');
+      await sendStickerFile(ctx, buf, 'sticker.webp', { exactSquare: true, transparent: false });
       return true;
     }
 
@@ -892,7 +1164,7 @@ async function handleStickerCommand(ctx, cmd, argsText) {
       }
       await ctx.reply(PROCESSING_TEXT);
       const buf = await createBratVidSticker(input);
-      await sendStickerFile(ctx, buf, 'bratvid.webm');
+      await sendStickerFile(ctx, buf, 'sticker.webm');
       return true;
     }
 
@@ -914,7 +1186,7 @@ async function handleStickerCommand(ctx, cmd, argsText) {
       }
       await ctx.reply(PROCESSING_TEXT);
       const buf = await createQcSticker(ctx, targetUser, colorKey, quoteText);
-      await sendStickerFile(ctx, buf, 'qc.webp');
+      await sendStickerFile(ctx, buf, 'sticker.webp', { exactSquare: true, transparent: true });
       return true;
     }
 
@@ -926,7 +1198,7 @@ async function handleStickerCommand(ctx, cmd, argsText) {
       }
       await ctx.reply(PROCESSING_TEXT);
       const buf = await createStikerTeksIpSticker(text);
-      await sendStickerFile(ctx, buf, 'stikerteksip.webp');
+      await sendStickerFile(ctx, buf, 'sticker.webp', { exactSquare: true, transparent: true });
       return true;
     }
 
@@ -938,7 +1210,7 @@ async function handleStickerCommand(ctx, cmd, argsText) {
       await ctx.reply(PROCESSING_TEXT);
       try {
         const buf = await createEmojiMixSticker(input);
-        await sendStickerFile(ctx, buf, 'emojimix.webp');
+        await sendStickerFile(ctx, buf, 'sticker.webp', { exactSquare: true, transparent: true });
       } catch (err) {
         if (err && err.code === 'EMOJI_MIX_NOT_FOUND') {
           await ctx.reply('Kombinasi emoji itu ga ada abangku, coba emoji lain ya');
@@ -957,7 +1229,7 @@ async function handleStickerCommand(ctx, cmd, argsText) {
       }
       await ctx.reply(PROCESSING_TEXT);
       const buf = await createPhotoSticker(ctx, fileId);
-      await sendStickerFile(ctx, buf, 'stiker.webp');
+      await sendStickerFile(ctx, buf, 'sticker.webp', { exactSquare: false, transparent: true });
       return true;
     }
 
@@ -988,7 +1260,7 @@ async function handleStickerCommand(ctx, cmd, argsText) {
       }
       await ctx.reply(PROCESSING_TEXT);
       const buf = await createAttpSticker(input);
-      await sendStickerFile(ctx, buf, 'attp.webm');
+      await sendStickerFile(ctx, buf, 'sticker.webm');
       return true;
     }
 
@@ -999,15 +1271,16 @@ async function handleStickerCommand(ctx, cmd, argsText) {
       }
       await ctx.reply(PROCESSING_TEXT);
       const buf = await createTtpSticker(input);
-      await sendStickerFile(ctx, buf, 'ttp.webp');
+      await sendStickerFile(ctx, buf, 'sticker.webp', { exactSquare: true, transparent: true });
       return true;
     }
 
     return false;
   } catch (err) {
-    console.error(`[STICKER:${name}] error:`, err && err.stack ? err.stack : err);
+    const safeMsg = sanitizeErrorMessage(err, resolveBotToken(ctx));
+    console.error(`[STICKER:${name}] error:`, safeMsg);
     try {
-      await ctx.reply(`Waduh gagal proses .${name} abangku, coba lagi ya (${String((err && err.message) || 'error').slice(0, 120)})`);
+      await ctx.reply(`Waduh gagal proses .${name} abangku, coba lagi ya (${safeMsg})`);
     } catch (_) {}
     return true;
   }
@@ -1018,6 +1291,12 @@ module.exports = {
   PROCESSING_TEXT,
   QC_THEMES,
   ATTP_COLORS,
+  STICKER_RETRY_DELAYS_MS,
+  sanitizeErrorMessage,
+  isTransientNetworkError,
+  ensureStickerPayload,
+  uploadStickerDirectHttps,
+  sendStickerFile,
   handleStickerCommand,
   createBratSticker,
   createBratVidSticker,
