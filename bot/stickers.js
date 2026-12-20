@@ -285,18 +285,18 @@ async function encodeStaticWebp512(inputBuffer, options = {}) {
 function buildBratSvg(text, wordOpacities = null) {
   const font = getRegularFont();
   if (!font) throw new Error('Font NotoSans tidak ditemukan.');
-  const padX = 28;
-  const padY = 30;
-  const scaleX = 0.80;
-  const scaleY = 1.07;
+  const padX = 22;
+  const padY = 26;
+  const scaleX = 0.74;
+  const scaleY = 1.15;
   const logicalMaxW = (STICKER_SIZE - padX * 2) / scaleX;
   const logicalMaxH = (STICKER_SIZE - padY * 2) / scaleY;
 
   const layout = fitTextLayout(font, text, logicalMaxW, logicalMaxH, {
     minSize: 22,
-    maxSize: 136,
-    lineHeightRatio: 1.06,
-    letterSpacing: -0.8
+    maxSize: 148,
+    lineHeightRatio: 1.10,
+    letterSpacing: -1.0
   });
 
   const paths = [];
@@ -304,18 +304,18 @@ function buildBratSvg(text, wordOpacities = null) {
   for (let i = 0; i < layout.lines.length; i++) {
     const line = layout.lines[i];
     if (!line) continue;
-    const baselineY = (padY / scaleY) + (i + 0.86) * layout.lineHeight;
+    const baselineY = (padY / scaleY) + (i + 0.85) * layout.lineHeight;
     if (!wordOpacities) {
       paths.push(
         buildTextPathSvg(font, line, padX / scaleX, baselineY, layout.fontSize, {
           fill: '#000000',
-          letterSpacing: -0.8
+          letterSpacing: -1.0
         })
       );
     } else {
       const words = line.split(' ');
       let cursorX = padX / scaleX;
-      const spaceW = measureTextWidth(font, ' ', layout.fontSize, -0.8);
+      const spaceW = measureTextWidth(font, ' ', layout.fontSize, -1.0);
       for (let wIdx = 0; wIdx < words.length; wIdx++) {
         const w = words[wIdx];
         const op = wordOpacities[wordCounter] !== undefined ? wordOpacities[wordCounter] : 0;
@@ -323,12 +323,12 @@ function buildBratSvg(text, wordOpacities = null) {
           paths.push(
             buildTextPathSvg(font, w, cursorX, baselineY, layout.fontSize, {
               fill: '#000000',
-              letterSpacing: -0.8,
+              letterSpacing: -1.0,
               opacity: op
             })
           );
         }
-        cursorX += measureTextWidth(font, w, layout.fontSize, -0.8) + spaceW;
+        cursorX += measureTextWidth(font, w, layout.fontSize, -1.0) + spaceW;
         wordCounter++;
       }
     }
@@ -340,15 +340,23 @@ function buildBratSvg(text, wordOpacities = null) {
   </svg>`;
 }
 
+async function encodeCrispWebp(pngBuf, fallbackOpts) {
+  const lossless = await sharp(pngBuf)
+    .webp({ lossless: true, effort: 5 })
+    .toBuffer();
+  if (lossless.length < STATIC_HARD_LIMIT_BYTES) return lossless;
+  return encodeStaticWebp512(pngBuf, fallbackOpts);
+}
+
 async function createBratSticker(rawText) {
   const text = sanitizeText(rawText, 180);
   if (!text) throw new Error('Teks kosong.');
   const svg = buildBratSvg(text, null);
   const png = await sharp(Buffer.from(svg))
+    .blur(0.70)
     .png()
-    .blur(1.25)
     .toBuffer();
-  return encodeStaticWebp512(png, { transparent: false, exactSquare: true });
+  return encodeCrispWebp(png, { transparent: false, exactSquare: true });
 }
 
 // ---------- 2. .bratvid ----------
@@ -358,15 +366,15 @@ async function createBratVidSticker(rawText) {
 
   // Count wrapped words so opacity indices match buildBratSvg line-splitting
   const font = getRegularFont();
-  const scaleX = 0.80;
-  const scaleY = 1.07;
-  const padX = 28;
-  const padY = 30;
+  const scaleX = 0.74;
+  const scaleY = 1.15;
+  const padX = 22;
+  const padY = 26;
   const layout = fitTextLayout(font, text, (STICKER_SIZE - padX * 2) / scaleX, (STICKER_SIZE - padY * 2) / scaleY, {
     minSize: 22,
-    maxSize: 136,
-    lineHeightRatio: 1.06,
-    letterSpacing: -0.8
+    maxSize: 148,
+    lineHeightRatio: 1.10,
+    letterSpacing: -1.0
   });
   const totalWords = layout.lines.reduce((acc, l) => acc + (l ? l.split(' ').length : 0), 0);
   if (totalWords === 0) throw new Error('Teks kosong.');
@@ -391,8 +399,8 @@ async function createBratVidSticker(rawText) {
           opacities.push(1);
         } else {
           const t = (f - startF) / fadeLen;
-          // Smooth fade from light faded (0.18) to solid black (1.0)
-          opacities.push(0.18 + 0.82 * t);
+          // Smooth fade from light faded (0.15) to crisp solid black (1.0)
+          opacities.push(0.15 + 0.85 * t);
         }
       }
       frameSvgs.push(buildBratSvg(text, opacities));
@@ -401,13 +409,13 @@ async function createBratVidSticker(rawText) {
     for (let f = 0; f < frameSvgs.length; f++) {
       const outPath = path.join(dir, `frame_${String(f).padStart(3, '0')}.png`);
       await sharp(Buffer.from(frameSvgs[f]))
-        .blur(1.2)
+        .blur(0.65)
         .png({ compressionLevel: 6 })
         .toFile(outPath);
     }
 
     const webmPath = path.join(dir, 'bratvid.webm');
-    const crfs = [34, 40, 46];
+    const crfs = [26, 32, 38, 44];
     let buf = null;
     for (const crf of crfs) {
       await runFfmpeg([
@@ -502,22 +510,22 @@ async function createQcSticker(ctx, fromUser, colorKey, rawText) {
     'Pengguna'
   ).trim().slice(0, 32);
 
-  const avatarSize = 88;
-  const marginX = 14;
+  const avatarSize = 112;
+  const marginX = 8;
   const gap = 12;
   const bubbleX = marginX + avatarSize + gap;
   const bubbleMaxW = STICKER_SIZE - bubbleX - marginX;
   const padX = 28;
   const padTop = 22;
-  const padBot = 26;
-  const nameSize = 30;
+  const padBot = 24;
+  const nameSize = 38;
   const innerMaxW = bubbleMaxW - padX * 2;
   const maxTextH = 340;
 
   const textLayout = fitTextLayout(regFont, text, innerMaxW, maxTextH, {
-    minSize: 20,
-    maxSize: 44,
-    lineHeightRatio: 1.24
+    minSize: 22,
+    maxSize: 54,
+    lineHeightRatio: 1.22
   });
 
   // Measure actual bubble width tightly to text/name
@@ -526,21 +534,23 @@ async function createQcSticker(ctx, fromUser, colorKey, rawText) {
   for (const line of textLayout.lines) {
     widestLine = Math.max(widestLine, measureTextWidth(regFont, line, textLayout.fontSize));
   }
-  const bubbleW = Math.min(bubbleMaxW, Math.max(220, Math.ceil(widestLine + padX * 2)));
+  const bubbleW = Math.min(bubbleMaxW, Math.max(240, Math.ceil(widestLine + padX * 2)));
   const bubbleH = Math.min(
-    STICKER_SIZE - 36,
-    Math.ceil(padTop + nameSize * 1.18 + 10 + textLayout.totalHeight + padBot)
+    STICKER_SIZE - 24,
+    Math.ceil(padTop + nameSize * 1.18 + 8 + textLayout.totalHeight + padBot)
   );
-  const bubbleY = Math.round((STICKER_SIZE - bubbleH) / 2);
+  // Fit canvas tightly vertically so Telegram renders the quote bubble large & crisp like the reference
+  const canvasH = Math.max(Math.max(avatarSize, bubbleH) + 20, Math.min(STICKER_SIZE, bubbleH + 24));
+  const bubbleY = Math.round((canvasH - bubbleH) / 2);
   const avatarY = bubbleY + bubbleH - avatarSize;
 
   // Seamless Telegram-style bottom-left tail fused into the rounded bubble corner
   const bBottom = bubbleY + bubbleH;
   const tailPath =
-    `M ${bubbleX + 34} ${bBottom} ` +
-    `L ${bubbleX - 14} ${bBottom} ` +
-    `Q ${bubbleX} ${bBottom - 10} ${bubbleX} ${bBottom - 30} ` +
-    `L ${bubbleX + 34} ${bBottom - 30} Z`;
+    `M ${bubbleX + 36} ${bBottom} ` +
+    `L ${bubbleX - 15} ${bBottom} ` +
+    `Q ${bubbleX} ${bBottom - 10} ${bubbleX} ${bBottom - 32} ` +
+    `L ${bubbleX + 36} ${bBottom - 32} Z`;
 
   const nameSvg = buildTextPathSvg(
     boldFont,
@@ -552,7 +562,7 @@ async function createQcSticker(ctx, fromUser, colorKey, rawText) {
   );
 
   const bodySvgs = [];
-  const bodyStartY = bubbleY + padTop + nameSize * 1.18 + 10;
+  const bodyStartY = bubbleY + padTop + nameSize * 1.18 + 8;
   for (let i = 0; i < textLayout.lines.length; i++) {
     const line = textLayout.lines[i];
     if (!line) continue;
@@ -568,9 +578,9 @@ async function createQcSticker(ctx, fromUser, colorKey, rawText) {
     );
   }
 
-  const cardSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${STICKER_SIZE}" height="${STICKER_SIZE}" viewBox="0 0 ${STICKER_SIZE} ${STICKER_SIZE}">
+  const cardSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${STICKER_SIZE}" height="${canvasH}" viewBox="0 0 ${STICKER_SIZE} ${canvasH}">
     <path d="${tailPath}" fill="${theme.bg}"/>
-    <rect x="${bubbleX}" y="${bubbleY}" width="${bubbleW}" height="${bubbleH}" rx="28" ry="28" fill="${theme.bg}"/>
+    <rect x="${bubbleX}" y="${bubbleY}" width="${bubbleW}" height="${bubbleH}" rx="30" ry="30" fill="${theme.bg}"/>
     ${nameSvg}
     ${bodySvgs.join('')}
   </svg>`;
@@ -581,7 +591,7 @@ async function createQcSticker(ctx, fromUser, colorKey, rawText) {
     .png()
     .toBuffer();
 
-  return encodeStaticWebp512(composed, { transparent: true, exactSquare: true });
+  return encodeCrispWebp(composed, { transparent: true, exactSquare: false });
 }
 
 // ---------- 4. .stikerteksip (iPhone WhatsApp Dark Mode) ----------
@@ -668,20 +678,31 @@ function buildIpMenuIconSvg(type, cx, cy, color = '#F2F2F7', scale = 1) {
   }
 }
 
-async function createStikerTeksIpSticker(rawText) {
+// Bounded cache so running .toimage on a .stikerteksip sticker re-renders true vector HD (555x1200)
+const _stikerTeksIpMetaCache = new Map();
+const MAX_IP_META_CACHE = 120;
+
+function rememberStikerTeksIpMeta(fileUniqueId, text, timeText) {
+  if (!fileUniqueId || !text) return;
+  if (_stikerTeksIpMetaCache.size >= MAX_IP_META_CACHE) {
+    const firstKey = _stikerTeksIpMetaCache.keys().next().value;
+    if (firstKey) _stikerTeksIpMetaCache.delete(firstKey);
+  }
+  _stikerTeksIpMetaCache.set(String(fileUniqueId), { text, timeText });
+}
+
+async function renderStikerTeksIpFlatPng(rawText, fixedTimeText = null) {
   const text = sanitizeText(rawText, 180);
   if (!text) throw new Error('Teks kosong.');
   const regFont = getRegularFont();
   const boldFont = getBoldFont();
   if (!regFont || !boldFont) throw new Error('Font NotoSans tidak ditemukan.');
 
-  // Tall portrait phone ratio matching reference (240x512, even dims for clean lossless WebP).
-  // Render at 2x (480x1024) for crisp anti-aliased text/icons, then downsample with lanczos3.
+  // Base 2x design canvas (480x1024). Can output crisp HD PNG (555x1200) for .toimage
+  // and lossless 240x512 WebP for Telegram tall sticker.
   const W = 480;
   const H = 1024;
-  const OUT_W = 240;
-  const OUT_H = 512;
-  const timeText = getCurrentWibTimeDot();
+  const timeText = fixedTimeText || getCurrentWibTimeDot();
 
   // 1. Blurred dark WhatsApp wallpaper background (full-bleed straight edges, no white corner artifacts)
   const bgSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
@@ -904,9 +925,13 @@ async function createStikerTeksIpSticker(rawText) {
     .png()
     .toBuffer();
 
-  // Downscale cleanly with lanczos3 and encode as LOSSLESS WebP so text & icons stay razor-sharp
-  const resized = await sharp(flatCardPng)
-    .resize(OUT_W, OUT_H, { fit: 'fill', kernel: 'lanczos3' })
+  return { png: flatCardPng, timeText };
+}
+
+async function createStikerTeksIpSticker(rawText, fixedTimeText = null) {
+  const { png } = await renderStikerTeksIpFlatPng(rawText, fixedTimeText);
+  const resized = await sharp(png)
+    .resize(240, 512, { fit: 'fill', kernel: 'lanczos3' })
     .toBuffer();
 
   const losslessBuf = await sharp(resized)
@@ -923,6 +948,15 @@ async function createStikerTeksIpSticker(rawText) {
     if (outBuf.length < STATIC_HARD_LIMIT_BYTES) return outBuf;
   }
   return outBuf;
+}
+
+async function createStikerTeksIpPhotoHD(rawText, fixedTimeText = null) {
+  const { png } = await renderStikerTeksIpFlatPng(rawText, fixedTimeText);
+  // Output crisp HD PNG matching the user's reference photo resolution (555x1200)
+  return sharp(png)
+    .resize(555, 1200, { fit: 'fill', kernel: 'lanczos3' })
+    .png({ compressionLevel: 6 })
+    .toBuffer();
 }
 
 // ---------- 5. .emojimix ----------
@@ -1150,6 +1184,31 @@ async function convertStickerToPhotoPng(ctx, sticker) {
     }
   }
 
+  const uniqueId = sticker.file_unique_id ? String(sticker.file_unique_id) : '';
+  if (uniqueId && _stikerTeksIpMetaCache.has(uniqueId)) {
+    const cached = _stikerTeksIpMetaCache.get(uniqueId);
+    console.log(`[TOIMAGE] Re-rendering .stikerteksip HD 555x1200 for ${uniqueId}`);
+    return createStikerTeksIpPhotoHD(cached.text, cached.timeText);
+  }
+
+  const meta = await sharp(buf).metadata().catch(() => ({}));
+  const w = Number(meta.width || 0);
+  const h = Number(meta.height || 0);
+  const maxSide = Math.max(w, h);
+
+  // Upscale small stickers (e.g. 240x512 tall sticker) smoothly to HD ~1200px so Telegram doesn't blur them fullscreen
+  if (w > 0 && h > 0 && maxSide <= 600) {
+    const targetMax = h > w * 1.4 ? 1200 : 1024;
+    const scale = targetMax / maxSide;
+    const outW = Math.max(1, Math.round(w * scale));
+    const outH = Math.max(1, Math.round(h * scale));
+    return sharp(buf)
+      .resize(outW, outH, { kernel: 'lanczos3' })
+      .sharpen({ sigma: 0.65, m1: 0.7, m2: 1.5 })
+      .png({ compressionLevel: 6 })
+      .toBuffer();
+  }
+
   return sharp(buf)
     .resize(4096, 4096, { fit: 'inside', withoutEnlargement: true })
     .png({ compressionLevel: 6 })
@@ -1157,18 +1216,19 @@ async function convertStickerToPhotoPng(ctx, sticker) {
 }
 
 // ---------- 8. .ttp ----------
-function buildCenteredBoldTextSvg(text, colorHex) {
-  const bold = getBoldFont();
-  if (!bold) throw new Error('Font NotoSans-Bold tidak ditemukan.');
-  const pad = 28;
+function buildCenteredTextSvg(text, colorHex, useBold = true) {
+  const font = useBold ? getBoldFont() : getRegularFont();
+  if (!font) throw new Error('Font NotoSans tidak ditemukan.');
+  const pad = 24;
   const maxW = STICKER_SIZE - pad * 2;
   const maxH = STICKER_SIZE - pad * 2;
 
   // Match reference .ttp / .attp look: keep short phrases on one sleek horizontal line when possible
   let layout = null;
-  if (!text.includes('\n') && text.length <= 22) {
-    for (let size = 66; size >= 34; size -= 2) {
-      if (measureTextWidth(bold, text, size) <= maxW) {
+  if (!text.includes('\n') && text.length <= 24) {
+    const topSize = useBold ? 66 : 74;
+    for (let size = topSize; size >= 32; size -= 2) {
+      if (measureTextWidth(font, text, size) <= maxW) {
         const lineHeight = size * 1.2;
         layout = { fontSize: size, lines: [text], lineHeight, totalHeight: lineHeight };
         break;
@@ -1176,9 +1236,9 @@ function buildCenteredBoldTextSvg(text, colorHex) {
     }
   }
   if (!layout) {
-    layout = fitTextLayout(bold, text, maxW, maxH, {
+    layout = fitTextLayout(font, text, maxW, maxH, {
       minSize: 22,
-      maxSize: 64,
+      maxSize: useBold ? 64 : 70,
       lineHeightRatio: 1.2
     });
   }
@@ -1188,11 +1248,11 @@ function buildCenteredBoldTextSvg(text, colorHex) {
   for (let i = 0; i < layout.lines.length; i++) {
     const line = layout.lines[i];
     if (!line) continue;
-    const w = measureTextWidth(bold, line, layout.fontSize);
+    const w = measureTextWidth(font, line, layout.fontSize);
     const x = (STICKER_SIZE - w) / 2;
     const baselineY = startY + (i + 0.84) * layout.lineHeight;
     paths.push(
-      buildTextPathSvg(bold, line, x, baselineY, layout.fontSize, {
+      buildTextPathSvg(font, line, x, baselineY, layout.fontSize, {
         fill: colorHex
       })
     );
@@ -1203,12 +1263,17 @@ function buildCenteredBoldTextSvg(text, colorHex) {
   </svg>`;
 }
 
+function buildCenteredBoldTextSvg(text, colorHex) {
+  return buildCenteredTextSvg(text, colorHex, true);
+}
+
 async function createTtpSticker(rawText) {
   const text = sanitizeText(rawText, 160);
   if (!text) throw new Error('Teks kosong.');
-  const svg = buildCenteredBoldTextSvg(text, '#FFFFFF');
+  // Sleek clean regular sans-serif matching reference contoh .ttp
+  const svg = buildCenteredTextSvg(text, '#FFFFFF', false);
   const png = await sharp(Buffer.from(svg)).png().toBuffer();
-  return encodeStaticWebp512(png, { transparent: true, exactSquare: true });
+  return encodeCrispWebp(png, { transparent: true, exactSquare: true });
 }
 
 // ---------- 9. .attp ----------
@@ -1645,7 +1710,7 @@ async function handleStickerCommand(ctx, cmd, argsText) {
       }
       await ctx.reply(PROCESSING_TEXT);
       const buf = await createQcSticker(ctx, targetUser, colorKey, quoteText);
-      await sendStickerFile(ctx, buf, 'sticker.webp', { exactSquare: true, transparent: true });
+      await sendStickerFile(ctx, buf, 'sticker.webp', { exactSquare: false, transparent: true });
       return true;
     }
 
@@ -1656,8 +1721,11 @@ async function handleStickerCommand(ctx, cmd, argsText) {
         return true;
       }
       await sendProcessingReply(ctx);
-      const buf = await createStikerTeksIpSticker(text);
-      await sendStickerFile(ctx, buf, 'sticker.webp', { exactSquare: false, transparent: false });
+      const timeText = getCurrentWibTimeDot();
+      const buf = await createStikerTeksIpSticker(text, timeText);
+      const sent = await sendStickerFile(ctx, buf, 'sticker.webp', { exactSquare: false, transparent: false });
+      const sentUniqueId = sent && sent.sticker && sent.sticker.file_unique_id;
+      if (sentUniqueId) rememberStikerTeksIpMeta(sentUniqueId, text, timeText);
       return true;
     }
 
