@@ -318,7 +318,7 @@ const {
   MENU_GRUP,
   MENU_FUN,
   MENU_STIKER,
-  MENU_TOOLS,
+  MENU_EDUKASI,
   MENU_ANONYMOUS,
   MENU_RANDOM,
   MENU_AI,
@@ -341,6 +341,20 @@ const {
   FUN_EXTRA_COMMANDS,
   handleFunExtraCommand
 } = require('./fun');
+
+const {
+  EDUKASI_COMMANDS,
+  handleEdukasiCommand
+} = require('./edukasi');
+
+const {
+  parseMenfessFormat,
+  handleMenfessStart,
+  handleFormattedMenfessSubmit,
+  handleMenfessReplyCallback,
+  handleMenfessPendingReply,
+  handleAktivitasMf
+} = require('./menfess');
 
 const {
   ALL_PLAYABLE_GAMES,
@@ -5539,6 +5553,8 @@ if (bot) {
     }
   });
 
+  bot.action(/^mf_reply:(\d+)$/, async (ctx) => handleMenfessReplyCallback(ctx, ctx.match[1]));
+
 
 
   bot.on('new_chat_members', async (ctx) => {
@@ -5624,19 +5640,6 @@ if (bot) {
         return replyMustJoinInfoChannel(ctx);
       }
       return handleStickerCommand(ctx, 'stiker', '');
-    }
-    const isHdCaption = caption.match(/^[./](hd|remini|enhance)(?:@[a-z0-9_]+)?(?:\s|$)/i);
-    if (isHdCaption) {
-      if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
-        return replyMustJoinInfoChannel(ctx);
-      }
-      return handleToolCommand(ctx, isHdCaption[1].toLowerCase(), '', {
-        checkAndUseLimit: () => {
-          const r = useLimit(ctx.from.id, 1);
-          return r.ok ? r : { ok: false, message: LIMIT_EXHAUSTED_TEXT };
-        },
-        refundLimit: () => addLimit(ctx.from.id, 1)
-      });
     }
 
     // Automatic QRIS Payment Verification (no need to DM Owner Faiz)
@@ -5787,19 +5790,6 @@ if (bot) {
       }
 
       const caption = (ctx.message.caption || '').trim().toLowerCase();
-      const vidToolMatch = caption.match(/^[./](tomp3|mp3convert|tovn|toptt|stt|totext)(?:@[a-z0-9_]+)?(?:\s|$)/i);
-      if (vidToolMatch) {
-        if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
-          return replyMustJoinInfoChannel(ctx);
-        }
-        return handleToolCommand(ctx, vidToolMatch[1].toLowerCase(), '', {
-          checkAndUseLimit: () => {
-            const r = useLimit(ctx.from.id, 1);
-            return r.ok ? r : { ok: false, message: LIMIT_EXHAUSTED_TEXT };
-          },
-          refundLimit: () => addLimit(ctx.from.id, 1)
-        });
-      }
       if (/^[./](stiker|sticker|s)(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption)) {
         if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
           return replyMustJoinInfoChannel(ctx);
@@ -5943,19 +5933,6 @@ if (bot) {
         }
         return handleStickerCommand(ctx, 'stiker', '');
       }
-      const docToolMatch = doc && caption.match(/^[./](tomp3|mp3convert|tovn|toptt|stt|totext|hd|remini|enhance)(?:@[a-z0-9_]+)?(?:\s|$)/i);
-      if (docToolMatch) {
-        if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
-          return replyMustJoinInfoChannel(ctx);
-        }
-        return handleToolCommand(ctx, docToolMatch[1].toLowerCase(), '', {
-          checkAndUseLimit: () => {
-            const r = useLimit(ctx.from.id, 1);
-            return r.ok ? r : { ok: false, message: LIMIT_EXHAUSTED_TEXT };
-          },
-          refundLimit: () => addLimit(ctx.from.id, 1)
-        });
-      }
       if (doc && DOWNLOAD_STICKER_MAINTENANCE && (
         (/^[./](stiker|sticker|s)(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption) && mime.startsWith('video/')) ||
         (/^[./]toaudio(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption) && mime.startsWith('video/'))
@@ -5984,20 +5961,6 @@ if (bot) {
       } else if (isPrivateBotBlocked(ctx)) {
         return ctx.reply(PRIVATE_BOT_BLOCKED_TEXT);
       }
-      const caption = (ctx.message.caption || '').trim().toLowerCase();
-      const m = caption.match(/^[./](stt|totext|tovn|toptt|tomp3|mp3convert)(?:@[a-z0-9_]+)?(?:\s|$)/i);
-      if (m) {
-        if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
-          return replyMustJoinInfoChannel(ctx);
-        }
-        return handleToolCommand(ctx, m[1].toLowerCase(), '', {
-          checkAndUseLimit: () => {
-            const r = useLimit(ctx.from.id, 1);
-            return r.ok ? r : { ok: false, message: LIMIT_EXHAUSTED_TEXT };
-          },
-          refundLimit: () => addLimit(ctx.from.id, 1)
-        });
-      }
       if (!isGroupChat(ctx)) {
         const anon = getAnonymousSession(ctx.from.id);
         if (anon && anon.status === 'paired' && anon.partner_id) {
@@ -6016,20 +5979,6 @@ if (bot) {
         if (!ready.ok) return;
       } else if (isPrivateBotBlocked(ctx)) {
         return ctx.reply(PRIVATE_BOT_BLOCKED_TEXT);
-      }
-      const caption = (ctx.message.caption || '').trim().toLowerCase();
-      const m = caption.match(/^[./](stt|totext|tovn|toptt|tomp3|mp3convert)(?:@[a-z0-9_]+)?(?:\s|$)/i);
-      if (m) {
-        if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
-          return replyMustJoinInfoChannel(ctx);
-        }
-        return handleToolCommand(ctx, m[1].toLowerCase(), '', {
-          checkAndUseLimit: () => {
-            const r = useLimit(ctx.from.id, 1);
-            return r.ok ? r : { ok: false, message: LIMIT_EXHAUSTED_TEXT };
-          },
-          refundLimit: () => addLimit(ctx.from.id, 1)
-        });
       }
       if (!isGroupChat(ctx)) {
         const anon = getAnonymousSession(ctx.from.id);
@@ -6441,8 +6390,9 @@ if (bot) {
       const cleanBotUname = botUsername.replace(/^@/, '').toLowerCase();
       const slashAllowedCmds = new Set([
         'menu', 'me', 'help', 'pasangantoday', 'jadian', 'couplegc', 'lagu', 'play', 'song', 'mp3',
-        'menudownload', 'menustiker', 'menusticker', 'menutools', 'stiker', 'sticker', 's', 'brat', 'bratvid', 'ttp', 'attp',
-        'tomp3', 'mp3convert', 'tovn', 'toptt', 'tts', 'stt', 'totext', 'hd', 'remini', 'enhance', 'translate', 'tr', 'kalkulator', 'calc', 'hitung',
+        'menudownload', 'menustiker', 'menusticker', 'menuedukasi', 'menuedu', 'stiker', 'sticker', 's', 'brat', 'bratvid', 'ttp', 'attp',
+        'kbbi', 'sinonim', 'antonim', 'artimimpi', 'cekjin', 'menfess', 'mf',
+        'translate', 'tr', 'kalkulator', 'calc', 'hitung',
         'qc', 'qc2', 'stikergc', 'stikerteks', 'stikerssip', 'stikercampuran',
         'stikerteksip', 'stikerteksip2', 'emojimix', 'toimage', 'toimg', 'wm',
         'instagram', 'ig', 'tiktok', 'tt', 'spotify', 'facebook', 'fb',
@@ -6647,6 +6597,11 @@ if (bot) {
         argsText = m[1];
       }
 
+      // Hidden owner-only command (no channel-check hint, no coin reward for non-owners)
+      if (cmd === 'aktivitasmf') {
+        return handleAktivitasMf(ctx);
+      }
+
       if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
         return replyMustJoinInfoChannel(ctx);
       }
@@ -6681,7 +6636,7 @@ if (bot) {
         if (sub === 'grup') return ctx.reply(MENU_GRUP);
         if (sub === 'fun') return ctx.reply(MENU_FUN);
         if (sub === 'stiker' || sub === 'sticker') return ctx.reply(MENU_STIKER);
-        if (sub === 'tools' || sub === 'tool') return ctx.reply(MENU_TOOLS);
+        if (sub === 'edukasi' || sub === 'edu') return ctx.reply(MENU_EDUKASI);
         if (sub === 'anonymous' || sub === 'anon') return ctx.reply(MENU_ANONYMOUS);
         if (sub === 'random') return ctx.reply(MENU_RANDOM);
         if (sub === 'ai') return ctx.reply(MENU_AI);
@@ -6693,7 +6648,7 @@ if (bot) {
       if (cmd === 'menugrup') return ctx.reply(MENU_GRUP);
       if (cmd === 'menufun') return ctx.reply(MENU_FUN);
       if (cmd === 'menustiker' || cmd === 'menusticker') return ctx.reply(MENU_STIKER);
-      if (cmd === 'menutools' || cmd === 'menutool') return ctx.reply(MENU_TOOLS);
+      if (cmd === 'menuedukasi' || cmd === 'menuedu') return ctx.reply(MENU_EDUKASI);
       if (cmd === 'menuanonymous' || cmd === 'menuanon') return ctx.reply(MENU_ANONYMOUS);
       if (cmd === 'menurandom') return ctx.reply(MENU_RANDOM);
       if (cmd === 'menuai') return ctx.reply(MENU_AI);
@@ -7898,6 +7853,25 @@ if (bot) {
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
         return handleFunExtraCommand(ctx, cmd, argsText, displayNameWithOwner(freshUser));
+      }
+
+      // --- EDUKASI COMMANDS (bot/edukasi.js) ---
+      if (EDUKASI_COMMANDS.has(cmd)) {
+        return handleEdukasiCommand(ctx, cmd, argsText, {
+          checkAndUseLimit: () => {
+            const r = useLimit(ctx.from.id, 1);
+            return r.ok ? r : { ok: false, message: LIMIT_EXHAUSTED_TEXT };
+          },
+          refundLimit: () => addLimit(ctx.from.id, 1)
+        });
+      }
+
+      // --- MENFESS (bot/menfess.js) ---
+      if (cmd === 'menfess' || cmd === 'mf') {
+        return handleMenfessStart(ctx);
+      }
+      if (cmd === 'batal' && !isGroupChat(ctx)) {
+        if (await handleMenfessPendingReply(ctx, '.batal', freshUser)) return;
       }
 
       // --- AI COMMANDS (GEMINI SERVER-SIDE) ---
@@ -9226,8 +9200,19 @@ if (bot) {
       return ctx.reply(MENU_DOWNLOAD);
     }
 
-    // 5. Non-command text in Private: Anonymous Paired Chat
+    // 5. Non-command text in Private: Menfess Reply/Submit, then Anonymous Paired Chat
     if (!isGroupChat(ctx)) {
+      if (await handleMenfessPendingReply(ctx, text, user)) return;
+      const parsedMf = parseMenfessFormat(text);
+      if (parsedMf) {
+        return handleFormattedMenfessSubmit(ctx, parsedMf, user, {
+          checkAndUseLimit: () => {
+            const r = useLimit(ctx.from.id, 1);
+            return r.ok ? r : { ok: false, message: LIMIT_EXHAUSTED_TEXT };
+          },
+          refundLimit: () => addLimit(ctx.from.id, 1)
+        });
+      }
       const anon = getAnonymousSession(ctx.from.id);
       if (anon && anon.status === 'paired' && anon.partner_id) {
         try {

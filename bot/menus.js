@@ -36,7 +36,7 @@ function getMainMenu(user, isOwnerFlag) {
 │ ▸ .menu grup
 │ ▸ .menu fun
 │ ▸ .menu stiker
-│ ▸ .menu tools
+│ ▸ .menu edukasi
 │ ▸ .menu anonymous
 │ ▸ .menu random
 │ ▸ .menu ai
@@ -128,6 +128,8 @@ const MENU_FUN = `╭━━〔 ✨ MENU FUN 〕━━
 │ ▸ .puisi
 │ ▸ .faktaunik
 │ ▸ .katabijak
+│ ▸ .artimimpi
+│ ▸ .cekjin
 │ ▸ .kuisrandom
 │ ▸ .kuismatematika
 │ ▸ .kuisislami
@@ -156,14 +158,10 @@ const MENU_STIKER = `╭━━〔 🖼 MENU STIKER 〕━━
 │ ▸ .ttp
 ╰━━━━━━━━━━━━━━━━━━`;
 
-const MENU_TOOLS = `╭━━〔 🛠 MENU TOOLS 〕━━
-│ ▸ .tomp3 (reply/kirim video jadi mp3)
-│ ▸ .tovn (reply/kirim video jadi voice note)
-│ ▸ .tts (reply/kirim teks jadi suara)
-│ ▸ .stt (reply/kirim voice note jadi tulisan)
-│ ▸ .hd (reply foto/kirim foto jadi jernih)
-│ ▸ .translate
-│ ▸ .kalkulator
+const MENU_EDUKASI = `╭━━〔 📚 MENU EDUKASI 〕━━
+│ ▸ .kbbi
+│ ▸ .sinonim
+│ ▸ .antonim
 ╰━━━━━━━━━━━━━━━━━━`;
 
 const MENU_ANONYMOUS = `╭━━〔 🎭 MENU ANONYMOUS 〕━━
@@ -181,6 +179,9 @@ Khusus chat pribadi bot aja.
 
 const MENU_RANDOM = `╭━━〔 🧩 MENU RANDOM 〕━━
 │ ▸ .igstalk (username ig)
+│ ▸ .menfess
+│ ▸ .translate
+│ ▸ .kalkulator
 │ ▸ .buylimit
 │ ▸ .buycoin
 │ ▸ /buatgiveaway
@@ -243,7 +244,7 @@ module.exports = {
   MENU_GRUP,
   MENU_FUN,
   MENU_STIKER,
-  MENU_TOOLS,
+  MENU_EDUKASI,
   MENU_ANONYMOUS,
   MENU_RANDOM,
   MENU_AI,

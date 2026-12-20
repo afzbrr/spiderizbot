@@ -11,11 +11,6 @@ const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const TOOLS_COMMANDS = new Set([
-  'tomp3', 'mp3convert',
-  'tovn', 'toptt',
-  'tts',
-  'stt', 'totext',
-  'hd', 'remini', 'enhance',
   'translate', 'tr',
   'kalkulator', 'calc', 'hitung'
 ]);

@@ -7,7 +7,9 @@ const FUN_EXTRA_COMMANDS = new Set([
   'pantun',
   'puisi',
   'faktaunik',
-  'katabijak'
+  'katabijak',
+  'artimimpi',
+  'cekjin'
 ]);
 
 // Non-repeating shuffle bag per category so answers never repeat until pool exhausts
@@ -288,6 +290,74 @@ const KATA_BIJAK_LIST = [
   'Setiap hari adalah kesempatan baru untuk menjadi versi dirimu yang lebih bijak dari kemarin.'
 ];
 
+const ARTI_MIMPI_LIST = [
+  'Mimpi dikejar anjing: tandanya kamu lagi menghindari tanggung jawab atau ada teman yang nagih janji lama (canda, bisa juga sinyal cemas).',
+  'Mimpi gigi copot: katanya mau ada perubahan besar atau cuma tanda semalam tidurmu kegigit bantal terlalu keras.',
+  'Mimpi ketemu mantan: bukan berarti dia kangen, otakmu cuma lagi nge-archive file lama biar RAM nggak penuh.',
+  'Mimpi jatuh dari tempat tinggi: tubuhmu lagi kaget pas masuk fase tidur dalam, biasanya karena kecapekan atau stres ringan.',
+  'Mimpi dapat uang banyak: pertanda semangat cari rezeki lagi tinggi — tapi pas bangun jangan lupa tetep kerja ya!',
+  'Mimpi terbang bebas di langit: menandakan kamu lagi ingin bebas dari tekanan dan beban pikiran belakangan ini.',
+  'Mimpi ujian padahal udah lulus: otakmu lagi ngingetin ada hal penting yang merasa belum kamu persiapkan maksimal.',
+  'Mimpi melihat air jernih: pertanda baik! Hati dan pikiranmu lagi menuju fase yang lebih tenang dan jernih.',
+  'Mimpi makan enak sepuasnya: kemungkinan besar kamu tidur dalam keadaan laper, bangun-bangun langsung cari mie instan.',
+  'Mimpi digigit ular: menurut primbon ada seseorang yang diam-diam memperhatikanmu; bisa rezeki, bisa juga gebetan!',
+  'Mimpi tersesat di jalan asing: kamu lagi bingung menentukan pilihan penting, coba tenang dulu sebelum ambil keputusan.',
+  'Mimpi tertawa terbahak-bahak: hati-hati, kadang mimpi kebalikannya — jadi siapin tisu sekaligus humor biar tetap santuy.',
+  'Mimpi rumah kebanjiran: bisa melambangkan emosi yang meluap-luap atau pertanda rezeki deras masuk (asal bukan tagihan).',
+  'Mimpi telat datang ke acara penting: kamu lagi takut mengecewakan orang terdekat atau terlalu perfeksionis akhir-akhir ini.',
+  'Mimpi nemu kucing lucu: pertanda bakal ada kejutan kecil yang bikin harimu lebih hangat dan menyenangkan.',
+  'Mimpi menangis di tengah keramaian: tandanya ada perasaan terpendam yang butuh kamu ceritakan ke orang yang dipercaya.',
+  'Mimpi ketemu artis idola: kreativitas & rasa percaya dirimu lagi naik! Manfaatkan buat berkarya.',
+  'Mimpi HP hilang: simbol kamu terlalu bergantung pada komunikasi atau takut ketinggalan kabar penting.',
+  'Mimpi naik gunung sampai puncak: sebentar lagi usaha panjangmu akan membuahkan hasil manis yang membanggakan.',
+  'Mimpi berenang di laut luas: melambangkan keberanianmu menghadapi tantangan baru yang lebih besar.',
+  'Mimpi potong rambut: tandanya kamu siap melepas masa lalu dan membuka lembaran hidup yang baru.',
+  'Mimpi hujan deras di malam hari: simbol pembersihan hati — masalah yang bikin sesak perlahan bakal mereda.',
+  'Mimpi lupa pakai baju di tempat umum: klasik! Tanda lagi merasa rentan atau takut dinilai orang lain.',
+  'Mimpi melihat pelangi: kabar baik! Harapan yang sempat redup akan segera menemukan jalannya.',
+  'Mimpi jalan kaki jauh banget: menandakan proses panjang yang sedang kamu jalani, sabar sedikit lagi sampai tujuan.',
+  'Mimpi dikasih bunga: pertanda ada apresiasi atau rasa sayang dari orang di sekitarmu yang mungkin tak terucap.',
+  'Mimpi dikejar hantu tapi nggak bisa lari: biasanya stres menumpuk; coba atur jam tidur dan kurangi begadang.',
+  'Mimpi naik pesawat: cita-cita besar sedang tumbuh di pikiranmu — saatnya bikin langkah nyata pertama!',
+  'Mimpi kura-kura atau hewan lambat: semesta berbisik "nggak perlu buru-buru, konsisten aja pasti nyampe."',
+  'Mimpi nonton konser ramai: kamu lagi kangen hiburan dan butuh waktu quality time bareng teman-teman.'
+];
+
+const CEK_JIN_LIST = [
+  'Jin Tomang Cabang WiFi — hobinya nyolong sinyal tetangga pas jam 12 malem.',
+  'Jin Sultan Gabut — kerjanya cuma scroll e-commerce tapi nggak pernah checkout.',
+  'Jin Rebahan Abadi — paling alergi sama kalimat "ayo mandi & produktif".',
+  'Jin Kopi Susu Gula Aren — nggak bisa ngapa-ngapain sebelum kena es kopi.',
+  'Jin Penunggu Kulkas — tiap tengah malam ngecek kulkas padahal isinya tetep air putih.',
+  'Jin Overthinking 5G — masalah sekecil kerupuk melempem dipikirin sampe 3 hari.',
+  'Jin Tukang Ghosting — muncul 2 detik, ilang 2 minggu, balik cuma bilang "eh maaf ketiduran".',
+  'Jin Stiker Receh — koleksinya lebih banyak daripada chat penting di HP.',
+  'Jin Salah Kirim — spesialis kirim stiker kocak ke grup keluarga besar.',
+  'Jin Diskon Tanggal Kembar — matanya langsung merah tiap jam 00:00 promo mulai.',
+  'Jin Mie Instan Jam 2 Pagi — kalau udah lapar imannya goyah seketika.',
+  'Jin Pengamat Grup (CCTV) — selalu baca semua chat tapi nggak pernah nimbrung.',
+  'Jin Tukang Bilang "OTW" — padahal baru bangun tidur dan handuk aja belum disentuh.',
+  'Jin Alarm 15 Kali — pasang alarm dari jam 5 pagi, bangunnya tetep jam 8.',
+  'Jin Penunggu Charger — panik luar biasa begitu baterai HP turun ke 29%.',
+  'Jin Baperan Santuy — bilangnya "nggak apa-apa", tapi hatinya lagi konser lagu galau.',
+  'Jin Pembawa Hoki — ke mana-mana selalu dapet parkiran kosong dan gorengan paling gede.',
+  'Jin Pengkoleksi Tab Browser — buka 47 tab Chrome dan semua katanya "penting banget".',
+  'Jin Karaoke Kamar Mandi — suaranya merdu di kamar mandi, fals di dunia nyata.',
+  'Jin Raja Promo Ongkir — rela beli barang tambahan Rp15.000 demi hemat ongkir Rp5.000.',
+  'Jin Anti-Spill — mukanya polos tapi tahu semua gosip terbaru di seantero grup.',
+  'Jin Penjaga Dompet — teriak keras setiap kali majikannya hampir beli barang nggak penting.',
+  'Jin Mode Pesawat — kalau udah capek sosial langsung ngilang tanpa pamit.',
+  'Jin Tukang Ngemil — mulut nggak bisa diem padahal baru makan nasi 20 menit lalu.',
+  'Jin Nostalgia — tiba-tiba kangen masa sekolah padahal dulu paling sering ngeluh PR.',
+  'Jin Paling Sabar — tetep kalem walau sinyal ilang pas lagi di titik paling seru game.',
+  'Jin Penunggu Kasur — memiliki gravitasi 10x lipat di hari Senin pagi.',
+  'Jin Pembisik "Check Out Aja" — dalang utama di balik saldo e-wallet yang sering kritis.',
+  'Jin Sok Sibuk — buka tutup aplikasi yang sama 12 kali padahal nggak ada notif.',
+  'Jin Berwibawa — auranya keren banget, bikin orang sungkan kalau mau ngutang.',
+  'Jin Detektif Stalking — bisa nemu akun asli cuma dari bayangan gelas di foto story.',
+  'Jin Penyebar Tawa — keberadaannya selalu bikin suasana chat yang garing jadi pecah!'
+];
+
 function handleFunExtraCommand(ctx, rawCmd, argsText, userDisplayName) {
   const cmd = String(rawCmd || '').toLowerCase();
   if (!FUN_EXTRA_COMMANDS.has(cmd)) return null;
@@ -306,6 +376,39 @@ function handleFunExtraCommand(ctx, rawCmd, argsText, userDisplayName) {
     const target = resolveTargetName(ctx, argsText, userDisplayName);
     const verdict = pickNoRepeat('cekimut', IMUT_VERDICTS);
     return ctx.reply(`🥺 CEK IMUT\n\nNama: ${target}\nHasil: ${verdict}`);
+  }
+  if (cmd === 'cekjin') {
+    const target = resolveTargetName(ctx, argsText, userDisplayName);
+    const jin = pickNoRepeat('cekjin', CEK_JIN_LIST);
+    return ctx.reply(`🧞 CEK JIN PENDAMPING\n\nNama: ${target}\nJin: ${jin}`);
+  }
+  if (cmd === 'artimimpi') {
+    const topic = String(argsText || '').trim();
+    if (!topic) {
+      const meaning = pickNoRepeat('artimimpi', ARTI_MIMPI_LIST);
+      return ctx.reply(`🌙 ARTI MIMPI HARI INI\n\n${meaning}`);
+    }
+    const words = topic
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((w) => w.length >= 3 && !['mimpi', 'yang', 'dan', 'atau', 'dengan', 'di', 'ke', 'dari', 'naik', 'lihat', 'melihat', 'dapat', 'ada', 'jadi', 'masuk', 'keluar', 'bisa', 'pakai', 'buat', 'lagi', 'sama', 'mau', 'akan'].includes(w));
+    const matched = words.length
+      ? ARTI_MIMPI_LIST.filter((entry) => {
+          const head = entry.split(':')[0].toLowerCase();
+          return words.some((w) => head.includes(w));
+        })
+      : [];
+    const generalFallbacks = [
+      'Menurut tafsir mimpi modern, mimpi ini menggambarkan ada emosi atau harapan terpendam yang sedang kamu proses belakangan ini.',
+      'Pertanda kamu lagi butuh istirahat cukup dan jeda sebentar dari rutinitas biar pikiran kembali segar!',
+      'Simbol perubahan suasana hati: ada hal baru yang pelan-pelan mendekat, jadi tetap tenang dan siap-siap ya.',
+      'Bisa jadi otakmu cuma merangkum potongan aktivitas & pikiran acak kemarin, atau sinyal agar kamu lebih peka sama orang sekitar.',
+      'Kalau suasananya terasa bikin tegang di mimpi, biasanya justru kebalikannya di dunia nyata: masalah yang ada bakal segera menemukan jalan keluar.'
+    ];
+    const meaning = matched.length
+      ? pickNoRepeat('artimimpi_match', matched)
+      : pickNoRepeat('artimimpi_gen', generalFallbacks);
+    return ctx.reply(`🌙 ARTI MIMPI: ${topic}\n\n${meaning}`);
   }
   if (cmd === 'pantun') {
     const p = pickNoRepeat('pantun', PANTUN_LIST);

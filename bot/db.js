@@ -226,6 +226,33 @@ function initDb() {
       PRIMARY KEY (group_id, user_id)
     );
 
+    CREATE TABLE IF NOT EXISTS menfess_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      thread_id INTEGER DEFAULT 0,
+      parent_id INTEGER DEFAULT 0,
+      sender_id TEXT NOT NULL,
+      sender_name TEXT DEFAULT '',
+      sender_username TEXT DEFAULT '',
+      receiver_id TEXT NOT NULL,
+      receiver_name TEXT DEFAULT '',
+      receiver_username TEXT DEFAULT '',
+      alias_from TEXT DEFAULT 'Anonim',
+      message TEXT NOT NULL,
+      is_reply INTEGER DEFAULT 0,
+      created_at INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS menfess_reply_state (
+      user_id TEXT PRIMARY KEY,
+      menfess_id INTEGER NOT NULL,
+      thread_id INTEGER DEFAULT 0,
+      target_id TEXT NOT NULL,
+      target_username TEXT DEFAULT '',
+      target_name TEXT DEFAULT '',
+      alias_label TEXT DEFAULT 'Anonim',
+      updated_at INTEGER
+    );
+
     CREATE TABLE IF NOT EXISTS group_requests (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       group_id TEXT NOT NULL,
@@ -2263,6 +2290,94 @@ function resetGroupWarns(groupId, userId) {
   db.prepare('DELETE FROM group_warns WHERE group_id = ? AND user_id = ?').run(String(groupId), String(userId));
 }
 
+function createMenfessLog({
+  threadId = 0,
+  parentId = 0,
+  senderId,
+  senderName = '',
+  senderUsername = '',
+  receiverId,
+  receiverName = '',
+  receiverUsername = '',
+  aliasFrom = 'Anonim',
+  message,
+  isReply = 0
+}) {
+  const now = Date.now();
+  const info = db.prepare(`
+    INSERT INTO menfess_logs (
+      thread_id, parent_id, sender_id, sender_name, sender_username,
+      receiver_id, receiver_name, receiver_username, alias_from, message, is_reply, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    Number(threadId) || 0,
+    Number(parentId) || 0,
+    String(senderId),
+    String(senderName || ''),
+    String(senderUsername || '').replace(/^@+/, ''),
+    String(receiverId),
+    String(receiverName || ''),
+    String(receiverUsername || '').replace(/^@+/, ''),
+    String(aliasFrom || 'Anonim').slice(0, 60),
+    String(message || '').slice(0, 1500),
+    isReply ? 1 : 0,
+    now
+  );
+  const id = Number(info.lastInsertRowid);
+  const finalThread = Number(threadId) || id;
+  if (!Number(threadId)) {
+    db.prepare('UPDATE menfess_logs SET thread_id = ? WHERE id = ?').run(finalThread, id);
+  }
+  return { id, thread_id: finalThread, created_at: now };
+}
+
+function getMenfessById(id) {
+  return db.prepare('SELECT * FROM menfess_logs WHERE id = ?').get(Number(id)) || null;
+}
+
+function listMenfessLogs(limit = 25) {
+  const lim = Math.max(1, Math.min(100, Number(limit) || 25));
+  return db.prepare('SELECT * FROM menfess_logs ORDER BY id DESC LIMIT ?').all(lim);
+}
+
+function setMenfessReplyState(userId, state) {
+  db.prepare(`
+    INSERT INTO menfess_reply_state (user_id, menfess_id, thread_id, target_id, target_username, target_name, alias_label, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(user_id) DO UPDATE SET
+      menfess_id = excluded.menfess_id,
+      thread_id = excluded.thread_id,
+      target_id = excluded.target_id,
+      target_username = excluded.target_username,
+      target_name = excluded.target_name,
+      alias_label = excluded.alias_label,
+      updated_at = excluded.updated_at
+  `).run(
+    String(userId),
+    Number(state.menfessId),
+    Number(state.threadId || state.menfessId),
+    String(state.targetId),
+    String(state.targetUsername || '').replace(/^@+/, ''),
+    String(state.targetName || ''),
+    String(state.aliasLabel || 'Anonim').slice(0, 60),
+    Date.now()
+  );
+}
+
+function getMenfessReplyState(userId) {
+  const row = db.prepare('SELECT * FROM menfess_reply_state WHERE user_id = ?').get(String(userId));
+  if (!row) return null;
+  if (Date.now() - Number(row.updated_at || 0) > 30 * 60 * 1000) {
+    db.prepare('DELETE FROM menfess_reply_state WHERE user_id = ?').run(String(userId));
+    return null;
+  }
+  return row;
+}
+
+function clearMenfessReplyState(userId) {
+  db.prepare('DELETE FROM menfess_reply_state WHERE user_id = ?').run(String(userId));
+}
+
 module.exports = {
   db,
   OWNER_ID,
@@ -2295,6 +2410,12 @@ module.exports = {
   addGroupWarn,
   getGroupWarns,
   resetGroupWarns,
+  createMenfessLog,
+  getMenfessById,
+  listMenfessLogs,
+  setMenfessReplyState,
+  getMenfessReplyState,
+  clearMenfessReplyState,
   getGroupMembers,
   getAllDiscoverableGroupMembers,
   getAllUsers,
