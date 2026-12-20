@@ -15,200 +15,198 @@ function formatMeText(user, isOwnerFlag) {
   const coinDisplay = isOwnerFlag ? 'Unlimited' : `${Number(user.coin ?? 0)} coin`;
   const roleVal = isOwnerFlag ? 'OWNER' : 'MEMBER';
 
-  return `🕸️ PROFIL BOT
-
-👤 nama: ${name}
-🕸 username: ${uname}
-⚡ ID: ${uid}
-🔥 limit: ${limitDisplay}
-🪙 coin: ${coinDisplay}
-👑 ${roleVal}`;
+  return `╭━━〔 🕸 PROFIL BOT 〕━━
+│ 👤 Nama     : ${name}
+│ ✦ Username  : ${uname}
+│ ◈ ID        : ${uid}
+│ 🔥 Limit    : ${limitDisplay}
+│ 🪙 Coin     : ${coinDisplay}
+│ 👑 Status   : ${roleVal}
+╰━━━━━━━━━━━━━━━━━`;
 }
 
 function getMainMenu(user, isOwnerFlag) {
-  const uid = String(user.id || '');
-  const name = user.name || (isOwnerFlag ? 'faiz' : 'Pengguna');
-  const uname = user.push_name
-    ? `@${user.push_name}`
-    : (isOwnerFlag ? '@istamina' : '-');
-  const limitDisplay = isOwnerFlag ? 'Unlimited' : `${Number(user.limit_count ?? 100)} limit`;
-  const coinDisplay = isOwnerFlag ? 'Unlimited' : `${Number(user.coin ?? 0)} coin`;
-  const roleVal = isOwnerFlag ? 'OWNER' : 'MEMBER';
+  const profile = formatMeText(user, isOwnerFlag);
 
-  return `🕸️ PROFIL BOT
+  return `${profile}
 
-👤 nama: ${name}
-🕸 username: ${uname}
-⚡ ID: ${uid}
-🔥 limit: ${limitDisplay}
-🪙 coin: ${coinDisplay}
-👑 ${roleVal}
-
-DAFTAR MENU SPIDERIZ BOT:
-.menu download
-.menu game
-.menu grup
-.menu fun
-.menu stiker
-.menu anonymous
-.menu random
-.menu ai
-.menu owner
+╭━━〔 📋 DAFTAR MENU 〕━━
+│ ▸ .menu download
+│ ▸ .menu game
+│ ▸ .menu grup
+│ ▸ .menu fun
+│ ▸ .menu stiker
+│ ▸ .menu anonymous
+│ ▸ .menu random
+│ ▸ .menu ai
+│ ▸ .menu owner
+╰━━━━━━━━━━━━━━━━━━
 
 bot dibuat oleh faiz @istamina`;
 }
 
-const MENU_DOWNLOAD = `MENU DOWNLOAD
-.tiktok (link)
-.instagram (link)
-.pinterest (link)
-.spotify (link)
-.facebook (link)
-.threads (link)
-.capcut (link)
-.am (link)
-.x (link)
-.lagu (judul)`;
+const MENU_DOWNLOAD = `╭━━〔 📥 MENU DOWNLOAD 〕━━
+│ ▸ .tiktok (link)
+│ ▸ .instagram (link)
+│ ▸ .pinterest (link)
+│ ▸ .spotify (link)
+│ ▸ .facebook (link)
+│ ▸ .threads (link)
+│ ▸ .capcut (link)
+│ ▸ .am (link)
+│ ▸ .x (link)
+│ ▸ .lagu (judul) (penyanyi)
+╰━━━━━━━━━━━━━━━━━━━`;
 
-const MENU_GAME = `MENU GAME
-.ww (khusus grup)
-.family100
-.susunkata
-.sambungkata
-.truthordare
-.akinator
-.caklontong
-.abclimadasar
-.mejikuhibiniu
-.tebakkpop
-.tebaklagukpop
-.tebaklagu
-.tebaknegara
-.tebakkota
-.tebakanime
-.tebakbom
-.tebakbendera
-.tebakgambar
-.tebakhewan
-.tebakaktorindo
+const MENU_GAME = `╭━━〔 🎮 MENU GAME 〕━━
+│ ▸ .ww (khusus grup)
+│ ▸ .family100
+│ ▸ .susunkata
+│ ▸ .sambungkata
+│ ▸ .truthordare
+│ ▸ .akinator
+│ ▸ .caklontong
+│ ▸ .abclimadasar
+│ ▸ .mejikuhibiniu
+│ ▸ .tebakkpop
+│ ▸ .tebaklagukpop
+│ ▸ .tebaklagu
+│ ▸ .tebaknegara
+│ ▸ .tebakkota
+│ ▸ .tebakanime
+│ ▸ .tebakbom
+│ ▸ .tebakbendera
+│ ▸ .tebakgambar
+│ ▸ .tebakhewan
+│ ▸ .tebakaktorindo
+╰━━━━━━━━━━━━━━━━━━
 
-Menang game = +50 coin
-Kalah = +1 coin
-Jawab langsung di chat, ketik .nyerah kalau menyerah.`;
+• Menang : +10 coin
+• Salah / Kalah : -5 coin
+• Jawab langsung di chat
+• Ketik .nyerah untuk menyerah`;
 
-const MENU_GRUP = `MENU GRUP
-.afk
-.add
-.acc
-.open
-.close
-.mulaiabsen
-.absen
-.cekabsen
-.hapusabsen
-.linkgrup
-.listadmin
-.tagme
-.me
-.totalmember
-.sider
-.daftarhbd
-.listdaftarhbd
-.hapushbd
-.hidetag
-.pinchat
-.unpinchat`;
+const MENU_GRUP = `╭━━〔 👥 MENU GRUP 〕━━
+│ ▸ .afk
+│ ▸ .add
+│ ▸ .acc
+│ ▸ .open
+│ ▸ .close
+│ ▸ .mulaiabsen
+│ ▸ .absen
+│ ▸ .cekabsen
+│ ▸ .hapusabsen
+│ ▸ .linkgrup
+│ ▸ .listadmin
+│ ▸ .tagme
+│ ▸ .me
+│ ▸ .totalmember
+│ ▸ .sider
+│ ▸ .daftarhbd
+│ ▸ .listdaftarhbd
+│ ▸ .hapushbd
+│ ▸ .hidetag
+│ ▸ .pinchat
+│ ▸ .unpinchat
+╰━━━━━━━━━━━━━━━━━━`;
 
-const MENU_FUN = `MENU FUN
-.jadian
-.pasangantoday
-.cekkhodam
-.kuisrandom
-.kuismatematika
-.kuisislami
-.santet
-.siapakahaku
-.alay
-.alaykata
-.couplegc
-.listcouplegc
-.tarot
-.artinama
-.ramalancinta
-.ramalanjodoh
-.zodiak`;
+const MENU_FUN = `╭━━〔 ✨ MENU FUN 〕━━
+│ ▸ .jadian
+│ ▸ .pasangantoday
+│ ▸ .cekkhodam
+│ ▸ .kuisrandom
+│ ▸ .kuismatematika
+│ ▸ .kuisislami
+│ ▸ .santet
+│ ▸ .siapakahaku
+│ ▸ .alay
+│ ▸ .alaykata
+│ ▸ .couplegc
+│ ▸ .listcouplegc
+│ ▸ .tarot
+│ ▸ .artinama
+│ ▸ .ramalancinta
+│ ▸ .ramalanjodoh
+│ ▸ .zodiak
+╰━━━━━━━━━━━━━━━━━`;
 
-const MENU_STIKER = `MENU STIKER
-.brat
-.bratvid
-.qc
-.stikerteksip
-.emojimix
-.stiker
-.toimage
-.attp
-.ttp`;
+const MENU_STIKER = `╭━━〔 🖼 MENU STIKER 〕━━
+│ ▸ .brat
+│ ▸ .bratvid
+│ ▸ .qc
+│ ▸ .stikerteksip
+│ ▸ .emojimix
+│ ▸ .stiker
+│ ▸ .toimage
+│ ▸ .attp
+│ ▸ .ttp
+╰━━━━━━━━━━━━━━━━━━`;
 
-const MENU_ANONYMOUS = `MENU ANONYMOUS
-.start
-.leave
-.stop
-.next
+const MENU_ANONYMOUS = `╭━━〔 🎭 MENU ANONYMOUS 〕━━
+│ ▸ .start
+│ ▸ .leave
+│ ▸ .stop
+│ ▸ .next
+╰━━━━━━━━━━━━━━━━━━━━
 
 Sistemnya kaya bot anonymous di Telegram.
 Khusus chat pribadi bot aja.
-Ketik .start untuk cari pasangan, chat kamu diteruskan tanpa nama.
-Ketik .leave / .stop untuk berhenti, .next untuk ganti pasangan.`;
+• .start untuk cari pasangan
+• .leave / .stop untuk berhenti
+• .next untuk ganti pasangan`;
 
-const MENU_RANDOM = `MENU RANDOM
-.buylimit
-.buycoin
-/buatgiveaway
-.buatdaget
-.buatdagetch
-.laporan
-.saran
-.reqfitur
+const MENU_RANDOM = `╭━━〔 🧩 MENU RANDOM 〕━━
+│ ▸ .buylimit
+│ ▸ .buycoin
+│ ▸ /buatgiveaway
+│ ▸ .buatdaget
+│ ▸ .buatdagetch
+│ ▸ .laporan
+│ ▸ .saran
+│ ▸ .reqfitur
+╰━━━━━━━━━━━━━━━━━━
 
 Harga Limit / Coin (QRIS Otomatis):
-200 = 200
-500 = 500
-1000 = 1.000 (Max 1000)
+• 200  = Rp200
+• 500  = Rp500
+• 1000 = Rp1.000 (Max 1000)
 
 Cara pakai:
-• Ketik .buylimit 200 atau .buycoin 500 -> kirim bukti bayar QRIS untuk dicek otomatis!
-• Ketik /buatgiveaway di chat pribadi bot untuk bikin giveaway real-time!
-• Ketik /buatdaget <link daget> <jumlah slot> untuk lindungi link Dana Kaget!
-• Ketik /buatdagetch <link daget> <jumlah slot> <@channel/link> untuk DANA Kaget khusus subs channel!
-• Ketik .laporan <pesan>, .saran <pesan>, atau .reqfitur <pesan> untuk kirim langsung ke owner faiz!`;
+• .buylimit 200 / .buycoin 500 lalu kirim bukti bayar QRIS
+• /buatgiveaway di chat pribadi bot untuk giveaway real-time
+• /buatdaget <link> <slot> untuk lindungi link DANA Kaget
+• /buatdagetch <link> <slot> <@channel/link> untuk khusus subs
+• .laporan / .saran / .reqfitur <pesan> ke owner faiz`;
 
-const MENU_AI = `MENU AI
-.ngobrolai
-.buatlagu`;
+const MENU_AI = `╭━━〔 🤖 MENU AI 〕━━
+│ ▸ .ngobrolai
+│ ▸ .buatlagu
+╰━━━━━━━━━━━━━━━━━`;
 
-const MENU_OWNER = `MENU OWNER
-.broadcastbot
-.broadcastgrup
-.event
-.eventon
-.eventoff
-.eventbc
-.eventend
-.deleteevent
-.leaderboarduser
-.leaderboardgc
-.leaderboardgrup
-.leaderboardinvite
-.leaderboardlimit
-.leaderboardcoin
-.pengaduan
-.bandaget
-.unbandaget
-.tflimit
-.tfcoin
-.delete
-.pribadibot
-.publicbot`;
+const MENU_OWNER = `╭━━〔 👑 MENU OWNER 〕━━
+│ ▸ .broadcastbot
+│ ▸ .broadcastgrup
+│ ▸ .event
+│ ▸ .eventon
+│ ▸ .eventoff
+│ ▸ .eventbc
+│ ▸ .eventend
+│ ▸ .deleteevent
+│ ▸ .leaderboarduser
+│ ▸ .leaderboardgc
+│ ▸ .leaderboardgrup
+│ ▸ .leaderboardinvite
+│ ▸ .leaderboardlimit
+│ ▸ .leaderboardcoin
+│ ▸ .pengaduan
+│ ▸ .bandaget
+│ ▸ .unbandaget
+│ ▸ .tflimit
+│ ▸ .tfcoin
+│ ▸ .delete
+│ ▸ .pribadibot
+│ ▸ .publicbot
+╰━━━━━━━━━━━━━━━━━━`;
 
 module.exports = {
   WELCOME_TEXT,

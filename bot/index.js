@@ -7699,7 +7699,7 @@ if (bot) {
         }
         gameWrongCooldown.delete(String(ctx.chat.id));
         return ctx.reply(
-          `🎮 GAME: ${cmd.toUpperCase()}\n\n${res.session.question}\n\nPetunjuk: ${res.session.hint || '-'}\nHadiah: +50 COIN\nKetik jawaban langsung di chat, .hint untuk petunjuk, atau .nyerah untuk menyerah.`
+          `🎮 GAME: ${cmd.toUpperCase()}\n\n${res.session.question}\n\nPetunjuk: ${res.session.hint || '-'}\nHadiah: +10 COIN | Salah / Kalah: -5 COIN\nKetik jawaban langsung di chat, .hint untuk petunjuk, atau .nyerah untuk menyerah.`
         );
       }
 
@@ -7723,15 +7723,14 @@ if (bot) {
         if (incrementInviteGamesPlayed(ctx.from.id)) {
           scheduleRemoteSync();
         }
-        const rewardRes = addCoin(ctx.from.id, 1);
-        const levelMsg = rewardRes.leveledUp ? `\n🎉 Level naik ke Lv ${rewardRes.level}!` : '';
+        const rewardRes = addCoin(ctx.from.id, -5);
         let displayAns = session.answer;
         if (displayAns.startsWith('prefix:')) {
           displayAns = `Kata berawalan huruf ${displayAns.slice('prefix:'.length).toUpperCase()}`;
         } else if (displayAns.includes('|')) {
           displayAns = displayAns.split('|').join(' / ');
         }
-        return ctx.reply(`🏳️ ${displayNameWithOwner(freshUser || user)} menyerah!\nJawaban yang benar: ${displayAns.toUpperCase()}\n+1 COIN${levelMsg}`);
+        return ctx.reply(`🏳️ ${displayNameWithOwner(freshUser || user)} menyerah!\nJawaban yang benar: ${displayAns.toUpperCase()}\n-5 COIN (Total Coin: ${rewardRes.coin})`);
       }
 
       // --- STICKER COMMANDS (rebuilt cleanly in bot/stickers.js) ---
@@ -8807,10 +8806,10 @@ if (bot) {
         if (incrementInviteGamesPlayed(ctx.from.id)) {
           scheduleRemoteSync();
         }
-        const rewardRes = addCoin(ctx.from.id, 50);
+        const rewardRes = addCoin(ctx.from.id, 10);
         const levelMsg = rewardRes.leveledUp ? `\n🎉 Selamat! Level kamu naik menjadi Lv ${rewardRes.level}!` : '';
         return ctx.reply(
-          `✅ JAWABAN BENAR!\nPemenang: ${displayNameWithOwner(user)}\nJawaban: ${evalRes.answerText}\nHadiah: +50 COIN (Total Coin: ${rewardRes.coin})${levelMsg}`
+          `✅ JAWABAN BENAR!\nPemenang: ${displayNameWithOwner(user)}\nJawaban: ${evalRes.answerText}\nHadiah: +10 COIN (Total Coin: ${rewardRes.coin})${levelMsg}`
         );
       }
       if (evalRes.status === 'lose') {
@@ -8819,16 +8818,16 @@ if (bot) {
         if (incrementInviteGamesPlayed(ctx.from.id)) {
           scheduleRemoteSync();
         }
-        const rewardRes = addCoin(ctx.from.id, 1);
-        const levelMsg = rewardRes.leveledUp ? `\n🎉 Level naik ke Lv ${rewardRes.level}!` : '';
-        return ctx.reply(`${evalRes.message}\nKamu kalah (+1 COIN)${levelMsg}`);
+        const rewardRes = addCoin(ctx.from.id, -5);
+        return ctx.reply(`${evalRes.message}\nKamu kalah (-5 COIN | Total Coin: ${rewardRes.coin})`);
       }
       if (evalRes.status === 'continue' || evalRes.status === 'hint') {
         return ctx.reply(evalRes.message);
       }
       if (evalRes.status === 'wrong' && evalRes.message) {
         if (!isGroupChat(ctx)) {
-          return ctx.reply(evalRes.message);
+          const penaltyRes = addCoin(ctx.from.id, -5);
+          return ctx.reply(`${evalRes.message}\n(-5 COIN | Total Coin: ${penaltyRes.coin})`);
         }
         const replyMsg = ctx.message.reply_to_message;
         const isReplyToBot = Boolean(replyMsg && replyMsg.from && replyMsg.from.is_bot);
@@ -8845,7 +8844,8 @@ if (bot) {
           if (win.count < maxPerWindow) {
             win.count++;
             gameWrongCooldown.set(gKey, win);
-            return ctx.reply(evalRes.message);
+            const penaltyRes = addCoin(ctx.from.id, -5);
+            return ctx.reply(`${evalRes.message}\n(-5 COIN | Total Coin: ${penaltyRes.coin})`);
           }
         }
       }

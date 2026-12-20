@@ -734,7 +734,7 @@ function generateDynamicGame(gameType, chatId = 'global') {
   if (gameType === 'tebakbom') {
     const bomb = secureRandInt(9) + 1;
     return {
-      q: `💣 TEBAK BOM\nAda 9 kotak angka (1 sampai 9), dan 1 di antaranya berisi BOM!\n\n1️⃣ 2️⃣ 3️⃣\n4️⃣ 5️⃣ 6️⃣\n7️⃣ 8️⃣ 9️⃣\n\nPilih 3 angka aman berturut-turut untuk menang +50 COIN!\nKetik angka (1-9):`,
+      q: `💣 TEBAK BOM\nAda 9 kotak angka (1 sampai 9), dan 1 di antaranya berisi BOM!\n\n1️⃣ 2️⃣ 3️⃣\n4️⃣ 5️⃣ 6️⃣\n7️⃣ 8️⃣ 9️⃣\n\nPilih 3 angka aman berturut-turut untuk menang +10 COIN!\n(Salah / kena bom: -5 COIN)\nKetik angka (1-9):`,
       a: String(bomb),
       hint: 'Ketik angka 1 sampai 9!',
       data: { bomb, picked: [] }

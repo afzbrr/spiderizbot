@@ -3089,7 +3089,7 @@ async function handleDownloadCommand(ctx, rawCmd, argsText, hooks = {}) {
     // 1. Strict validation BEFORE charging limit or replying processing
     if (platform === 'lagu') {
       if (!input) {
-        await sendSafeText(ctx, 'Kirim judul lagunya abangku, contoh: .lagu goyang dumang');
+        await sendSafeText(ctx, 'Kirim judul & penyanyinya abangku, contoh: .lagu goyang dumang cita citata');
         return true;
       }
     } else {
