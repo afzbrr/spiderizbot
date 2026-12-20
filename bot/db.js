@@ -217,6 +217,15 @@ function initDb() {
       PRIMARY KEY (group_id, user_id)
     );
 
+    CREATE TABLE IF NOT EXISTS group_warns (
+      group_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      warn_count INTEGER DEFAULT 0,
+      last_reason TEXT DEFAULT '',
+      updated_at INTEGER,
+      PRIMARY KEY (group_id, user_id)
+    );
+
     CREATE TABLE IF NOT EXISTS group_requests (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       group_id TEXT NOT NULL,
@@ -2229,6 +2238,31 @@ function getGiveawayLeaderboard(limit = 20) {
   `).all(Number(limit));
 }
 
+function addGroupWarn(groupId, userId, reason = '') {
+  const gid = String(groupId);
+  const uid = String(userId);
+  const existing = db.prepare('SELECT warn_count FROM group_warns WHERE group_id = ? AND user_id = ?').get(gid, uid);
+  const nextCount = (existing ? Number(existing.warn_count || 0) : 0) + 1;
+  db.prepare(`
+    INSERT INTO group_warns (group_id, user_id, warn_count, last_reason, updated_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(group_id, user_id) DO UPDATE SET
+      warn_count = excluded.warn_count,
+      last_reason = excluded.last_reason,
+      updated_at = excluded.updated_at
+  `).run(gid, uid, nextCount, String(reason || '').slice(0, 200), Date.now());
+  return nextCount;
+}
+
+function getGroupWarns(groupId, userId) {
+  const row = db.prepare('SELECT * FROM group_warns WHERE group_id = ? AND user_id = ?').get(String(groupId), String(userId));
+  return row ? Number(row.warn_count || 0) : 0;
+}
+
+function resetGroupWarns(groupId, userId) {
+  db.prepare('DELETE FROM group_warns WHERE group_id = ? AND user_id = ?').run(String(groupId), String(userId));
+}
+
 module.exports = {
   db,
   OWNER_ID,
@@ -2258,6 +2292,9 @@ module.exports = {
   trackGroupMember,
   upsertPassiveGroupMember,
   removeGroupMember,
+  addGroupWarn,
+  getGroupWarns,
+  resetGroupWarns,
   getGroupMembers,
   getAllDiscoverableGroupMembers,
   getAllUsers,

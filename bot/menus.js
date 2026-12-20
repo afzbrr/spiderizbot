@@ -36,6 +36,7 @@ function getMainMenu(user, isOwnerFlag) {
 │ ▸ .menu grup
 │ ▸ .menu fun
 │ ▸ .menu stiker
+│ ▸ .menu tools
 │ ▸ .menu anonymous
 │ ▸ .menu random
 │ ▸ .menu ai
@@ -90,6 +91,12 @@ const MENU_GRUP = `╭━━〔 👥 MENU GRUP 〕━━
 │ ▸ .afk
 │ ▸ .add
 │ ▸ .acc
+│ ▸ .kick
+│ ▸ .warn
+│ ▸ .ban
+│ ▸ .unban
+│ ▸ .mute
+│ ▸ .unmute
 │ ▸ .open
 │ ▸ .close
 │ ▸ .mulaiabsen
@@ -114,6 +121,13 @@ const MENU_FUN = `╭━━〔 ✨ MENU FUN 〕━━
 │ ▸ .jadian
 │ ▸ .pasangantoday
 │ ▸ .cekkhodam
+│ ▸ .cekganteng
+│ ▸ .cekcantik
+│ ▸ .cekimut
+│ ▸ .pantun
+│ ▸ .puisi
+│ ▸ .faktaunik
+│ ▸ .katabijak
 │ ▸ .kuisrandom
 │ ▸ .kuismatematika
 │ ▸ .kuisislami
@@ -142,6 +156,16 @@ const MENU_STIKER = `╭━━〔 🖼 MENU STIKER 〕━━
 │ ▸ .ttp
 ╰━━━━━━━━━━━━━━━━━━`;
 
+const MENU_TOOLS = `╭━━〔 🛠 MENU TOOLS 〕━━
+│ ▸ .tomp3 (reply/kirim video jadi mp3)
+│ ▸ .tovn (reply/kirim video jadi voice note)
+│ ▸ .tts (reply/kirim teks jadi suara)
+│ ▸ .stt (reply/kirim voice note jadi tulisan)
+│ ▸ .hd (reply foto/kirim foto jadi jernih)
+│ ▸ .translate
+│ ▸ .kalkulator
+╰━━━━━━━━━━━━━━━━━━`;
+
 const MENU_ANONYMOUS = `╭━━〔 🎭 MENU ANONYMOUS 〕━━
 │ ▸ .start
 │ ▸ .leave
@@ -156,6 +180,7 @@ Khusus chat pribadi bot aja.
 • .next untuk ganti pasangan`;
 
 const MENU_RANDOM = `╭━━〔 🧩 MENU RANDOM 〕━━
+│ ▸ .igstalk (username ig)
 │ ▸ .buylimit
 │ ▸ .buycoin
 │ ▸ /buatgiveaway
@@ -218,6 +243,7 @@ module.exports = {
   MENU_GRUP,
   MENU_FUN,
   MENU_STIKER,
+  MENU_TOOLS,
   MENU_ANONYMOUS,
   MENU_RANDOM,
   MENU_AI,

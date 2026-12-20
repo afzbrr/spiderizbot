@@ -303,7 +303,9 @@ const {
   unbanDagetUser,
   getActiveDagetBan,
   listActiveDagetBans,
-  findDagetUserByInput
+  findDagetUserByInput,
+  addGroupWarn,
+  resetGroupWarns
 } = require('./db');
 
 const {
@@ -316,6 +318,7 @@ const {
   MENU_GRUP,
   MENU_FUN,
   MENU_STIKER,
+  MENU_TOOLS,
   MENU_ANONYMOUS,
   MENU_RANDOM,
   MENU_AI,
@@ -326,6 +329,18 @@ const {
   STICKER_COMMANDS: NEW_STICKER_COMMANDS,
   handleStickerCommand
 } = require('./stickers');
+
+const {
+  TOOLS_COMMANDS,
+  IGSTALK_COMMANDS,
+  handleToolCommand,
+  handleIgStalkCommand
+} = require('./tools');
+
+const {
+  FUN_EXTRA_COMMANDS,
+  handleFunExtraCommand
+} = require('./fun');
 
 const {
   ALL_PLAYABLE_GAMES,
@@ -3146,6 +3161,13 @@ async function findGroupTargetUser(ctx, argText = '', options = {}) {
     if (/^\d+$/.test(clean)) {
       const byId = db.prepare('SELECT * FROM users WHERE id = ?').get(clean);
       if (byId) return byId;
+      try {
+        const cm = await ctx.telegram.getChatMember(ctx.chat.id, Number(clean));
+        if (cm && cm.user && isRealTelegramUser(cm.user.id, cm.user)) {
+          return getUser(cm.user.id, cm.user);
+        }
+      } catch (_) {}
+      return { id: clean, name: `User ${clean}`, push_name: '' };
     }
     const found = await resolveByUsername(clean);
     if (found) return found;
@@ -5603,6 +5625,19 @@ if (bot) {
       }
       return handleStickerCommand(ctx, 'stiker', '');
     }
+    const isHdCaption = caption.match(/^[./](hd|remini|enhance)(?:@[a-z0-9_]+)?(?:\s|$)/i);
+    if (isHdCaption) {
+      if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
+        return replyMustJoinInfoChannel(ctx);
+      }
+      return handleToolCommand(ctx, isHdCaption[1].toLowerCase(), '', {
+        checkAndUseLimit: () => {
+          const r = useLimit(ctx.from.id, 1);
+          return r.ok ? r : { ok: false, message: LIMIT_EXHAUSTED_TEXT };
+        },
+        refundLimit: () => addLimit(ctx.from.id, 1)
+      });
+    }
 
     // Automatic QRIS Payment Verification (no need to DM Owner Faiz)
     const isPayCaption = /^\.(bayar|bukti|cek)\b/i.test(caption);
@@ -5752,6 +5787,19 @@ if (bot) {
       }
 
       const caption = (ctx.message.caption || '').trim().toLowerCase();
+      const vidToolMatch = caption.match(/^[./](tomp3|mp3convert|tovn|toptt|stt|totext)(?:@[a-z0-9_]+)?(?:\s|$)/i);
+      if (vidToolMatch) {
+        if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
+          return replyMustJoinInfoChannel(ctx);
+        }
+        return handleToolCommand(ctx, vidToolMatch[1].toLowerCase(), '', {
+          checkAndUseLimit: () => {
+            const r = useLimit(ctx.from.id, 1);
+            return r.ok ? r : { ok: false, message: LIMIT_EXHAUSTED_TEXT };
+          },
+          refundLimit: () => addLimit(ctx.from.id, 1)
+        });
+      }
       if (/^[./](stiker|sticker|s)(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption)) {
         if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
           return replyMustJoinInfoChannel(ctx);
@@ -5895,6 +5943,19 @@ if (bot) {
         }
         return handleStickerCommand(ctx, 'stiker', '');
       }
+      const docToolMatch = doc && caption.match(/^[./](tomp3|mp3convert|tovn|toptt|stt|totext|hd|remini|enhance)(?:@[a-z0-9_]+)?(?:\s|$)/i);
+      if (docToolMatch) {
+        if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
+          return replyMustJoinInfoChannel(ctx);
+        }
+        return handleToolCommand(ctx, docToolMatch[1].toLowerCase(), '', {
+          checkAndUseLimit: () => {
+            const r = useLimit(ctx.from.id, 1);
+            return r.ok ? r : { ok: false, message: LIMIT_EXHAUSTED_TEXT };
+          },
+          refundLimit: () => addLimit(ctx.from.id, 1)
+        });
+      }
       if (doc && DOWNLOAD_STICKER_MAINTENANCE && (
         (/^[./](stiker|sticker|s)(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption) && mime.startsWith('video/')) ||
         (/^[./]toaudio(?:@[a-z0-9_]+)?(?:\s|$)/i.test(caption) && mime.startsWith('video/'))
@@ -5912,6 +5973,72 @@ if (bot) {
       }
     } catch (err) {
       console.error(`[${formatWib()}] document handler error:`, err.message);
+    }
+  });
+
+  bot.on('voice', async (ctx) => {
+    try {
+      if (isGroupChat(ctx)) {
+        const ready = await ensureGroupReady(ctx);
+        if (!ready.ok) return;
+      } else if (isPrivateBotBlocked(ctx)) {
+        return ctx.reply(PRIVATE_BOT_BLOCKED_TEXT);
+      }
+      const caption = (ctx.message.caption || '').trim().toLowerCase();
+      const m = caption.match(/^[./](stt|totext|tovn|toptt|tomp3|mp3convert)(?:@[a-z0-9_]+)?(?:\s|$)/i);
+      if (m) {
+        if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
+          return replyMustJoinInfoChannel(ctx);
+        }
+        return handleToolCommand(ctx, m[1].toLowerCase(), '', {
+          checkAndUseLimit: () => {
+            const r = useLimit(ctx.from.id, 1);
+            return r.ok ? r : { ok: false, message: LIMIT_EXHAUSTED_TEXT };
+          },
+          refundLimit: () => addLimit(ctx.from.id, 1)
+        });
+      }
+      if (!isGroupChat(ctx)) {
+        const anon = getAnonymousSession(ctx.from.id);
+        if (anon && anon.status === 'paired' && anon.partner_id) {
+          return ctx.telegram.sendVoice(anon.partner_id, ctx.message.voice.file_id, { caption: ctx.message.caption || '' });
+        }
+      }
+    } catch (err) {
+      console.error(`[${formatWib()}] voice handler error:`, err.message);
+    }
+  });
+
+  bot.on('audio', async (ctx) => {
+    try {
+      if (isGroupChat(ctx)) {
+        const ready = await ensureGroupReady(ctx);
+        if (!ready.ok) return;
+      } else if (isPrivateBotBlocked(ctx)) {
+        return ctx.reply(PRIVATE_BOT_BLOCKED_TEXT);
+      }
+      const caption = (ctx.message.caption || '').trim().toLowerCase();
+      const m = caption.match(/^[./](stt|totext|tovn|toptt|tomp3|mp3convert)(?:@[a-z0-9_]+)?(?:\s|$)/i);
+      if (m) {
+        if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
+          return replyMustJoinInfoChannel(ctx);
+        }
+        return handleToolCommand(ctx, m[1].toLowerCase(), '', {
+          checkAndUseLimit: () => {
+            const r = useLimit(ctx.from.id, 1);
+            return r.ok ? r : { ok: false, message: LIMIT_EXHAUSTED_TEXT };
+          },
+          refundLimit: () => addLimit(ctx.from.id, 1)
+        });
+      }
+      if (!isGroupChat(ctx)) {
+        const anon = getAnonymousSession(ctx.from.id);
+        if (anon && anon.status === 'paired' && anon.partner_id) {
+          return ctx.telegram.sendAudio(anon.partner_id, ctx.message.audio.file_id, { caption: ctx.message.caption || '' });
+        }
+      }
+    } catch (err) {
+      console.error(`[${formatWib()}] audio handler error:`, err.message);
     }
   });
 
@@ -6314,11 +6441,14 @@ if (bot) {
       const cleanBotUname = botUsername.replace(/^@/, '').toLowerCase();
       const slashAllowedCmds = new Set([
         'menu', 'me', 'help', 'pasangantoday', 'jadian', 'couplegc', 'lagu', 'play', 'song', 'mp3',
-        'menudownload', 'menustiker', 'menusticker', 'stiker', 'sticker', 's', 'brat', 'bratvid', 'ttp', 'attp',
+        'menudownload', 'menustiker', 'menusticker', 'menutools', 'stiker', 'sticker', 's', 'brat', 'bratvid', 'ttp', 'attp',
+        'tomp3', 'mp3convert', 'tovn', 'toptt', 'tts', 'stt', 'totext', 'hd', 'remini', 'enhance', 'translate', 'tr', 'kalkulator', 'calc', 'hitung',
         'qc', 'qc2', 'stikergc', 'stikerteks', 'stikerssip', 'stikercampuran',
         'stikerteksip', 'stikerteksip2', 'emojimix', 'toimage', 'toimg', 'wm',
-        'instagram', 'ig', 'tiktok', 'tt', 'spotify', 'youtube', 'yt', 'facebook', 'fb',
+        'instagram', 'ig', 'tiktok', 'tt', 'spotify', 'facebook', 'fb',
         'threads', 'x', 'twitter', 'capcut', 'am', 'pinterest', 'pin', 'toaudio',
+        'igstalk', 'stalkig', 'cekganteng', 'cekcantik', 'cekimut', 'pantun', 'puisi', 'faktaunik', 'katabijak',
+        'kick', 'warn', 'ban', 'unban', 'mute', 'unmute',
         'buatgiveaway', 'new', 'addhadiah', 'delhadiah', 'addsyarat', 'delsyarat',
         'chpost', 'channelbuat', 'addpost', 'addclaim', 'addtime', 'addwaktu', 'data', 'post',
         'mygiveaway', 'cancel', 'manualinfowin', 'catatan', 'menurandom',
@@ -6524,6 +6654,7 @@ if (bot) {
       // Group guard: only admin-moderation commands require bot admin status
       const botAdminRequiredCmds = new Set([
         'open', 'close', 'pinchat', 'unpinchat', 'add', 'acc',
+        'kick', 'warn', 'ban', 'unban', 'mute', 'unmute',
         'antilink', 'antibadword', 'addbadword', 'antifoto', 'antistiker', 'antivideo', 'antitagsw', 'welcome'
       ]);
       if (isGroupChat(ctx) && !isOwner(ctx)) {
@@ -6550,6 +6681,7 @@ if (bot) {
         if (sub === 'grup') return ctx.reply(MENU_GRUP);
         if (sub === 'fun') return ctx.reply(MENU_FUN);
         if (sub === 'stiker' || sub === 'sticker') return ctx.reply(MENU_STIKER);
+        if (sub === 'tools' || sub === 'tool') return ctx.reply(MENU_TOOLS);
         if (sub === 'anonymous' || sub === 'anon') return ctx.reply(MENU_ANONYMOUS);
         if (sub === 'random') return ctx.reply(MENU_RANDOM);
         if (sub === 'ai') return ctx.reply(MENU_AI);
@@ -6561,6 +6693,7 @@ if (bot) {
       if (cmd === 'menugrup') return ctx.reply(MENU_GRUP);
       if (cmd === 'menufun') return ctx.reply(MENU_FUN);
       if (cmd === 'menustiker' || cmd === 'menusticker') return ctx.reply(MENU_STIKER);
+      if (cmd === 'menutools' || cmd === 'menutool') return ctx.reply(MENU_TOOLS);
       if (cmd === 'menuanonymous' || cmd === 'menuanon') return ctx.reply(MENU_ANONYMOUS);
       if (cmd === 'menurandom') return ctx.reply(MENU_RANDOM);
       if (cmd === 'menuai') return ctx.reply(MENU_AI);
@@ -7738,6 +7871,35 @@ if (bot) {
         return handleStickerCommand(ctx, cmd, argsText);
       }
 
+      // --- TOOLS COMMANDS (bot/tools.js) ---
+      if (TOOLS_COMMANDS.has(cmd)) {
+        return handleToolCommand(ctx, cmd, argsText, {
+          checkAndUseLimit: () => {
+            const r = useLimit(ctx.from.id, 1);
+            return r.ok ? r : { ok: false, message: LIMIT_EXHAUSTED_TEXT };
+          },
+          refundLimit: () => addLimit(ctx.from.id, 1)
+        });
+      }
+
+      // --- IG STALK (bot/tools.js) ---
+      if (IGSTALK_COMMANDS.has(cmd)) {
+        return handleIgStalkCommand(ctx, argsText, {
+          checkAndUseLimit: () => {
+            const r = useLimit(ctx.from.id, 1);
+            return r.ok ? r : { ok: false, message: LIMIT_EXHAUSTED_TEXT };
+          },
+          refundLimit: () => addLimit(ctx.from.id, 1)
+        });
+      }
+
+      // --- EXTRA FUN COMMANDS (bot/fun.js) ---
+      if (FUN_EXTRA_COMMANDS.has(cmd)) {
+        const limitCheck = useLimit(ctx.from.id, 1);
+        if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+        return handleFunExtraCommand(ctx, cmd, argsText, displayNameWithOwner(freshUser));
+      }
+
       // --- AI COMMANDS (GEMINI SERVER-SIDE) ---
       if (cmd === 'ngobrolai') {
         if (!argsText) return ctx.reply('Contoh: .ngobrolai jelaskan kenapa langit berwarna biru');
@@ -8014,12 +8176,13 @@ if (bot) {
 
       const adminCommands = [
         'open', 'close', 'mulaiabsen', 'hidetag', 'pinchat', 'unpinchat',
-        'add', 'acc', 'antilink', 'antibadword', 'addbadword',
+        'add', 'acc', 'kick', 'warn', 'ban', 'unban', 'mute', 'unmute',
+        'antilink', 'antibadword', 'addbadword',
         'antifoto', 'antistiker', 'antivideo', 'antitagsw', 'welcome'
       ];
       if (adminCommands.includes(cmd)) {
         if (!isGroupChat(ctx)) return ctx.reply('Perintah ini hanya bisa dipakai di dalam grup.');
-        if (!(await isGroupAdmin(ctx))) {
+        if (!isOwner(ctx) && !(await isGroupAdmin(ctx))) {
           return ctx.reply('Khusus admin grup!');
         }
 
@@ -8124,12 +8287,215 @@ if (bot) {
           const limitCheck = useLimit(ctx.from.id, 1);
           if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
           try {
-            const link = ctx.chat.username ? `https://t.me/${ctx.chat.username}` : await ctx.telegram.exportChatInviteLink(ctx.chat.id);
-            return ctx.reply(`Telegram membatasi add paksa lewat bot. Bagikan link undangan ini ke user ${argsText || ''}:\n${link}`);
+            let inviteLink = '';
+            if (ctx.chat.username) {
+              inviteLink = `https://t.me/${ctx.chat.username}`;
+            } else {
+              try {
+                const created = await ctx.telegram.createChatInviteLink(ctx.chat.id, {
+                  name: 'SPIDERIZ .add',
+                  ...(argsText ? { member_limit: 1 } : {})
+                });
+                inviteLink = created && created.invite_link ? created.invite_link : '';
+              } catch (_) {}
+              if (!inviteLink) {
+                try {
+                  inviteLink = await ctx.telegram.exportChatInviteLink(ctx.chat.id);
+                } catch (_2) {}
+              }
+              if (!inviteLink) {
+                try {
+                  const info = await ctx.telegram.getChat(ctx.chat.id);
+                  inviteLink = (info && info.invite_link) || '';
+                } catch (_3) {}
+              }
+            }
+            if (!inviteLink) {
+              addLimit(ctx.from.id, 1);
+              return ctx.reply('⚠️ Bot belum punya izin "Undang pengguna lewat tautan" di grup ini.\nAktifkan dulu di Pengaturan Grup → Admin → SPIDERIZ BOT.');
+            }
+
+            const target = argsText ? await findGroupTargetUser(ctx, argsText) : null;
+            let dmSent = false;
+            if (target && /^\d+$/.test(String(target.id))) {
+              try {
+                await ctx.telegram.sendMessage(
+                  Number(target.id),
+                  `📨 Kamu diundang masuk ke grup ${ctx.chat.title || 'Telegram'} oleh ${displayNameWithOwner(freshUser)}!\nKlik tombol di bawah atau link ini:\n${inviteLink}`,
+                  Markup.inlineKeyboard([[Markup.button.url('➕ Gabung Grup', inviteLink)]])
+                );
+                dmSent = true;
+              } catch (_) {}
+            }
+
+            const targetLabel = target ? displayNameWithOwner(target) : (argsText || 'teman kamu');
+            const note = dmSent
+              ? `✅ Undangan langsung sudah dikirim ke DM ${targetLabel}!`
+              : `ℹ️ Telegram membatasi bot memasukkan member secara paksa.\nBagikan tombol / link undangan ini ke ${targetLabel}:`;
+
+            return ctx.reply(
+              `${note}\n\n🔗 ${inviteLink}`,
+              Markup.inlineKeyboard([[Markup.button.url('➕ Gabung Grup', inviteLink)]])
+            );
           } catch (_) {
             addLimit(ctx.from.id, 1);
-            return ctx.reply('Bot harus jadi admin untuk membuat link undangan grup.');
+            return ctx.reply('Bot harus jadi admin dengan izin "Undang pengguna lewat tautan" untuk membuat link undangan.');
           }
+        }
+
+        if (cmd === 'kick') {
+          const target = await findGroupTargetUser(ctx, argsText);
+          if (!target || !/^\d+$/.test(String(target.id))) {
+            return ctx.reply('Reply pesan user atau ketik .kick @username / user_id ya!');
+          }
+          const targetId = Number(target.id);
+          if (String(targetId) === OWNER_ID) return ctx.reply('Tidak bisa kick owner bot!');
+          if (await isGroupAdmin(ctx, targetId)) return ctx.reply('Tidak bisa kick sesama admin grup!');
+          const limitCheck = useLimit(ctx.from.id, 1);
+          if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+          try {
+            await ctx.telegram.banChatMember(ctx.chat.id, targetId);
+            await ctx.telegram.unbanChatMember(ctx.chat.id, targetId, { only_if_banned: true }).catch(() => {});
+            resetGroupWarns(ctx.chat.id, targetId);
+            return ctx.reply(`👢 ${displayNameWithOwner(target)} berhasil dikeluarkan (kick) dari grup!`);
+          } catch (_) {
+            addLimit(ctx.from.id, 1);
+            return ctx.reply('Gagal kick member. Pastikan bot adalah admin dengan izin "Blokir pengguna".');
+          }
+        }
+
+        if (cmd === 'ban') {
+          const target = await findGroupTargetUser(ctx, argsText);
+          if (!target || !/^\d+$/.test(String(target.id))) {
+            return ctx.reply('Reply pesan user atau ketik .ban @username / user_id ya!');
+          }
+          const targetId = Number(target.id);
+          if (String(targetId) === OWNER_ID) return ctx.reply('Tidak bisa ban owner bot!');
+          if (await isGroupAdmin(ctx, targetId)) return ctx.reply('Tidak bisa ban sesama admin grup!');
+          const limitCheck = useLimit(ctx.from.id, 1);
+          if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+          try {
+            await ctx.telegram.banChatMember(ctx.chat.id, targetId);
+            return ctx.reply(`🔨 ${displayNameWithOwner(target)} berhasil di-BAN permanen dari grup!`);
+          } catch (_) {
+            addLimit(ctx.from.id, 1);
+            return ctx.reply('Gagal ban member. Pastikan bot adalah admin dengan izin "Blokir pengguna".');
+          }
+        }
+
+        if (cmd === 'unban') {
+          const target = await findGroupTargetUser(ctx, argsText);
+          if (!target || !/^\d+$/.test(String(target.id))) {
+            return ctx.reply('Reply pesan user atau ketik .unban @username / user_id ya!');
+          }
+          const targetId = Number(target.id);
+          const limitCheck = useLimit(ctx.from.id, 1);
+          if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+          try {
+            await ctx.telegram.unbanChatMember(ctx.chat.id, targetId, { only_if_banned: true });
+            return ctx.reply(`✅ ${displayNameWithOwner(target)} berhasil di-UNBAN dan bisa gabung lagi!`);
+          } catch (_) {
+            addLimit(ctx.from.id, 1);
+            return ctx.reply('Gagal unban member. Pastikan bot adalah admin dengan izin "Blokir pengguna".');
+          }
+        }
+
+        if (cmd === 'mute') {
+          const target = await findGroupTargetUser(ctx, argsText);
+          if (!target || !/^\d+$/.test(String(target.id))) {
+            return ctx.reply('Reply pesan user atau ketik .mute @username / user_id [durasi: 10m/1h/1d] ya!');
+          }
+          const targetId = Number(target.id);
+          if (String(targetId) === OWNER_ID) return ctx.reply('Tidak bisa mute owner bot!');
+          if (await isGroupAdmin(ctx, targetId)) return ctx.reply('Tidak bisa mute sesama admin grup!');
+          const limitCheck = useLimit(ctx.from.id, 1);
+          if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+          const durMatch = String(argsText || '').match(/\b(\d+)\s*([mhd])\b/i);
+          let untilDate = 0;
+          let durLabel = 'permanen (sampai di-.unmute)';
+          if (durMatch) {
+            const n = Math.max(1, Number(durMatch[1]));
+            const u = durMatch[2].toLowerCase();
+            const sec = u === 'm' ? n * 60 : (u === 'h' ? n * 3600 : n * 86400);
+            untilDate = Math.floor(Date.now() / 1000) + sec;
+            durLabel = `${n}${u}`;
+          }
+          try {
+            await ctx.telegram.restrictChatMember(ctx.chat.id, targetId, {
+              permissions: {
+                can_send_messages: false,
+                can_send_audios: false,
+                can_send_documents: false,
+                can_send_photos: false,
+                can_send_videos: false,
+                can_send_video_notes: false,
+                can_send_voice_notes: false,
+                can_send_polls: false,
+                can_send_other_messages: false,
+                can_add_web_page_previews: false
+              },
+              ...(untilDate > 0 ? { until_date: untilDate } : {})
+            });
+            return ctx.reply(`🔇 ${displayNameWithOwner(target)} berhasil di-MUTE (${durLabel})!`);
+          } catch (_) {
+            addLimit(ctx.from.id, 1);
+            return ctx.reply('Gagal mute member. Pastikan bot adalah admin dengan izin "Blokir pengguna".');
+          }
+        }
+
+        if (cmd === 'unmute') {
+          const target = await findGroupTargetUser(ctx, argsText);
+          if (!target || !/^\d+$/.test(String(target.id))) {
+            return ctx.reply('Reply pesan user atau ketik .unmute @username / user_id ya!');
+          }
+          const targetId = Number(target.id);
+          const limitCheck = useLimit(ctx.from.id, 1);
+          if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+          try {
+            await ctx.telegram.restrictChatMember(ctx.chat.id, targetId, {
+              permissions: {
+                can_send_messages: true,
+                can_send_audios: true,
+                can_send_documents: true,
+                can_send_photos: true,
+                can_send_videos: true,
+                can_send_video_notes: true,
+                can_send_voice_notes: true,
+                can_send_polls: true,
+                can_send_other_messages: true,
+                can_add_web_page_previews: true
+              }
+            });
+            return ctx.reply(`🔊 ${displayNameWithOwner(target)} berhasil di-UNMUTE dan bisa chat lagi!`);
+          } catch (_) {
+            addLimit(ctx.from.id, 1);
+            return ctx.reply('Gagal unmute member. Pastikan bot adalah admin dengan izin "Blokir pengguna".');
+          }
+        }
+
+        if (cmd === 'warn') {
+          const target = await findGroupTargetUser(ctx, argsText);
+          if (!target || !/^\d+$/.test(String(target.id))) {
+            return ctx.reply('Reply pesan user atau ketik .warn @username [alasan] ya!');
+          }
+          const targetId = Number(target.id);
+          if (String(targetId) === OWNER_ID) return ctx.reply('Tidak bisa warn owner bot!');
+          if (await isGroupAdmin(ctx, targetId)) return ctx.reply('Tidak bisa warn sesama admin grup!');
+          const limitCheck = useLimit(ctx.from.id, 1);
+          if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+          const reason = String(argsText || '').replace(/^@\S+\s*/, '').replace(/^\d+\s*/, '').trim() || 'Melanggar aturan grup';
+          const count = addGroupWarn(ctx.chat.id, targetId, reason);
+          if (count >= 3) {
+            try {
+              await ctx.telegram.banChatMember(ctx.chat.id, targetId);
+              await ctx.telegram.unbanChatMember(ctx.chat.id, targetId, { only_if_banned: true }).catch(() => {});
+              resetGroupWarns(ctx.chat.id, targetId);
+              return ctx.reply(`⚠️ ${displayNameWithOwner(target)} mencapai 3/3 WARN dan otomatis di-KICK dari grup!\nAlasan: ${reason}`);
+            } catch (_) {
+              return ctx.reply(`⚠️ ${displayNameWithOwner(target)} sudah mencapai 3/3 WARN!\nAlasan: ${reason}\n(Bot gagal auto-kick, pastikan bot punya izin "Blokir pengguna".)`);
+            }
+          }
+          return ctx.reply(`⚠️ PERINGATAN (${count}/3)\n\nUser: ${displayNameWithOwner(target)}\nAlasan: ${reason}\n(3/3 warn = otomatis kick!)`);
         }
 
         if (cmd === 'acc') {
