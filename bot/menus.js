@@ -79,6 +79,7 @@ const MENU_GAME = `╭━━〔 🎮 MENU GAME 〕━━
 │ ▸ .tebakgambar
 │ ▸ .tebakhewan
 │ ▸ .tebakaktorindo
+│ ▸ .quiz (buat quiz sendiri untuk channel/grup)
 ╰━━━━━━━━━━━━━━━━━━
 
 • Menang : +10 coin
@@ -104,6 +105,7 @@ const MENU_GRUP = `╭━━〔 👥 MENU GRUP 〕━━
 │ ▸ .hapusabsen
 │ ▸ .linkgrup
 │ ▸ .listadmin
+│ ▸ .admin (username)
 │ ▸ .tagme
 │ ▸ .me
 │ ▸ .totalmember
@@ -171,7 +173,6 @@ Khusus chat pribadi bot aja.
 • .next untuk ganti pasangan`;
 
 const MENU_RANDOM = `╭━━〔 🧩 MENU RANDOM 〕━━
-│ ▸ .sosmedstalk (ig/tiktok/x dll) (username)
 │ ▸ .menfess
 │ ▸ .buatdaget
 │ ▸ .buatdagetch

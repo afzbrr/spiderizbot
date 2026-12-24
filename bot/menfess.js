@@ -6,7 +6,7 @@ const {
   scheduleRemoteSync,
   createMenfessLog,
   getMenfessById,
-  listMenfessLogs,
+  listMenfessLogsByType,
   setMenfessReplyState,
   getMenfessReplyState,
   clearMenfessReplyState
@@ -381,21 +381,20 @@ async function handleMenfessPendingReply(ctx, text, senderUser, hooks = {}) {
   return true;
 }
 
-async function handleAktivitasMf(ctx) {
+async function sendMenfessLogReport(ctx, isReplyFlag, heading, emptyMsg) {
   // Hidden owner-only command: silently ignore non-owners
   if (String(ctx?.from?.id || '') !== OWNER_ID) return;
 
-  const logs = listMenfessLogs(25);
+  const logs = listMenfessLogsByType(isReplyFlag, 25);
   if (!logs || logs.length === 0) {
-    return ctx.reply('📭 Belum ada aktivitas menfess tercatat.');
+    return ctx.reply(emptyMsg);
   }
 
-  const lines = ['<b>🕵️ AKTIVITAS MENFESS (TERBARU)</b>\n'];
+  const lines = [`<b>${heading}</b>\n`];
   for (let i = 0; i < logs.length; i++) {
     const row = logs[i];
     const senderLink = formatUserBlueLink(row.sender_id, row.sender_username, row.sender_name);
     const receiverLink = formatUserBlueLink(row.receiver_id, row.receiver_username, row.receiver_name);
-    const tag = row.is_reply ? 'Balasan' : 'Menfess';
     const waktu = row.created_at
       ? new Date(Number(row.created_at)).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta', hour12: false })
       : '-';
@@ -403,7 +402,7 @@ async function handleAktivitasMf(ctx) {
     const safeAlias = escapeHtml(row.alias_from || 'Anonim');
 
     lines.push(
-      `<b>${i + 1}. [${tag}]</b> (${escapeHtml(waktu)} WIB)\n` +
+      `<b>${i + 1}.</b> (${escapeHtml(waktu)} WIB)\n` +
       `├ Pengirim: ${senderLink} <i>(tampil: ${safeAlias})</i>\n` +
       `├ Penerima: ${receiverLink}\n` +
       `└ Pesan: ${safeMsg}`
@@ -424,6 +423,24 @@ async function handleAktivitasMf(ctx) {
   }
 }
 
+async function handleMfSend(ctx) {
+  return sendMenfessLogReport(
+    ctx,
+    0,
+    '📨 MENFESS DIKIRIM (TERBARU)',
+    '📭 Belum ada menfess terkirim yang tercatat.'
+  );
+}
+
+async function handleMfBalas(ctx) {
+  return sendMenfessLogReport(
+    ctx,
+    1,
+    '💌 BALASAN MENFESS (TERBARU)',
+    '📭 Belum ada balasan menfess yang tercatat.'
+  );
+}
+
 module.exports = {
   MENFESS_COPYABLE_FORMAT,
   MENFESS_TEMPLATE: MENFESS_COPYABLE_FORMAT,
@@ -433,5 +450,6 @@ module.exports = {
   handleFormattedMenfessSubmit,
   handleMenfessReplyCallback,
   handleMenfessPendingReply,
-  handleAktivitasMf
+  handleMfSend,
+  handleMfBalas
 };

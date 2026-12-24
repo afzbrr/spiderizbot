@@ -253,6 +253,58 @@ function initDb() {
       updated_at INTEGER
     );
 
+    CREATE TABLE IF NOT EXISTS quiz_drafts (
+      user_id TEXT PRIMARY KEY,
+      step TEXT NOT NULL DEFAULT 'question',
+      question TEXT DEFAULT '',
+      options_json TEXT DEFAULT '[]',
+      correct_index INTEGER DEFAULT -1,
+      target_chat_id TEXT DEFAULT '',
+      target_username TEXT DEFAULT '',
+      target_title TEXT DEFAULT '',
+      target_type TEXT DEFAULT '',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS quizzes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      creator_id TEXT NOT NULL,
+      creator_name TEXT DEFAULT '',
+      creator_username TEXT DEFAULT '',
+      chat_id TEXT NOT NULL,
+      chat_username TEXT DEFAULT '',
+      chat_title TEXT DEFAULT '',
+      chat_type TEXT DEFAULT 'supergroup',
+      discussion_chat_id TEXT DEFAULT '',
+      message_id INTEGER DEFAULT 0,
+      discussion_msg_id INTEGER DEFAULT 0,
+      question TEXT NOT NULL,
+      options_json TEXT NOT NULL,
+      correct_index INTEGER NOT NULL,
+      status TEXT DEFAULT 'active',
+      posted_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      finished_at INTEGER DEFAULT 0,
+      winner_id TEXT DEFAULT '',
+      winner_name TEXT DEFAULT '',
+      winner_username TEXT DEFAULT '',
+      winner_ms INTEGER DEFAULT 0,
+      timeout_announced INTEGER DEFAULT 0,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS quiz_answers (
+      quiz_id INTEGER NOT NULL,
+      user_id TEXT NOT NULL,
+      user_name TEXT DEFAULT '',
+      username TEXT DEFAULT '',
+      choice_index INTEGER NOT NULL,
+      is_correct INTEGER DEFAULT 0,
+      clicked_at INTEGER NOT NULL,
+      PRIMARY KEY (quiz_id, user_id)
+    );
+
     CREATE TABLE IF NOT EXISTS group_requests (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       group_id TEXT NOT NULL,
@@ -398,6 +450,7 @@ function initDb() {
   ensureColumn('giveaways', 'mirror_chat_id', "TEXT DEFAULT ''");
   ensureColumn('giveaways', 'mirror_message_id', 'INTEGER DEFAULT 0');
   ensureColumn('giveaways', 'finish_message_id', 'INTEGER DEFAULT 0');
+  ensureColumn('giveaways', 'finish_pinned_at', 'INTEGER DEFAULT 0');
   ensureColumn('giveaways', 'catatan', "TEXT DEFAULT ''");
   ensureColumn('daget_claims', 'claim_slot', 'INTEGER DEFAULT 0');
   ensureColumn('daget_claims', 'chat_id', "TEXT DEFAULT ''");
@@ -1413,7 +1466,12 @@ function exportDbSnapshot() {
     pengaduan: db.prepare('SELECT * FROM pengaduan').all(),
     daget: db.prepare('SELECT * FROM daget').all(),
     daget_claims: db.prepare('SELECT * FROM daget_claims').all(),
-    daget_bans: db.prepare('SELECT * FROM daget_bans').all()
+    daget_bans: db.prepare('SELECT * FROM daget_bans').all(),
+    menfess_logs: db.prepare('SELECT * FROM menfess_logs ORDER BY id DESC LIMIT 300').all(),
+    menfess_reply_state: db.prepare('SELECT * FROM menfess_reply_state').all(),
+    quiz_drafts: db.prepare('SELECT * FROM quiz_drafts').all(),
+    quizzes: db.prepare('SELECT * FROM quizzes ORDER BY id DESC LIMIT 200').all(),
+    quiz_answers: db.prepare('SELECT * FROM quiz_answers ORDER BY clicked_at DESC LIMIT 1000').all()
   };
 }
 
@@ -1678,14 +1736,15 @@ function importDbSnapshot(snap) {
 
     if (Array.isArray(snap.giveaways)) {
       const stmt = db.prepare(`
-        INSERT INTO giveaways (id, giveaway_num, creator_id, creator_name, chat_id, post_channel, message_id, mirror_chat_id, mirror_message_id, finish_message_id, hadiah, syarat, claim, duration_text, end_time_ts, end_time_str, catatan, pdn, has_pdn, status, winners_text, created_at)
-        VALUES (@id, @giveaway_num, @creator_id, @creator_name, @chat_id, @post_channel, @message_id, @mirror_chat_id, @mirror_message_id, @finish_message_id, @hadiah, @syarat, @claim, @duration_text, @end_time_ts, @end_time_str, @catatan, @pdn, @has_pdn, @status, @winners_text, @created_at)
+        INSERT INTO giveaways (id, giveaway_num, creator_id, creator_name, chat_id, post_channel, message_id, mirror_chat_id, mirror_message_id, finish_message_id, finish_pinned_at, hadiah, syarat, claim, duration_text, end_time_ts, end_time_str, catatan, pdn, has_pdn, status, winners_text, created_at)
+        VALUES (@id, @giveaway_num, @creator_id, @creator_name, @chat_id, @post_channel, @message_id, @mirror_chat_id, @mirror_message_id, @finish_message_id, @finish_pinned_at, @hadiah, @syarat, @claim, @duration_text, @end_time_ts, @end_time_str, @catatan, @pdn, @has_pdn, @status, @winners_text, @created_at)
         ON CONFLICT(id) DO UPDATE SET
           message_id = COALESCE(NULLIF(excluded.message_id, 0), giveaways.message_id),
           post_channel = COALESCE(NULLIF(excluded.post_channel, ''), giveaways.post_channel),
           mirror_chat_id = COALESCE(NULLIF(excluded.mirror_chat_id, ''), giveaways.mirror_chat_id),
           mirror_message_id = CASE WHEN giveaways.mirror_message_id > 0 THEN giveaways.mirror_message_id ELSE excluded.mirror_message_id END,
-          finish_message_id = CASE WHEN giveaways.finish_message_id > 0 THEN giveaways.finish_message_id ELSE excluded.finish_message_id END,
+          finish_message_id = CASE WHEN excluded.finish_message_id = 0 AND giveaways.finish_pinned_at > 0 THEN 0 WHEN giveaways.finish_message_id > 0 THEN giveaways.finish_message_id ELSE excluded.finish_message_id END,
+          finish_pinned_at = CASE WHEN excluded.finish_message_id = 0 AND giveaways.finish_pinned_at > 0 THEN 0 WHEN giveaways.finish_pinned_at > 0 THEN giveaways.finish_pinned_at ELSE excluded.finish_pinned_at END,
           status = CASE WHEN giveaways.status = 'finished' THEN 'finished' ELSE excluded.status END,
           winners_text = CASE WHEN giveaways.winners_text != '' THEN giveaways.winners_text ELSE excluded.winners_text END
       `);
@@ -1701,6 +1760,7 @@ function importDbSnapshot(snap) {
           mirror_chat_id: String(gw.mirror_chat_id || ''),
           mirror_message_id: Number(gw.mirror_message_id ?? 0),
           finish_message_id: Number(gw.finish_message_id ?? 0),
+          finish_pinned_at: Number(gw.finish_pinned_at ?? 0),
           hadiah: gw.hadiah || '[]',
           syarat: gw.syarat || '',
           claim: gw.claim || '',
@@ -1923,6 +1983,177 @@ function importDbSnapshot(snap) {
           banned_until: Number(b.banned_until || 0),
           created_at: Number(b.created_at || Date.now()),
           updated_at: Number(b.updated_at || b.created_at || Date.now())
+        });
+      }
+    }
+
+    if (Array.isArray(snap.menfess_logs)) {
+      const stmt = db.prepare(`
+        INSERT OR IGNORE INTO menfess_logs (
+          id, thread_id, parent_id, sender_id, sender_name, sender_username,
+          receiver_id, receiver_name, receiver_username, alias_from, message, is_reply, created_at
+        ) VALUES (
+          @id, @thread_id, @parent_id, @sender_id, @sender_name, @sender_username,
+          @receiver_id, @receiver_name, @receiver_username, @alias_from, @message, @is_reply, @created_at
+        )
+      `);
+      for (const m of snap.menfess_logs) {
+        if (!m || !m.id || !m.sender_id || !m.receiver_id) continue;
+        stmt.run({
+          id: Number(m.id),
+          thread_id: Number(m.thread_id || 0),
+          parent_id: Number(m.parent_id || 0),
+          sender_id: String(m.sender_id),
+          sender_name: String(m.sender_name || ''),
+          sender_username: String(m.sender_username || ''),
+          receiver_id: String(m.receiver_id),
+          receiver_name: String(m.receiver_name || ''),
+          receiver_username: String(m.receiver_username || ''),
+          alias_from: String(m.alias_from || 'Anonim'),
+          message: String(m.message || ''),
+          is_reply: m.is_reply ? 1 : 0,
+          created_at: Number(m.created_at || Date.now())
+        });
+      }
+    }
+
+    if (Array.isArray(snap.menfess_reply_state)) {
+      const stmt = db.prepare(`
+        INSERT INTO menfess_reply_state (user_id, menfess_id, thread_id, target_id, target_username, target_name, alias_label, updated_at)
+        VALUES (@user_id, @menfess_id, @thread_id, @target_id, @target_username, @target_name, @alias_label, @updated_at)
+        ON CONFLICT(user_id) DO UPDATE SET
+          menfess_id = excluded.menfess_id,
+          thread_id = excluded.thread_id,
+          target_id = excluded.target_id,
+          target_username = excluded.target_username,
+          target_name = excluded.target_name,
+          alias_label = excluded.alias_label,
+          updated_at = excluded.updated_at
+        WHERE excluded.updated_at >= menfess_reply_state.updated_at
+      `);
+      for (const st of snap.menfess_reply_state) {
+        if (!st || !st.user_id) continue;
+        stmt.run({
+          user_id: String(st.user_id),
+          menfess_id: Number(st.menfess_id || 0),
+          thread_id: Number(st.thread_id || 0),
+          target_id: String(st.target_id || ''),
+          target_username: String(st.target_username || ''),
+          target_name: String(st.target_name || ''),
+          alias_label: String(st.alias_label || 'Anonim'),
+          updated_at: Number(st.updated_at || Date.now())
+        });
+      }
+    }
+
+    if (Array.isArray(snap.quiz_drafts)) {
+      const stmt = db.prepare(`
+        INSERT INTO quiz_drafts (
+          user_id, step, question, options_json, correct_index,
+          target_chat_id, target_username, target_title, target_type, created_at, updated_at
+        ) VALUES (
+          @user_id, @step, @question, @options_json, @correct_index,
+          @target_chat_id, @target_username, @target_title, @target_type, @created_at, @updated_at
+        )
+        ON CONFLICT(user_id) DO UPDATE SET
+          step = excluded.step,
+          question = excluded.question,
+          options_json = excluded.options_json,
+          correct_index = excluded.correct_index,
+          target_chat_id = excluded.target_chat_id,
+          target_username = excluded.target_username,
+          target_title = excluded.target_title,
+          target_type = excluded.target_type,
+          updated_at = excluded.updated_at
+        WHERE excluded.updated_at >= quiz_drafts.updated_at
+      `);
+      for (const d of snap.quiz_drafts) {
+        if (!d || !d.user_id) continue;
+        stmt.run({
+          user_id: String(d.user_id),
+          step: String(d.step || 'question'),
+          question: String(d.question || ''),
+          options_json: String(d.options_json || '[]'),
+          correct_index: Number(d.correct_index ?? -1),
+          target_chat_id: String(d.target_chat_id || ''),
+          target_username: String(d.target_username || ''),
+          target_title: String(d.target_title || ''),
+          target_type: String(d.target_type || ''),
+          created_at: Number(d.created_at || Date.now()),
+          updated_at: Number(d.updated_at || Date.now())
+        });
+      }
+    }
+
+    if (Array.isArray(snap.quizzes)) {
+      const stmt = db.prepare(`
+        INSERT INTO quizzes (
+          id, creator_id, creator_name, creator_username, chat_id, chat_username, chat_title, chat_type,
+          discussion_chat_id, message_id, discussion_msg_id, question, options_json, correct_index,
+          status, posted_at, expires_at, finished_at, winner_id, winner_name, winner_username, winner_ms, timeout_announced, created_at
+        ) VALUES (
+          @id, @creator_id, @creator_name, @creator_username, @chat_id, @chat_username, @chat_title, @chat_type,
+          @discussion_chat_id, @message_id, @discussion_msg_id, @question, @options_json, @correct_index,
+          @status, @posted_at, @expires_at, @finished_at, @winner_id, @winner_name, @winner_username, @winner_ms, @timeout_announced, @created_at
+        )
+        ON CONFLICT(id) DO UPDATE SET
+          discussion_chat_id = COALESCE(NULLIF(excluded.discussion_chat_id, ''), quizzes.discussion_chat_id),
+          message_id = CASE WHEN quizzes.message_id > 0 THEN quizzes.message_id ELSE excluded.message_id END,
+          discussion_msg_id = CASE WHEN quizzes.discussion_msg_id > 0 THEN quizzes.discussion_msg_id ELSE excluded.discussion_msg_id END,
+          status = CASE WHEN quizzes.status = 'finished' THEN 'finished' WHEN quizzes.status = 'expired' THEN 'expired' ELSE excluded.status END,
+          finished_at = CASE WHEN quizzes.finished_at > 0 THEN quizzes.finished_at ELSE excluded.finished_at END,
+          winner_id = CASE WHEN quizzes.winner_id != '' THEN quizzes.winner_id ELSE excluded.winner_id END,
+          winner_name = CASE WHEN quizzes.winner_name != '' THEN quizzes.winner_name ELSE excluded.winner_name END,
+          winner_username = CASE WHEN quizzes.winner_username != '' THEN quizzes.winner_username ELSE excluded.winner_username END,
+          winner_ms = CASE WHEN quizzes.winner_ms > 0 THEN quizzes.winner_ms ELSE excluded.winner_ms END,
+          timeout_announced = MAX(quizzes.timeout_announced, excluded.timeout_announced)
+      `);
+      for (const q of snap.quizzes) {
+        if (!q || !q.id) continue;
+        stmt.run({
+          id: Number(q.id),
+          creator_id: String(q.creator_id || ''),
+          creator_name: String(q.creator_name || ''),
+          creator_username: String(q.creator_username || ''),
+          chat_id: String(q.chat_id || ''),
+          chat_username: String(q.chat_username || ''),
+          chat_title: String(q.chat_title || ''),
+          chat_type: String(q.chat_type || 'supergroup'),
+          discussion_chat_id: String(q.discussion_chat_id || ''),
+          message_id: Number(q.message_id || 0),
+          discussion_msg_id: Number(q.discussion_msg_id || 0),
+          question: String(q.question || ''),
+          options_json: String(q.options_json || '[]'),
+          correct_index: Number(q.correct_index ?? 0),
+          status: String(q.status || 'active'),
+          posted_at: Number(q.posted_at || Date.now()),
+          expires_at: Number(q.expires_at || Date.now()),
+          finished_at: Number(q.finished_at || 0),
+          winner_id: String(q.winner_id || ''),
+          winner_name: String(q.winner_name || ''),
+          winner_username: String(q.winner_username || ''),
+          winner_ms: Number(q.winner_ms || 0),
+          timeout_announced: Number(q.timeout_announced || 0),
+          created_at: Number(q.created_at || Date.now())
+        });
+      }
+    }
+
+    if (Array.isArray(snap.quiz_answers)) {
+      const stmt = db.prepare(`
+        INSERT OR IGNORE INTO quiz_answers (quiz_id, user_id, user_name, username, choice_index, is_correct, clicked_at)
+        VALUES (@quiz_id, @user_id, @user_name, @username, @choice_index, @is_correct, @clicked_at)
+      `);
+      for (const a of snap.quiz_answers) {
+        if (!a || !a.quiz_id || !a.user_id) continue;
+        stmt.run({
+          quiz_id: Number(a.quiz_id),
+          user_id: String(a.user_id),
+          user_name: String(a.user_name || ''),
+          username: String(a.username || ''),
+          choice_index: Number(a.choice_index ?? 0),
+          is_correct: a.is_correct ? 1 : 0,
+          clicked_at: Number(a.clicked_at || Date.now())
         });
       }
     }
@@ -2152,16 +2383,27 @@ function setGiveawayMirrorMessage(id, mirrorChatId, mirrorMessageId) {
   db.prepare('UPDATE giveaways SET mirror_chat_id = ?, mirror_message_id = ? WHERE id = ?').run(String(mirrorChatId || ''), Number(mirrorMessageId || 0), Number(id));
 }
 
-function setGiveawayFinishMessageId(id, finishMessageId) {
-  db.prepare('UPDATE giveaways SET finish_message_id = ? WHERE id = ?').run(Number(finishMessageId || 0), Number(id));
+function setGiveawayFinishMessageId(id, finishMessageId, pinnedAt = Date.now()) {
+  db.prepare('UPDATE giveaways SET finish_message_id = ?, finish_pinned_at = ? WHERE id = ?').run(
+    Number(finishMessageId || 0),
+    Number(finishMessageId || 0) > 0 ? Number(pinnedAt || Date.now()) : 0,
+    Number(id)
+  );
 }
 
 function getFinishedPinnedGiveaways(chatId) {
-  return db.prepare("SELECT id, finish_message_id FROM giveaways WHERE chat_id = ? AND status = 'finished' AND COALESCE(finish_message_id, 0) > 0").all(String(chatId));
+  return db.prepare("SELECT id, finish_message_id, finish_pinned_at FROM giveaways WHERE chat_id = ? AND status = 'finished' AND COALESCE(finish_message_id, 0) > 0").all(String(chatId));
+}
+
+function getExpiredPinnedGiveaways(maxAgeMs = 24 * 60 * 60 * 1000) {
+  const cutoff = Date.now() - Math.max(1000, Number(maxAgeMs) || 86400000);
+  return db.prepare(
+    "SELECT id, chat_id, finish_message_id, finish_pinned_at FROM giveaways WHERE status = 'finished' AND COALESCE(finish_message_id, 0) > 0 AND COALESCE(finish_pinned_at, 0) > 0 AND finish_pinned_at <= ?"
+  ).all(cutoff);
 }
 
 function clearGiveawayFinishMessageId(id) {
-  db.prepare('UPDATE giveaways SET finish_message_id = 0 WHERE id = ?').run(Number(id));
+  db.prepare('UPDATE giveaways SET finish_message_id = 0, finish_pinned_at = 0 WHERE id = ?').run(Number(id));
 }
 
 function deleteGiveaway(id) {
@@ -2340,6 +2582,12 @@ function listMenfessLogs(limit = 25) {
   return db.prepare('SELECT * FROM menfess_logs ORDER BY id DESC LIMIT ?').all(lim);
 }
 
+function listMenfessLogsByType(isReplyFlag, limit = 25) {
+  const lim = Math.max(1, Math.min(100, Number(limit) || 25));
+  const flag = isReplyFlag ? 1 : 0;
+  return db.prepare('SELECT * FROM menfess_logs WHERE is_reply = ? ORDER BY id DESC LIMIT ?').all(flag, lim);
+}
+
 function setMenfessReplyState(userId, state) {
   db.prepare(`
     INSERT INTO menfess_reply_state (user_id, menfess_id, thread_id, target_id, target_username, target_name, alias_label, updated_at)
@@ -2378,6 +2626,191 @@ function clearMenfessReplyState(userId) {
   db.prepare('DELETE FROM menfess_reply_state WHERE user_id = ?').run(String(userId));
 }
 
+const QUIZ_DRAFT_TTL_MS = 5 * 60 * 1000;
+
+function parseQuizRow(row) {
+  if (!row) return null;
+  let options = [];
+  try { options = JSON.parse(row.options_json || '[]'); } catch (_) {}
+  return {
+    ...row,
+    options: Array.isArray(options) ? options : []
+  };
+}
+
+function getQuizDraft(userId, allowExpiredFlag = false) {
+  const row = db.prepare('SELECT * FROM quiz_drafts WHERE user_id = ?').get(String(userId));
+  if (!row) return null;
+  const expired = Date.now() - Number(row.updated_at || 0) > QUIZ_DRAFT_TTL_MS;
+  if (expired) {
+    db.prepare('DELETE FROM quiz_drafts WHERE user_id = ?').run(String(userId));
+    return allowExpiredFlag ? { expired: true } : null;
+  }
+  return parseQuizRow(row);
+}
+
+function saveQuizDraft(userId, patch = {}) {
+  const uid = String(userId);
+  const existing = db.prepare('SELECT * FROM quiz_drafts WHERE user_id = ?').get(uid) || {};
+  const now = Date.now();
+  const optionsJson = patch.options !== undefined
+    ? JSON.stringify(patch.options)
+    : (patch.options_json !== undefined ? String(patch.options_json) : (existing.options_json || '[]'));
+
+  db.prepare(`
+    INSERT INTO quiz_drafts (
+      user_id, step, question, options_json, correct_index,
+      target_chat_id, target_username, target_title, target_type, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(user_id) DO UPDATE SET
+      step = excluded.step,
+      question = excluded.question,
+      options_json = excluded.options_json,
+      correct_index = excluded.correct_index,
+      target_chat_id = excluded.target_chat_id,
+      target_username = excluded.target_username,
+      target_title = excluded.target_title,
+      target_type = excluded.target_type,
+      updated_at = excluded.updated_at
+  `).run(
+    uid,
+    String(patch.step ?? existing.step ?? 'question'),
+    String(patch.question ?? existing.question ?? ''),
+    optionsJson,
+    Number(patch.correct_index ?? existing.correct_index ?? -1),
+    String(patch.target_chat_id ?? existing.target_chat_id ?? ''),
+    String(patch.target_username ?? existing.target_username ?? ''),
+    String(patch.target_title ?? existing.target_title ?? ''),
+    String(patch.target_type ?? existing.target_type ?? ''),
+    Number(existing.created_at || now),
+    now
+  );
+  return getQuizDraft(uid);
+}
+
+function deleteQuizDraft(userId) {
+  const res = db.prepare('DELETE FROM quiz_drafts WHERE user_id = ?').run(String(userId));
+  return res.changes > 0;
+}
+
+function createQuizRecord(data) {
+  const now = Date.now();
+  const postedAt = Number(data.posted_at || now);
+  const expiresAt = Number(data.expires_at || (postedAt + 30000));
+  const info = db.prepare(`
+    INSERT INTO quizzes (
+      creator_id, creator_name, creator_username, chat_id, chat_username, chat_title, chat_type,
+      discussion_chat_id, message_id, discussion_msg_id, question, options_json, correct_index,
+      status, posted_at, expires_at, finished_at, winner_id, winner_name, winner_username, winner_ms, timeout_announced, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, 0, '', '', '', 0, 0, ?)
+  `).run(
+    String(data.creator_id),
+    String(data.creator_name || ''),
+    String(data.creator_username || '').replace(/^@+/, ''),
+    String(data.chat_id),
+    String(data.chat_username || '').replace(/^@+/, ''),
+    String(data.chat_title || ''),
+    String(data.chat_type || 'supergroup'),
+    String(data.discussion_chat_id || ''),
+    Number(data.message_id || 0),
+    Number(data.discussion_msg_id || 0),
+    String(data.question || ''),
+    JSON.stringify(data.options || []),
+    Number(data.correct_index),
+    postedAt,
+    expiresAt,
+    now
+  );
+  return getQuizById(Number(info.lastInsertRowid));
+}
+
+function getQuizById(id) {
+  const row = db.prepare('SELECT * FROM quizzes WHERE id = ?').get(Number(id));
+  return parseQuizRow(row);
+}
+
+function getActiveQuizForChat(chatId) {
+  const row = db.prepare("SELECT * FROM quizzes WHERE chat_id = ? AND status = 'active' ORDER BY id DESC LIMIT 1").get(String(chatId));
+  if (!row) return null;
+  if (Date.now() > Number(row.expires_at || 0)) {
+    return null;
+  }
+  return parseQuizRow(row);
+}
+
+function getExpiredActiveQuizzes(now = Date.now()) {
+  const rows = db.prepare("SELECT * FROM quizzes WHERE status = 'active' AND expires_at <= ? ORDER BY id ASC").all(Number(now));
+  return rows.map(parseQuizRow);
+}
+
+function markQuizExpiredAtomically(quizId) {
+  const now = Date.now();
+  const res = db.prepare(
+    "UPDATE quizzes SET status = 'expired', finished_at = ?, timeout_announced = 1 WHERE id = ? AND status = 'active'"
+  ).run(now, Number(quizId));
+  return res.changes === 1 ? getQuizById(quizId) : null;
+}
+
+function recordQuizAnswerAndTryWinAtomically({ quizId, userId, userName, username, choiceIndex, now = Date.now() }) {
+  const tx = db.transaction(() => {
+    const qRow = db.prepare('SELECT * FROM quizzes WHERE id = ?').get(Number(quizId));
+    if (!qRow) return { outcome: 'not_found' };
+    const quiz = parseQuizRow(qRow);
+    const uid = String(userId);
+    const ts = Number(now);
+
+    if (String(quiz.creator_id) === uid) {
+      return { outcome: 'creator', quiz };
+    }
+
+    if (quiz.status !== 'active') {
+      if (quiz.status === 'finished' && quiz.winner_id) {
+        const elapsedSinceWin = ts - Number(quiz.finished_at || 0);
+        return { outcome: elapsedSinceWin <= 60000 ? 'late' : 'ended', quiz };
+      }
+      return { outcome: 'ended', quiz };
+    }
+
+    if (ts > Number(quiz.expires_at || 0)) {
+      return { outcome: 'expired_now', quiz };
+    }
+
+    const prev = db.prepare('SELECT * FROM quiz_answers WHERE quiz_id = ? AND user_id = ?').get(Number(quizId), uid);
+    if (prev) {
+      return { outcome: prev.is_correct ? 'already_won' : 'already_wrong', quiz };
+    }
+
+    const isCorrect = Number(choiceIndex) === Number(quiz.correct_index);
+    const cleanUname = String(username || '').replace(/^@+/, '').trim();
+    const cleanName = String(userName || 'Peserta').trim();
+
+    db.prepare(`
+      INSERT INTO quiz_answers (quiz_id, user_id, user_name, username, choice_index, is_correct, clicked_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(Number(quizId), uid, cleanName, cleanUname, Number(choiceIndex), isCorrect ? 1 : 0, ts);
+
+    if (!isCorrect) {
+      return { outcome: 'wrong', quiz };
+    }
+
+    const timerMs = Math.max(100, ts - Number(quiz.posted_at || ts));
+    const upd = db.prepare(`
+      UPDATE quizzes
+      SET status = 'finished', finished_at = ?, winner_id = ?, winner_name = ?, winner_username = ?, winner_ms = ?
+      WHERE id = ? AND status = 'active' AND expires_at >= ?
+    `).run(ts, uid, cleanName, cleanUname, timerMs, Number(quizId), ts);
+
+    if (upd.changes !== 1) {
+      const latest = getQuizById(quizId);
+      return { outcome: 'late', quiz: latest || quiz };
+    }
+
+    const wonQuiz = getQuizById(quizId);
+    return { outcome: 'winner', quiz: wonQuiz, timerMs };
+  });
+  return tx();
+}
+
 module.exports = {
   db,
   OWNER_ID,
@@ -2413,9 +2846,19 @@ module.exports = {
   createMenfessLog,
   getMenfessById,
   listMenfessLogs,
+  listMenfessLogsByType,
   setMenfessReplyState,
   getMenfessReplyState,
   clearMenfessReplyState,
+  getQuizDraft,
+  saveQuizDraft,
+  deleteQuizDraft,
+  createQuizRecord,
+  getQuizById,
+  getActiveQuizForChat,
+  getExpiredActiveQuizzes,
+  markQuizExpiredAtomically,
+  recordQuizAnswerAndTryWinAtomically,
   getGroupMembers,
   getAllDiscoverableGroupMembers,
   getAllUsers,
@@ -2468,6 +2911,7 @@ module.exports = {
   setGiveawayMirrorMessage,
   setGiveawayFinishMessageId,
   getFinishedPinnedGiveaways,
+  getExpiredPinnedGiveaways,
   clearGiveawayFinishMessageId,
   deleteGiveaway,
   getActiveGiveaways,

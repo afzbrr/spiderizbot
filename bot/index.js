@@ -282,6 +282,7 @@ const {
   setGiveawayMirrorMessage,
   setGiveawayFinishMessageId,
   getFinishedPinnedGiveaways,
+  getExpiredPinnedGiveaways,
   clearGiveawayFinishMessageId,
   createPengaduan,
   getPengaduan,
@@ -335,11 +336,6 @@ const {
 } = require('./tools');
 
 const {
-  SOSMEDSTALK_COMMANDS,
-  handleSosmedStalkCommand
-} = require('./sosmedstalk');
-
-const {
   FUN_EXTRA_COMMANDS,
   handleFunExtraCommand
 } = require('./fun');
@@ -350,8 +346,20 @@ const {
   handleFormattedMenfessSubmit,
   handleMenfessReplyCallback,
   handleMenfessPendingReply,
-  handleAktivitasMf
+  handleMfSend,
+  handleMfBalas
 } = require('./menfess');
+
+const {
+  captureQuizDiscussionForward,
+  handleQuizCommand,
+  handleQuizPostCommand,
+  handleQuizCancelCommand,
+  handleQuizDraftAnswerCallback,
+  handleQuizDraftInput,
+  handleQuizPlayCallback,
+  checkAndFinalizeExpiredQuizzes
+} = require('./quiz');
 
 const {
   ALL_PLAYABLE_GAMES,
@@ -3874,6 +3882,9 @@ if (bot) {
       });
       return ctx.reply(WELCOME_TEXT, { link_preview_options: { is_disabled: true } });
     }
+    if (payload.toLowerCase() === 'quiz') {
+      return handleQuizCommand(ctx, botUsername);
+    }
     return ctx.reply(WELCOME_TEXT, { link_preview_options: { is_disabled: true } });
   });
 
@@ -5388,6 +5399,17 @@ if (bot) {
           scheduleGiveawayTimer(gw);
         }
       }
+      // Auto-unpin giveaway finish announcements after 24 hours
+      const expiredPins = getExpiredPinnedGiveaways(24 * 60 * 60 * 1000);
+      for (const pinRow of expiredPins) {
+        try {
+          await bot.telegram.unpinChatMessage(pinRow.chat_id, Number(pinRow.finish_message_id));
+        } catch (_) {}
+        clearGiveawayFinishMessageId(pinRow.id);
+        scheduleRemoteSync();
+      }
+      // Finalize expired 30-second quizzes
+      await checkAndFinalizeExpiredQuizzes(bot).catch(() => {});
     } catch (err) {
       console.error(`[${formatWib()}] Giveaway loop error:`, err.message);
     }
@@ -5551,6 +5573,11 @@ if (bot) {
   });
 
   bot.action(/^mf_reply:(\d+)$/, async (ctx) => handleMenfessReplyCallback(ctx, ctx.match[1]));
+  bot.action(/^quiz_pick:(\d+)$/, async (ctx) => handleQuizDraftAnswerCallback(ctx, ctx.match[1]));
+  bot.action(/^quiz_ans:(\d+):(\d+)$/, async (ctx) => handleQuizPlayCallback(ctx, ctx.match[1], ctx.match[2]));
+  bot.action('quiz_preview_noop', async (ctx) => {
+    try { await ctx.answerCbQuery('Ini hanya preview abangku.'); } catch (_) {}
+  });
 
 
 
@@ -6381,6 +6408,7 @@ if (bot) {
   bot.on('text', async (ctx) => {
     try {
       const rawText = (ctx.message.text || '').trim();
+      captureQuizDiscussionForward(ctx.message);
       if (!rawText) return;
 
       // Support /cmd@spideriz_bot and /cmd aliases for menu, sticker, giveaway, and main commands
@@ -6388,15 +6416,14 @@ if (bot) {
       const slashAllowedCmds = new Set([
         'menu', 'me', 'help', 'pasangantoday', 'jadian', 'couplegc', 'lagu', 'play', 'song', 'mp3',
         'menudownload', 'menustiker', 'menusticker', 'stiker', 'sticker', 's', 'brat', 'bratvid', 'ttp', 'attp',
-        'artimimpi', 'cekjin', 'menfess', 'mf', 'batal',
+        'artimimpi', 'cekjin', 'menfess', 'mf', 'batal', 'quiz', 'post', 'ww',
         'translate', 'tr', 'kalkulator', 'calc', 'hitung',
         'qc', 'qc2', 'stikergc', 'stikerteks', 'stikerssip', 'stikercampuran',
         'stikerteksip', 'stikerteksip2', 'emojimix', 'toimage', 'toimg', 'wm',
         'instagram', 'ig', 'tiktok', 'tt', 'spotify', 'facebook', 'fb',
         'threads', 'x', 'twitter', 'capcut', 'am', 'pinterest', 'pin', 'toaudio',
-        'sosmedstalk', 'stalk', 'igstalk', 'stalkig', 'ttstalk', 'stalktt', 'tiktokstalk', 'xstalk', 'stalkx', 'twstalk', 'ghstalk', 'githubstalk', 'threadsstalk', 'ytstalk',
         'cekganteng', 'cekcantik', 'cekimut', 'pantun', 'puisi', 'faktaunik', 'katabijak',
-        'kick', 'warn', 'ban', 'unban', 'mute', 'unmute',
+        'kick', 'warn', 'ban', 'unban', 'mute', 'unmute', 'admin',
         'buatgiveaway', 'new', 'addhadiah', 'delhadiah', 'addsyarat', 'delsyarat',
         'chpost', 'channelbuat', 'addpost', 'addclaim', 'addtime', 'addwaktu', 'data', 'post',
         'mygiveaway', 'cancel', 'manualinfowin', 'catatan', 'menurandom',
@@ -6546,6 +6573,9 @@ if (bot) {
           console.error(`[${formatWib()}] text start referral error:`, err && err.message ? err.message : err);
         });
       }
+      if (startPayload.toLowerCase() === 'quiz') {
+        return handleQuizCommand(ctx, botUsername);
+      }
       return ctx.reply(WELCOME_TEXT, { link_preview_options: { is_disabled: true } });
     }
 
@@ -6595,9 +6625,12 @@ if (bot) {
         argsText = m[1];
       }
 
-      // Hidden owner-only command (no channel-check hint, no coin reward for non-owners)
-      if (cmd === 'aktivitasmf') {
-        return handleAktivitasMf(ctx);
+      // Hidden owner-only commands (no channel-check hint, no coin reward for non-owners)
+      if (cmd === 'mfsend') {
+        return handleMfSend(ctx);
+      }
+      if (cmd === 'mfbalas') {
+        return handleMfBalas(ctx);
       }
 
       if (!(await isJoinedInfoChannel(ctx, ctx.from.id))) {
@@ -6607,7 +6640,7 @@ if (bot) {
       // Group guard: only admin-moderation commands require bot admin status
       const botAdminRequiredCmds = new Set([
         'open', 'close', 'pinchat', 'unpinchat', 'add', 'acc',
-        'kick', 'warn', 'ban', 'unban', 'mute', 'unmute',
+        'kick', 'warn', 'ban', 'unban', 'mute', 'unmute', 'admin',
         'antilink', 'antibadword', 'addbadword', 'antifoto', 'antistiker', 'antivideo', 'antitagsw', 'welcome'
       ]);
       if (isGroupChat(ctx) && !isOwner(ctx)) {
@@ -6617,9 +6650,20 @@ if (bot) {
       }
 
       let freshUser = user;
-      if (cmd !== 'nyerah' && cmd !== 'stopgame' && cmd !== 'skipgame' && cmd !== 'hint' && cmd !== 'clue') {
+      if (cmd !== 'nyerah' && cmd !== 'stopgame' && cmd !== 'skipgame' && cmd !== 'hint' && cmd !== 'clue' && cmd !== 'batal' && cmd !== 'post') {
         addCoin(ctx.from.id, 1);
         freshUser = getUser(ctx.from.id, ctx.from);
+      }
+
+      // Quiz builder commands (.quiz, /post, /batal)
+      if (cmd === 'quiz') {
+        return handleQuizCommand(ctx, botUsername);
+      }
+      if (cmd === 'post' && !isGroupChat(ctx)) {
+        if (await handleQuizPostCommand(ctx, bot)) return;
+      }
+      if (cmd === 'batal' && !isGroupChat(ctx)) {
+        if (await handleQuizCancelCommand(ctx)) return;
       }
 
       // --- MENUS ---
@@ -7757,6 +7801,10 @@ if (bot) {
         return ctx.reply(`🎲 TRUTH OR DARE (${td.mode})\n\n${td.text}`);
       }
 
+      if (cmd === 'ww' || cmd === 'werewolf') {
+        return ctx.reply('Maaf abangku, game .ww sedang ditutup sementara dulu ya.');
+      }
+
       if (ALL_PLAYABLE_GAMES.has(cmd)) {
         const limitCheck = useLimit(ctx.from.id, 1);
         if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
@@ -7825,17 +7873,6 @@ if (bot) {
       // --- TOOLS COMMANDS (bot/tools.js) ---
       if (TOOLS_COMMANDS.has(cmd)) {
         return handleToolCommand(ctx, cmd, argsText, {
-          checkAndUseLimit: () => {
-            const r = useLimit(ctx.from.id, 1);
-            return r.ok ? r : { ok: false, message: LIMIT_EXHAUSTED_TEXT };
-          },
-          refundLimit: () => addLimit(ctx.from.id, 1)
-        });
-      }
-
-      // --- SOSMED STALK (bot/sosmedstalk.js) ---
-      if (SOSMEDSTALK_COMMANDS.has(cmd)) {
-        return handleSosmedStalkCommand(ctx, cmd, argsText, {
           checkAndUseLimit: () => {
             const r = useLimit(ctx.from.id, 1);
             return r.ok ? r : { ok: false, message: LIMIT_EXHAUSTED_TEXT };
@@ -8135,7 +8172,7 @@ if (bot) {
 
       const adminCommands = [
         'open', 'close', 'mulaiabsen', 'hidetag', 'pinchat', 'unpinchat',
-        'add', 'acc', 'kick', 'warn', 'ban', 'unban', 'mute', 'unmute',
+        'add', 'acc', 'kick', 'warn', 'ban', 'unban', 'mute', 'unmute', 'admin',
         'antilink', 'antibadword', 'addbadword',
         'antifoto', 'antistiker', 'antivideo', 'antitagsw', 'welcome'
       ];
@@ -8143,6 +8180,35 @@ if (bot) {
         if (!isGroupChat(ctx)) return ctx.reply('Perintah ini hanya bisa dipakai di dalam grup.');
         if (!isOwner(ctx) && !(await isGroupAdmin(ctx))) {
           return ctx.reply('Khusus admin grup!');
+        }
+
+        if (cmd === 'admin') {
+          const target = await findGroupTargetUser(ctx, argsText);
+          if (!target || !/^\d+$/.test(String(target.id))) {
+            return ctx.reply('Reply pesan member atau ketik .admin @username / user_id ya!');
+          }
+          const targetId = Number(target.id);
+          if (await isGroupAdmin(ctx, targetId)) {
+            return ctx.reply(`ℹ️ ${displayNameWithOwner(target)} sudah menjadi admin grup ini.`);
+          }
+          const limitCheck = useLimit(ctx.from.id, 1);
+          if (!limitCheck.ok) return ctx.reply(LIMIT_EXHAUSTED_TEXT);
+          try {
+            await ctx.telegram.promoteChatMember(ctx.chat.id, targetId, {
+              can_manage_chat: true,
+              can_delete_messages: true,
+              can_manage_video_chats: true,
+              can_restrict_members: true,
+              can_promote_members: false,
+              can_change_info: true,
+              can_invite_users: true,
+              can_pin_messages: true
+            });
+            return ctx.reply(`👑 ${displayNameWithOwner(target)} berhasil dijadikan admin grup!`);
+          } catch (_) {
+            addLimit(ctx.from.id, 1);
+            return ctx.reply('Gagal menjadikan admin. Pastikan bot adalah admin dengan izin "Tambah admin baru"!');
+          }
         }
 
         if (cmd === 'open') {
@@ -9187,6 +9253,7 @@ if (bot) {
 
     // 5. Non-command text in Private: Menfess Reply/Submit, then Anonymous Paired Chat
     if (!isGroupChat(ctx)) {
+      if (await handleQuizDraftInput(ctx, text)) return;
       const mfHooks = {
         checkAndUseLimit: () => {
           const r = useLimit(ctx.from.id, 1);
