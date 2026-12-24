@@ -2558,11 +2558,6 @@ app.all('/api/cron/giveaways', async (_req, res) => {
 
 async function handleTelegramWebhook(req, res) {
   try {
-    if (IS_VERCEL && isRemoteStoreConfigured()) {
-      await hydrateDbFromRemote(true).catch(() => {});
-    } else {
-      await ensureRemoteReady();
-    }
     if (!bot) {
       return res.status(503).json({ ok: false, error: 'BOT_TOKEN belum dikonfigurasi' });
     }
@@ -2572,6 +2567,31 @@ async function handleTelegramWebhook(req, res) {
     }
     if (!update || typeof update !== 'object') {
       return res.status(200).json({ ok: true });
+    }
+
+    // Fast-path inline_query so @spideriz_bot pops up instantaneously without remote DB lag
+    if (update.inline_query) {
+      if (!bot.botInfo && BOT_NUMERIC_ID) {
+        bot.botInfo = {
+          id: BOT_NUMERIC_ID,
+          is_bot: true,
+          first_name: 'SPIDERIZ BOT',
+          username: botUsername.replace(/^@/, '') || 'spideriz_bot'
+        };
+      }
+      await Promise.race([
+        bot.handleUpdate(update),
+        new Promise((resolve) => setTimeout(resolve, 4000))
+      ]).catch((err) => {
+        console.error(`[${formatWib()}] Fast inline_query error:`, err && err.message ? err.message : err);
+      });
+      return res.status(200).json({ ok: true });
+    }
+
+    if (IS_VERCEL && isRemoteStoreConfigured()) {
+      await hydrateDbFromRemote(true).catch(() => {});
+    } else {
+      await ensureRemoteReady();
     }
     if (!bot.botInfo) {
       const fastMe = await Promise.race([
