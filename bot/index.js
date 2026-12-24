@@ -2569,8 +2569,13 @@ async function handleTelegramWebhook(req, res) {
       return res.status(200).json({ ok: true });
     }
 
-    // Fast-path inline_query so @spideriz_bot pops up instantaneously without remote DB lag
-    if (update.inline_query) {
+    // Fast-path Tap Emoji inline_query, chosen_inline_result, and te: callback_query (no full DB snapshot lag!)
+    const isTapEmojiFastUpdate =
+      Boolean(update.inline_query) ||
+      Boolean(update.chosen_inline_result && String(update.chosen_inline_result.result_id || '').startsWith('te:')) ||
+      Boolean(update.callback_query && String(update.callback_query.data || '').startsWith('te:'));
+
+    if (isTapEmojiFastUpdate) {
       if (!bot.botInfo && BOT_NUMERIC_ID) {
         bot.botInfo = {
           id: BOT_NUMERIC_ID,
@@ -2581,9 +2586,9 @@ async function handleTelegramWebhook(req, res) {
       }
       await Promise.race([
         bot.handleUpdate(update),
-        new Promise((resolve) => setTimeout(resolve, 4000))
+        new Promise((resolve) => setTimeout(resolve, 6000))
       ]).catch((err) => {
-        console.error(`[${formatWib()}] Fast inline_query error:`, err && err.message ? err.message : err);
+        console.error(`[${formatWib()}] Fast TapEmoji update error:`, err && err.message ? err.message : err);
       });
       return res.status(200).json({ ok: true });
     }

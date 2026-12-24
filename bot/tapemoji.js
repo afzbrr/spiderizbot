@@ -1,10 +1,10 @@
 const crypto = require('crypto');
+const axios = require('axios');
 const { Markup } = require('telegraf');
 const {
   getWibParts,
   formatWib,
   scheduleRemoteSync,
-  flushDbToRemote,
   isRemoteStoreConfigured,
   createOrUpdateTapEmojiRound,
   claimTapEmojiWinAtomically
@@ -24,6 +24,12 @@ const TAP_EMOJI_START_TEXT =
   `Klik tombol di bawah secepat mungkin!\n` +
   `Hanya 1 pemenang untuk setiap emoji!\n` +
   `Siapa yang paling cepet? 👇`;
+
+const TAP_EMOJI_IDLE_RESET_MS = 30 * 60 * 1000;
+const TE_ROUND_KEY_PREFIX = 'spideriz:te:r:';
+const TE_START_KEY_PREFIX = 'spideriz:te:start:';
+const TE_SESSION_KEY = 'spideriz:te:sess';
+const TE_KEY_TTL_SEC = 86400;
 
 let lastInlineEmojiIdx = -1;
 
@@ -86,13 +92,121 @@ function buildTapEmojiWinnerHtml({
   const secStr = formatTapSeconds(elapsedMs);
 
   return (
-    `🎮 GAME REBUTAN EMOJI\n\n` +
+    `🎮 GAME TAP EMOJI\n\n` +
     `PEMENANG 🎉\n` +
     `Nama: ${nameLine}\n` +
     `Username: ${usernameLine}\n` +
     `Jumlah menang: ${Number(totalWins || 1)}\n` +
     `Waktu: ${secStr}`
   );
+}
+
+// --- Tiny ultra-fast Upstash Redis REST helpers (no full DB snapshot lag!) ---
+function getRedisConfig() {
+  if (!isRemoteStoreConfigured()) return null;
+  const baseUrl = String(process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/+$/, '');
+  const token = String(process.env.UPSTASH_REDIS_REST_TOKEN || '');
+  if (!baseUrl || !token) return null;
+  return { baseUrl, token };
+}
+
+async function redisCmd(cmd) {
+  const cfg = getRedisConfig();
+  if (!cfg) return { ok: false, result: null };
+  const res = await axios.post(cfg.baseUrl, cmd, {
+    headers: {
+      Authorization: `Bearer ${cfg.token}`,
+      'Content-Type': 'application/json'
+    },
+    timeout: 2200
+  });
+  return { ok: true, result: res.data ? res.data.result : null };
+}
+
+async function redisPipeline(cmds) {
+  const cfg = getRedisConfig();
+  if (!cfg) return { ok: false, results: [] };
+  const res = await axios.post(`${cfg.baseUrl}/pipeline`, cmds, {
+    headers: {
+      Authorization: `Bearer ${cfg.token}`,
+      'Content-Type': 'application/json'
+    },
+    timeout: 2200
+  });
+  const arr = Array.isArray(res.data) ? res.data.map((r) => (r ? r.result : null)) : [];
+  return { ok: true, results: arr };
+}
+
+async function claimWinWithFastRedis({ roundId, fallbackStartedAt, uid, userName, username, now, wibDate }) {
+  const roundKey = `${TE_ROUND_KEY_PREFIX}${roundId}`;
+  const startKey = `${TE_START_KEY_PREFIX}${roundId}`;
+  const winnerPayload = JSON.stringify({ id: String(uid), name: userName, username });
+
+  // Atomic SET NX across ALL Vercel lambdas: guaranteed strictly 1 winner!
+  const setRes = await redisCmd(['SET', roundKey, winnerPayload, 'EX', String(TE_KEY_TTL_SEC), 'NX']);
+  if (!setRes.ok) return null; // Fall back to SQLite
+
+  if (setRes.result !== 'OK') {
+    const existingRes = await redisCmd(['GET', roundKey]).catch(() => ({ ok: false, result: null }));
+    let winnerObj = null;
+    if (existingRes.ok && existingRes.result) {
+      try { winnerObj = JSON.parse(existingRes.result); } catch (_) {}
+    }
+    return {
+      outcome: 'already_won',
+      round: winnerObj
+        ? {
+            winner_id: winnerObj.id || '',
+            winner_name: winnerObj.name || 'pemenang',
+            winner_username: winnerObj.username || ''
+          }
+        : null
+    };
+  }
+
+  // We won atomically! Fetch exact posted start time & tiny session object in 1 single round-trip.
+  const pipe = await redisPipeline([
+    ['GET', startKey],
+    ['GET', TE_SESSION_KEY]
+  ]).catch(() => ({ ok: false, results: [null, null] }));
+
+  const rawStart = pipe.results[0];
+  const rawSess = pipe.results[1];
+  const startTs = rawStart && Number(rawStart) > 0 && Number(rawStart) <= now
+    ? Number(rawStart)
+    : fallbackStartedAt;
+  const elapsedMs = Math.max(100, now - startTs);
+
+  let sess = null;
+  if (rawSess) {
+    try { sess = JSON.parse(rawSess); } catch (_) {}
+  }
+
+  const isExpired = !sess ||
+    !sess.last_played_at ||
+    (now - Number(sess.last_played_at)) > TAP_EMOJI_IDLE_RESET_MS ||
+    String(sess.wib_date || '') !== String(wibDate);
+
+  const winsMap = isExpired || !sess || !sess.wins || typeof sess.wins !== 'object'
+    ? {}
+    : { ...sess.wins };
+
+  const uidStr = String(uid);
+  const totalWins = Number(winsMap[uidStr] || 0) + 1;
+  winsMap[uidStr] = totalWins;
+
+  const newSess = {
+    last_played_at: now,
+    wib_date: String(wibDate),
+    wins: winsMap
+  };
+
+  return {
+    outcome: 'winner',
+    totalWins,
+    elapsedMs,
+    saveSessionPromise: redisCmd(['SET', TE_SESSION_KEY, JSON.stringify(newSess), 'EX', String(TE_KEY_TTL_SEC)]).catch(() => {})
+  };
 }
 
 async function handleTapEmojiInlineQuery(ctx) {
@@ -141,14 +255,19 @@ async function handleTapEmojiChosenInline(ctx) {
     const emojiIdx = Number(m[2]);
     const emoji = TAP_EMOJIS[emojiIdx] || '🎯';
     const inlineMessageId = String(chosen.inline_message_id || '');
+    const now = Date.now();
 
-    createOrUpdateTapEmojiRound({
-      roundId,
-      emoji,
-      startedAt: Date.now(),
-      inlineMessageId
-    });
-    scheduleRemoteSync();
+    if (getRedisConfig()) {
+      await redisCmd(['SET', `${TE_START_KEY_PREFIX}${roundId}`, String(now), 'EX', String(TE_KEY_TTL_SEC)]).catch(() => {});
+    } else {
+      createOrUpdateTapEmojiRound({
+        roundId,
+        emoji,
+        startedAt: now,
+        inlineMessageId
+      });
+      scheduleRemoteSync();
+    }
   } catch (err) {
     console.error(`[${formatWib()}] tapemoji chosen_inline_result error:`, sanitizeErr(err, token));
   }
@@ -170,6 +289,9 @@ async function handleTapEmojiCommand(ctx, botUsername = 'spideriz_bot') {
         Markup.inlineKeyboard([[Markup.button.callback(emoji, cbData)]])
       );
 
+      if (getRedisConfig()) {
+        await redisCmd(['SET', `${TE_START_KEY_PREFIX}${roundId}`, String(startedAt), 'EX', String(TE_KEY_TTL_SEC)]).catch(() => {});
+      }
       createOrUpdateTapEmojiRound({
         roundId,
         emoji,
@@ -177,11 +299,7 @@ async function handleTapEmojiCommand(ctx, botUsername = 'spideriz_bot') {
         chatId: String(ctx.chat.id),
         messageId: Number(sent.message_id || 0)
       });
-      if (isRemoteStoreConfigured()) {
-        await flushDbToRemote().catch(() => {});
-      } else {
-        scheduleRemoteSync();
-      }
+      scheduleRemoteSync();
       return sent;
     }
 
@@ -229,22 +347,41 @@ async function handleTapEmojiCallback(ctx) {
     const userName = [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ').trim() || ctx.from?.username || 'Pemenang';
     const username = String(ctx.from?.username || '').replace(/^@+/, '').trim();
 
-    const res = claimTapEmojiWinAtomically({
-      roundId,
-      emoji,
-      fallbackStartedAt,
-      inlineMessageId,
-      chatId,
-      messageId,
-      userId: ctx.from.id,
-      userName,
-      username,
-      now,
-      wonWib: wonTimeWib,
-      wibDate
-    });
+    let res = null;
+    if (getRedisConfig()) {
+      try {
+        res = await claimWinWithFastRedis({
+          roundId,
+          fallbackStartedAt,
+          uid: ctx.from.id,
+          userName,
+          username,
+          now,
+          wibDate
+        });
+      } catch (redisErr) {
+        console.warn(`[${formatWib()}] tapemoji fast Redis fallback:`, sanitizeErr(redisErr, token));
+      }
+    }
 
-    // Late tap -> show popup with the winner's @username!
+    if (!res) {
+      res = claimTapEmojiWinAtomically({
+        roundId,
+        emoji,
+        fallbackStartedAt,
+        inlineMessageId,
+        chatId,
+        messageId,
+        userId: ctx.from.id,
+        userName,
+        username,
+        now,
+        wonWib: wonTimeWib,
+        wibDate
+      });
+    }
+
+    // Late tap / ketikung -> popup alert with the real winner's @username, NO win counted, NO message overwrite!
     if (res.outcome === 'already_won') {
       const round = res.round;
       const winnerLabel = round && round.winner_username
@@ -253,10 +390,8 @@ async function handleTapEmojiCallback(ctx) {
       return ctx.answerCbQuery(`YAH KAMU TELAT, PEMENANGNYA ${winnerLabel}`, { show_alert: true });
     }
 
-    // Winner -> NO popup alert! Silently stop spinner and immediately edit the message!
+    // Winner -> NO popup! Run answerCbQuery, editMessageText, and Redis session save IN PARALLEL for instant speed!
     if (res.outcome === 'winner') {
-      await ctx.answerCbQuery().catch(() => {});
-
       const winnerHtml = buildTapEmojiWinnerHtml({
         winnerId: ctx.from.id,
         winnerName: userName,
@@ -265,30 +400,34 @@ async function handleTapEmojiCallback(ctx) {
         elapsedMs: res.elapsedMs
       });
 
-      // Keep the single emoji button underneath so late tappers trigger the "YAH KAMU TELAT..." popup!
       const keepButtonMarkup = {
         inline_keyboard: [[{ text: emoji, callback_data: data }]]
       };
 
-      try {
-        if (inlineMessageId) {
-          await ctx.telegram.editMessageText(undefined, undefined, inlineMessageId, winnerHtml, {
+      const editPromise = inlineMessageId
+        ? ctx.telegram.editMessageText(undefined, undefined, inlineMessageId, winnerHtml, {
             parse_mode: 'HTML',
             reply_markup: keepButtonMarkup
-          });
-        } else if (chatId && messageId) {
-          await ctx.telegram.editMessageText(chatId, messageId, undefined, winnerHtml, {
-            parse_mode: 'HTML',
-            reply_markup: keepButtonMarkup
-          });
-        }
-      } catch (editErr) {
-        console.warn(`[${formatWib()}] tapemoji editMessageText error:`, sanitizeErr(editErr, token));
-      }
+          })
+        : (chatId && messageId
+            ? ctx.telegram.editMessageText(chatId, messageId, undefined, winnerHtml, {
+                parse_mode: 'HTML',
+                reply_markup: keepButtonMarkup
+              })
+            : Promise.resolve());
 
-      if (isRemoteStoreConfigured()) {
-        await flushDbToRemote().catch(() => {});
-      } else {
+      const tasks = [
+        ctx.answerCbQuery().catch(() => {}),
+        editPromise.catch((editErr) => {
+          console.warn(`[${formatWib()}] tapemoji editMessageText error:`, sanitizeErr(editErr, token));
+        })
+      ];
+      if (res.saveSessionPromise) tasks.push(res.saveSessionPromise);
+
+      await Promise.allSettled(tasks);
+
+      // Keep local SQLite updated without blocking on full remote snapshot dump
+      if (!getRedisConfig()) {
         scheduleRemoteSync();
       }
     }
