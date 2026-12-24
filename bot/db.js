@@ -330,6 +330,17 @@ function initDb() {
       updated_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS tap_emoji_session (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      session_started_at INTEGER NOT NULL DEFAULT 0,
+      last_played_at INTEGER NOT NULL DEFAULT 0,
+      wib_date TEXT DEFAULT '',
+      last_winner_id TEXT DEFAULT '',
+      last_winner_name TEXT DEFAULT '',
+      last_winner_username TEXT DEFAULT '',
+      last_streak INTEGER NOT NULL DEFAULT 0
+    );
+
     CREATE TABLE IF NOT EXISTS group_requests (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       group_id TEXT NOT NULL,
@@ -1499,7 +1510,8 @@ function exportDbSnapshot() {
     quizzes: db.prepare('SELECT * FROM quizzes ORDER BY id DESC LIMIT 200').all(),
     quiz_answers: db.prepare('SELECT * FROM quiz_answers ORDER BY clicked_at DESC LIMIT 1000').all(),
     tap_emoji_rounds: db.prepare('SELECT * FROM tap_emoji_rounds ORDER BY started_at DESC LIMIT 300').all(),
-    tap_emoji_wins: db.prepare('SELECT * FROM tap_emoji_wins').all()
+    tap_emoji_wins: db.prepare('SELECT * FROM tap_emoji_wins').all(),
+    tap_emoji_session: db.prepare('SELECT * FROM tap_emoji_session WHERE id = 1').get() || null
   };
 }
 
@@ -2241,7 +2253,59 @@ function importDbSnapshot(snap) {
       }
     }
 
-    if (Array.isArray(snap.tap_emoji_wins)) {
+    const localSession = db.prepare('SELECT * FROM tap_emoji_session WHERE id = 1').get() || null;
+    const remoteSession = snap.tap_emoji_session && typeof snap.tap_emoji_session === 'object'
+      ? snap.tap_emoji_session
+      : null;
+    const localSessStart = localSession ? Number(localSession.session_started_at || 0) : 0;
+    const remoteSessStart = remoteSession ? Number(remoteSession.session_started_at || 0) : 0;
+
+    let mergeWinsMode = 'merge';
+    if (remoteSession) {
+      if (remoteSessStart > localSessStart) {
+        mergeWinsMode = 'replace';
+        db.prepare('DELETE FROM tap_emoji_wins').run();
+        db.prepare(`
+          INSERT INTO tap_emoji_session (
+            id, session_started_at, last_played_at, wib_date,
+            last_winner_id, last_winner_name, last_winner_username, last_streak
+          ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            session_started_at = excluded.session_started_at,
+            last_played_at = excluded.last_played_at,
+            wib_date = excluded.wib_date,
+            last_winner_id = excluded.last_winner_id,
+            last_winner_name = excluded.last_winner_name,
+            last_winner_username = excluded.last_winner_username,
+            last_streak = excluded.last_streak
+        `).run(
+          remoteSessStart,
+          Number(remoteSession.last_played_at || 0),
+          String(remoteSession.wib_date || ''),
+          String(remoteSession.last_winner_id || ''),
+          String(remoteSession.last_winner_name || ''),
+          String(remoteSession.last_winner_username || ''),
+          Number(remoteSession.last_streak || 0)
+        );
+      } else if (remoteSessStart < localSessStart) {
+        mergeWinsMode = 'skip';
+      } else if (Number(remoteSession.last_played_at || 0) > Number(localSession?.last_played_at || 0)) {
+        db.prepare(`
+          UPDATE tap_emoji_session
+          SET last_played_at = ?, wib_date = ?, last_winner_id = ?, last_winner_name = ?, last_winner_username = ?, last_streak = ?
+          WHERE id = 1
+        `).run(
+          Number(remoteSession.last_played_at || 0),
+          String(remoteSession.wib_date || ''),
+          String(remoteSession.last_winner_id || ''),
+          String(remoteSession.last_winner_name || ''),
+          String(remoteSession.last_winner_username || ''),
+          Number(remoteSession.last_streak || 0)
+        );
+      }
+    }
+
+    if (mergeWinsMode !== 'skip' && Array.isArray(snap.tap_emoji_wins)) {
       const stmt = db.prepare(`
         INSERT INTO tap_emoji_wins (user_id, user_name, username, wins, updated_at)
         VALUES (@user_id, @user_name, @username, @wins, @updated_at)
@@ -2952,6 +3016,8 @@ function getTapEmojiWins(userId) {
   return row ? Number(row.wins || 0) : 0;
 }
 
+const TAP_EMOJI_IDLE_RESET_MS = 30 * 60 * 1000;
+
 function claimTapEmojiWinAtomically({
   roundId,
   emoji,
@@ -2963,7 +3029,9 @@ function claimTapEmojiWinAtomically({
   userName,
   username,
   now = Date.now(),
-  wonWib = ''
+  wonWib = '',
+  wibDate = '',
+  idleResetMs = TAP_EMOJI_IDLE_RESET_MS
 }) {
   const tx = db.transaction(() => {
     const rid = String(roundId || '').trim();
@@ -2972,6 +3040,7 @@ function claimTapEmojiWinAtomically({
     const cleanUname = String(username || '').replace(/^@+/, '').trim();
     const ts = Number(now || Date.now());
     const fallbackStart = Number(fallbackStartedAt || ts);
+    const currentWibDate = String(wibDate || getWibParts(new Date(ts)).yyyymmdd || '');
     if (!rid || !uid) return { outcome: 'invalid' };
 
     const existing = db.prepare('SELECT * FROM tap_emoji_rounds WHERE round_id = ?').get(rid);
@@ -3041,6 +3110,52 @@ function claimTapEmojiWinAtomically({
       }
     }
 
+    // Session reset check: idle > 30 mins OR new WIB calendar date resets win counts back to 0!
+    const sess = db.prepare('SELECT * FROM tap_emoji_session WHERE id = 1').get() || null;
+    const isIdleExpired = !sess || (ts - Number(sess.last_played_at || 0)) > Number(idleResetMs);
+    const isNewDay = !sess || (currentWibDate && String(sess.wib_date || '') !== currentWibDate);
+    const sessionReset = Boolean(isIdleExpired || isNewDay);
+
+    let sessionStartedAt = ts;
+    let prevWinner = null;
+    let wasTikung = false;
+    let streak = 1;
+
+    if (sessionReset) {
+      db.prepare('DELETE FROM tap_emoji_wins').run();
+      sessionStartedAt = ts;
+    } else {
+      sessionStartedAt = Number(sess.session_started_at || ts);
+      if (sess.last_winner_id) {
+        prevWinner = {
+          id: String(sess.last_winner_id),
+          name: String(sess.last_winner_name || 'Pemain'),
+          username: String(sess.last_winner_username || '').replace(/^@+/, '').trim()
+        };
+        if (prevWinner.id === uid) {
+          streak = Math.max(1, Number(sess.last_streak || 1)) + 1;
+        } else {
+          wasTikung = true;
+          streak = 1;
+        }
+      }
+    }
+
+    db.prepare(`
+      INSERT INTO tap_emoji_session (
+        id, session_started_at, last_played_at, wib_date,
+        last_winner_id, last_winner_name, last_winner_username, last_streak
+      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        session_started_at = excluded.session_started_at,
+        last_played_at = excluded.last_played_at,
+        wib_date = excluded.wib_date,
+        last_winner_id = excluded.last_winner_id,
+        last_winner_name = excluded.last_winner_name,
+        last_winner_username = excluded.last_winner_username,
+        last_streak = excluded.last_streak
+    `).run(sessionStartedAt, ts, currentWibDate, uid, cleanName, cleanUname, streak);
+
     db.prepare(`
       INSERT INTO tap_emoji_wins (user_id, user_name, username, wins, updated_at)
       VALUES (?, ?, ?, 1, ?)
@@ -3054,7 +3169,16 @@ function claimTapEmojiWinAtomically({
     const winRow = db.prepare('SELECT wins FROM tap_emoji_wins WHERE user_id = ?').get(uid);
     const totalWins = winRow ? Number(winRow.wins || 1) : 1;
     const savedRound = db.prepare('SELECT * FROM tap_emoji_rounds WHERE round_id = ?').get(rid);
-    return { outcome: 'winner', round: savedRound, totalWins, elapsedMs };
+    return {
+      outcome: 'winner',
+      round: savedRound,
+      totalWins,
+      elapsedMs,
+      wasTikung,
+      prevWinner,
+      streak,
+      sessionReset
+    };
   });
   return tx();
 }

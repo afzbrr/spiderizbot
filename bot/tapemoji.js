@@ -15,7 +15,8 @@ const TAP_EMOJIS = [
   '🍑', '🍔', '🍕', '🍩', '🍪', '🧁', '🍦', '🍭', '🎈', '🎉',
   '🎁', '🎀', '💎', '👑', '🏆', '⭐', '🌟', '⚡', '🔥', '🌈',
   '🦋', '🐬', '🦄', '🐼', '🐨', '🐯', '🦁', '🐸', '🐧', '🐙',
-  '🚀', '🎮', '🎯', '🎲', '🎸', '⚽', '🏀', '🌸', '🍀', '❤️'
+  '🚀', '🎮', '🎯', '🎲', '🎸', '⚽', '🏀', '🌸', '🍀', '❤️',
+  '🤖', '👻', '🥳', '😎', '🤩', '🫶', '💥', '✨', '🍟', '🍿'
 ];
 
 const TAP_EMOJI_START_TEXT =
@@ -23,6 +24,8 @@ const TAP_EMOJI_START_TEXT =
   `Klik tombol di bawah secepat mungkin!\n` +
   `Hanya 1 pemenang untuk setiap emoji!\n` +
   `Siapa yang paling cepet? 👇`;
+
+let lastInlineEmojiIdx = -1;
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -42,15 +45,14 @@ function generateRoundId() {
   return crypto.randomBytes(4).toString('base64url').replace(/[^A-Za-z0-9_-]/g, 'x').slice(0, 6);
 }
 
-function pickRandomEmojiIndices(count = 4) {
-  const pool = TAP_EMOJIS.map((_, idx) => idx);
-  const picked = [];
-  const target = Math.min(count, pool.length);
-  for (let i = 0; i < target; i++) {
-    const r = Math.floor(Math.random() * pool.length);
-    picked.push(pool.splice(r, 1)[0]);
+function pickSingleRandomEmojiIndex() {
+  if (TAP_EMOJIS.length <= 1) return 0;
+  let idx = crypto.randomInt(TAP_EMOJIS.length);
+  if (idx === lastInlineEmojiIdx) {
+    idx = (idx + 1 + crypto.randomInt(TAP_EMOJIS.length - 1)) % TAP_EMOJIS.length;
   }
-  return picked;
+  lastInlineEmojiIdx = idx;
+  return idx;
 }
 
 function formatTapSeconds(ms) {
@@ -68,7 +70,14 @@ function buildTapEmojiCallbackData(roundId, emojiIdx, startTsMs) {
   return `te:${roundId}:${emojiIdx}:${ts36}`;
 }
 
-function buildTapEmojiWinnerHtml({ winnerId, winnerName, winnerUsername, totalWins, elapsedMs, wonTimeWib }) {
+function buildTapEmojiWinnerHtml({
+  winnerId,
+  winnerName,
+  winnerUsername,
+  totalWins,
+  elapsedMs,
+  wonTimeWib
+}) {
   const rawName = String(winnerName || 'Pemenang').trim();
   const uname = String(winnerUsername || '').replace(/^@+/, '').trim();
   const nameLine = uname
@@ -91,24 +100,26 @@ async function handleTapEmojiInlineQuery(ctx) {
   const token = (ctx?.telegram?.token || process.env.TELEGRAM_BOT_TOKEN || '').trim();
   try {
     const now = Date.now();
-    const indices = pickRandomEmojiIndices(4);
-    const results = indices.map((emojiIdx) => {
-      const emoji = TAP_EMOJIS[emojiIdx];
-      const roundId = generateRoundId();
-      const cbData = buildTapEmojiCallbackData(roundId, emojiIdx, now);
-      return {
+    const emojiIdx = pickSingleRandomEmojiIndex();
+    const emoji = TAP_EMOJIS[emojiIdx];
+    const roundId = generateRoundId();
+    const cbData = buildTapEmojiCallbackData(roundId, emojiIdx, now);
+
+    // Only 1 top random emoji card; changes randomly every query!
+    const results = [
+      {
         type: 'article',
         id: `te:${roundId}:${emojiIdx}`,
         title: `${emoji} Game Tap Emoji`,
-        description: `Kirim kotak rebutan emoji ${emoji} — siapa paling cepat dia menang!`,
+        description: `Tap tombol ${emoji} secepat mungkin! Siapa cepat dia menang.`,
         input_message_content: {
           message_text: TAP_EMOJI_START_TEXT
         },
         reply_markup: {
           inline_keyboard: [[{ text: emoji, callback_data: cbData }]]
         }
-      };
-    });
+      }
+    ];
 
     await ctx.answerInlineQuery(results, {
       cache_time: 0,
@@ -149,7 +160,7 @@ async function handleTapEmojiCommand(ctx, botUsername = 'spideriz_bot') {
   try {
     const isGroup = ctx.chat && (ctx.chat.type === 'group' || ctx.chat.type === 'supergroup');
     if (isGroup) {
-      const [emojiIdx] = pickRandomEmojiIndices(1);
+      const emojiIdx = pickSingleRandomEmojiIndex();
       const emoji = TAP_EMOJIS[emojiIdx];
       const roundId = generateRoundId();
       const startedAt = Date.now();
@@ -180,7 +191,7 @@ async function handleTapEmojiCommand(ctx, botUsername = 'spideriz_bot') {
       `🎮 Game Tap Emoji!\n\n` +
       `Untuk main di Channel atau Grup:\n` +
       `1. Buka channel/grup tujuan\n` +
-      `2. Ketik @${cleanUname} lalu pilih kotak emoji random\n` +
+      `2. Ketik @${cleanUname}  (pakai spasi) lalu pilih kotak emoji random\n` +
       `3. Kirim ke channel/grup — siapa paling cepat tap tombolnya dia menang!\n\n` +
       `Atau klik tombol di bawah untuk langsung pilih channel/grup:`,
       Markup.inlineKeyboard([
@@ -208,7 +219,9 @@ async function handleTapEmojiCallback(ctx) {
     const parsedTs = parseInt(m[3], 36);
     const now = Date.now();
     const fallbackStartedAt = Number.isFinite(parsedTs) && parsedTs > 0 && parsedTs <= now ? parsedTs : now;
-    const wonTimeWib = formatWibClock(now);
+    const wibParts = getWibParts(new Date(now));
+    const wonTimeWib = `${wibParts.hour}:${wibParts.minute}:${wibParts.second} WIB`;
+    const wibDate = wibParts.yyyymmdd;
 
     const inlineMessageId = String(ctx.callbackQuery?.inline_message_id || '');
     const chatId = ctx.callbackQuery?.message?.chat?.id ? String(ctx.callbackQuery.message.chat.id) : '';
@@ -228,16 +241,22 @@ async function handleTapEmojiCallback(ctx) {
       userName,
       username,
       now,
-      wonWib: wonTimeWib
+      wonWib: wonTimeWib,
+      wibDate
     });
 
+    // Late tap -> show popup with the winner's @username!
     if (res.outcome === 'already_won') {
-      return ctx.answerCbQuery('Yah telat abangku, emoji ini sudah direbut duluan!', { show_alert: true });
+      const round = res.round;
+      const winnerLabel = round && round.winner_username
+        ? `@${String(round.winner_username).replace(/^@+/, '')}`
+        : String(round?.winner_name || 'pemenang');
+      return ctx.answerCbQuery(`YAH KAMU TELAT, PEMENANGNYA ${winnerLabel}`, { show_alert: true });
     }
 
+    // Winner -> NO popup alert! Silently stop spinner and immediately edit the message!
     if (res.outcome === 'winner') {
-      const secStr = formatTapSeconds(res.elapsedMs);
-      await ctx.answerCbQuery(`🎉 Kamu paling cepat! (${secStr})`, { show_alert: true }).catch(() => {});
+      await ctx.answerCbQuery().catch(() => {});
 
       const winnerHtml = buildTapEmojiWinnerHtml({
         winnerId: ctx.from.id,
@@ -248,16 +267,21 @@ async function handleTapEmojiCallback(ctx) {
         wonTimeWib
       });
 
+      // Keep the single emoji button underneath so late tappers trigger the "YAH KAMU TELAT..." popup!
+      const keepButtonMarkup = {
+        inline_keyboard: [[{ text: emoji, callback_data: data }]]
+      };
+
       try {
         if (inlineMessageId) {
           await ctx.telegram.editMessageText(undefined, undefined, inlineMessageId, winnerHtml, {
             parse_mode: 'HTML',
-            reply_markup: { inline_keyboard: [] }
+            reply_markup: keepButtonMarkup
           });
         } else if (chatId && messageId) {
           await ctx.telegram.editMessageText(chatId, messageId, undefined, winnerHtml, {
             parse_mode: 'HTML',
-            reply_markup: { inline_keyboard: [] }
+            reply_markup: keepButtonMarkup
           });
         }
       } catch (editErr) {
