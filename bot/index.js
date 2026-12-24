@@ -316,6 +316,7 @@ const {
   getMainMenu,
   MENU_DOWNLOAD,
   MENU_GAME,
+  MENU_GAME_GC_CH,
   MENU_GRUP,
   MENU_FUN,
   MENU_STIKER,
@@ -363,6 +364,13 @@ const {
 } = require('./quiz');
 
 const {
+  handleTapEmojiCommand,
+  handleTapEmojiInlineQuery,
+  handleTapEmojiChosenInline,
+  handleTapEmojiCallback
+} = require('./tapemoji');
+
+const {
   ALL_PLAYABLE_GAMES,
   getActiveGame,
   startGameSession,
@@ -387,7 +395,7 @@ const BOT_NUMERIC_ID = /^\d+$/.test((BOT_TOKEN.split(':')[0] || '').trim())
   ? Number(BOT_TOKEN.split(':')[0].trim())
   : null;
 const START_TIME = Date.now();
-const ALLOWED_WEBHOOK_UPDATES = ['message', 'callback_query', 'my_chat_member', 'chat_member', 'poll_answer', 'poll'];
+const ALLOWED_WEBHOOK_UPDATES = ['message', 'callback_query', 'my_chat_member', 'chat_member', 'poll_answer', 'poll', 'inline_query', 'chosen_inline_result'];
 
 let botOnline = false;
 let botUsername = '@spideriz_bot';
@@ -5411,8 +5419,10 @@ if (bot) {
         clearGiveawayFinishMessageId(pinRow.id);
         scheduleRemoteSync();
       }
-      // Finalize expired 30-second quizzes
-      await checkAndFinalizeExpiredQuizzes(bot).catch(() => {});
+      // Finalize expired 30-second quizzes (skip on local preview when external Vercel webhook handles live traffic)
+      if (IS_VERCEL || !liveWebhookUrl) {
+        await checkAndFinalizeExpiredQuizzes(bot).catch(() => {});
+      }
     } catch (err) {
       console.error(`[${formatWib()}] Giveaway loop error:`, err.message);
     }
@@ -5582,6 +5592,9 @@ if (bot) {
     try { await ctx.answerCbQuery('Ini hanya preview abangku.'); } catch (_) {}
   });
   bot.on('poll_answer', async (ctx) => handleQuizPollAnswer(ctx));
+  bot.action(/^te:([A-Za-z0-9_-]+):(\d+):([a-z0-9]+)$/, async (ctx) => handleTapEmojiCallback(ctx));
+  bot.on('inline_query', async (ctx) => handleTapEmojiInlineQuery(ctx));
+  bot.on('chosen_inline_result', async (ctx) => handleTapEmojiChosenInline(ctx));
 
 
 
@@ -6420,7 +6433,7 @@ if (bot) {
       const slashAllowedCmds = new Set([
         'menu', 'me', 'help', 'pasangantoday', 'jadian', 'couplegc', 'lagu', 'play', 'song', 'mp3',
         'menudownload', 'menustiker', 'menusticker', 'stiker', 'sticker', 's', 'brat', 'bratvid', 'ttp', 'attp',
-        'artimimpi', 'cekjin', 'menfess', 'mf', 'batal', 'quiz', 'post', 'ww',
+        'artimimpi', 'cekjin', 'menfess', 'mf', 'batal', 'quiz', 'tapemoji', 'menugamegcch', 'gamegcch', 'post', 'ww',
         'translate', 'tr', 'kalkulator', 'calc', 'hitung',
         'qc', 'qc2', 'stikergc', 'stikerteks', 'stikerssip', 'stikercampuran',
         'stikerteksip', 'stikerteksip2', 'emojimix', 'toimage', 'toimg', 'wm',
@@ -6659,9 +6672,12 @@ if (bot) {
         freshUser = getUser(ctx.from.id, ctx.from);
       }
 
-      // Quiz builder commands (.quiz, /post, /batal)
+      // Quiz builder commands (.quiz, /post, /batal) & Tap Emoji (.tapemoji)
       if (cmd === 'quiz') {
         return handleQuizCommand(ctx, botUsername);
+      }
+      if (cmd === 'tapemoji') {
+        return handleTapEmojiCommand(ctx, botUsername);
       }
       if (cmd === 'post' && !isGroupChat(ctx)) {
         if (await handleQuizPostCommand(ctx, bot)) return;
@@ -6676,7 +6692,11 @@ if (bot) {
           scheduleRemoteSync();
         }
         const sub = (args[0] || '').toLowerCase();
+        const subFull = args.join(' ').trim().toLowerCase().replace(/\s+/g, ' ');
         if (!sub) return ctx.reply(getMainMenu(freshUser, isOwner(ctx)));
+        if (subFull === 'game gc ch' || subFull === 'gamegcch' || subFull === 'gc ch' || subFull === 'gcch') {
+          return ctx.reply(MENU_GAME_GC_CH);
+        }
         if (sub === 'download') return ctx.reply(MENU_DOWNLOAD);
         if (sub === 'game') return ctx.reply(MENU_GAME);
         if (sub === 'grup') return ctx.reply(MENU_GRUP);
@@ -6690,6 +6710,7 @@ if (bot) {
       }
       if (cmd === 'menudownload') return ctx.reply(MENU_DOWNLOAD);
       if (cmd === 'menugame') return ctx.reply(MENU_GAME);
+      if (cmd === 'menugamegcch' || cmd === 'gamegcch') return ctx.reply(MENU_GAME_GC_CH);
       if (cmd === 'menugrup') return ctx.reply(MENU_GRUP);
       if (cmd === 'menufun') return ctx.reply(MENU_FUN);
       if (cmd === 'menustiker' || cmd === 'menusticker') return ctx.reply(MENU_STIKER);

@@ -126,7 +126,18 @@ function buildPickAnswerKeyboard(optionsCount) {
   return Markup.inlineKeyboard([btns]);
 }
 
-// Closes the quiz poll or disables inline buttons WITHOUT deleting the question message!
+function buildClosedKeyboard(quizId, options, correctIndex) {
+  const rows = [];
+  const opts = Array.isArray(options) ? options : [];
+  for (let i = 0; i < opts.length; i++) {
+    const mark = i === Number(correctIndex) ? ' ✅' : '';
+    const label = `${LETTERS[i]}. ${opts[i]}${mark}`.slice(0, 60);
+    rows.push([Markup.button.callback(label, `quiz_ans:${quizId}:${i}`)]);
+  }
+  return Markup.inlineKeyboard(rows);
+}
+
+// Closes the quiz poll or marks the inline buttons closed WITHOUT deleting the question or options!
 async function closeQuizWithoutDeleting(telegram, quiz) {
   if (!quiz || !quiz.chat_id || !quiz.message_id) return;
   if (quiz.poll_id) {
@@ -136,9 +147,12 @@ async function closeQuizWithoutDeleting(telegram, quiz) {
     return;
   }
   try {
-    await telegram.editMessageReplyMarkup(quiz.chat_id, Number(quiz.message_id), undefined, {
-      inline_keyboard: []
-    });
+    const closedMarkup = Array.isArray(quiz.options) && quiz.options.length > 0
+      ? buildClosedKeyboard(quiz.id, quiz.options, quiz.correct_index).reply_markup
+      : undefined;
+    if (closedMarkup) {
+      await telegram.editMessageReplyMarkup(quiz.chat_id, Number(quiz.message_id), undefined, closedMarkup);
+    }
   } catch (_) {}
 }
 

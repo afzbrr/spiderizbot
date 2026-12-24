@@ -33,6 +33,7 @@ function getMainMenu(user, isOwnerFlag) {
 ╭━━〔 📋 DAFTAR MENU 〕━━
 │ ▸ .menu download
 │ ▸ .menu game
+│ ▸ .menu game gc ch
 │ ▸ .menu grup
 │ ▸ .menu fun
 │ ▸ .menu stiker
@@ -79,13 +80,20 @@ const MENU_GAME = `╭━━〔 🎮 MENU GAME 〕━━
 │ ▸ .tebakgambar
 │ ▸ .tebakhewan
 │ ▸ .tebakaktorindo
-│ ▸ .quiz (buat quiz sendiri untuk channel/grup)
 ╰━━━━━━━━━━━━━━━━━━
 
 • Menang : +10 coin
 • Salah / Kalah : -5 coin
 • Jawab langsung di chat
 • Ketik .nyerah untuk menyerah`;
+
+const MENU_GAME_GC_CH = `╭━━〔 🎯 MENU GAME GC CH 〕━━
+│ ▸ .quiz
+│ ▸ .tapemoji
+╰━━━━━━━━━━━━━━━━━━━━━
+
+• .quiz — buat quiz sendiri untuk channel/grup
+• .tapemoji — rebutan tap emoji (ketik @spideriz_bot di channel/grup)`;
 
 const MENU_GRUP = `╭━━〔 👥 MENU GRUP 〕━━
 │ ▸ .afk
@@ -235,6 +243,7 @@ module.exports = {
   getMainMenu,
   MENU_DOWNLOAD,
   MENU_GAME,
+  MENU_GAME_GC_CH,
   MENU_GRUP,
   MENU_FUN,
   MENU_STIKER,

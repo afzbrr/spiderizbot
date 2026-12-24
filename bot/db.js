@@ -306,6 +306,30 @@ function initDb() {
       PRIMARY KEY (quiz_id, user_id)
     );
 
+    CREATE TABLE IF NOT EXISTS tap_emoji_rounds (
+      round_id TEXT PRIMARY KEY,
+      emoji TEXT NOT NULL,
+      started_at INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active',
+      inline_message_id TEXT DEFAULT '',
+      chat_id TEXT DEFAULT '',
+      message_id INTEGER DEFAULT 0,
+      winner_id TEXT DEFAULT '',
+      winner_name TEXT DEFAULT '',
+      winner_username TEXT DEFAULT '',
+      winner_ms INTEGER DEFAULT 0,
+      won_at INTEGER DEFAULT 0,
+      won_wib TEXT DEFAULT ''
+    );
+
+    CREATE TABLE IF NOT EXISTS tap_emoji_wins (
+      user_id TEXT PRIMARY KEY,
+      user_name TEXT DEFAULT '',
+      username TEXT DEFAULT '',
+      wins INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS group_requests (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       group_id TEXT NOT NULL,
@@ -1473,7 +1497,9 @@ function exportDbSnapshot() {
     menfess_reply_state: db.prepare('SELECT * FROM menfess_reply_state').all(),
     quiz_drafts: db.prepare('SELECT * FROM quiz_drafts').all(),
     quizzes: db.prepare('SELECT * FROM quizzes ORDER BY id DESC LIMIT 200').all(),
-    quiz_answers: db.prepare('SELECT * FROM quiz_answers ORDER BY clicked_at DESC LIMIT 1000').all()
+    quiz_answers: db.prepare('SELECT * FROM quiz_answers ORDER BY clicked_at DESC LIMIT 1000').all(),
+    tap_emoji_rounds: db.prepare('SELECT * FROM tap_emoji_rounds ORDER BY started_at DESC LIMIT 300').all(),
+    tap_emoji_wins: db.prepare('SELECT * FROM tap_emoji_wins').all()
   };
 }
 
@@ -2103,7 +2129,11 @@ function importDbSnapshot(snap) {
           message_id = CASE WHEN quizzes.message_id > 0 THEN quizzes.message_id ELSE excluded.message_id END,
           discussion_msg_id = CASE WHEN quizzes.discussion_msg_id > 0 THEN quizzes.discussion_msg_id ELSE excluded.discussion_msg_id END,
           poll_id = COALESCE(NULLIF(excluded.poll_id, ''), quizzes.poll_id),
-          status = CASE WHEN quizzes.status = 'finished' THEN 'finished' WHEN quizzes.status = 'expired' THEN 'expired' ELSE excluded.status END,
+          status = CASE
+            WHEN quizzes.status = 'finished' OR excluded.status = 'finished' THEN 'finished'
+            WHEN quizzes.status = 'expired' OR excluded.status = 'expired' THEN 'expired'
+            ELSE excluded.status
+          END,
           finished_at = CASE WHEN quizzes.finished_at > 0 THEN quizzes.finished_at ELSE excluded.finished_at END,
           winner_id = CASE WHEN quizzes.winner_id != '' THEN quizzes.winner_id ELSE excluded.winner_id END,
           winner_name = CASE WHEN quizzes.winner_name != '' THEN quizzes.winner_name ELSE excluded.winner_name END,
@@ -2158,6 +2188,77 @@ function importDbSnapshot(snap) {
           choice_index: Number(a.choice_index ?? 0),
           is_correct: a.is_correct ? 1 : 0,
           clicked_at: Number(a.clicked_at || Date.now())
+        });
+      }
+    }
+
+    if (Array.isArray(snap.tap_emoji_rounds)) {
+      const stmt = db.prepare(`
+        INSERT INTO tap_emoji_rounds (
+          round_id, emoji, started_at, status, inline_message_id, chat_id, message_id,
+          winner_id, winner_name, winner_username, winner_ms, won_at, won_wib
+        ) VALUES (
+          @round_id, @emoji, @started_at, @status, @inline_message_id, @chat_id, @message_id,
+          @winner_id, @winner_name, @winner_username, @winner_ms, @won_at, @won_wib
+        )
+        ON CONFLICT(round_id) DO UPDATE SET
+          started_at = CASE
+            WHEN tap_emoji_rounds.status = 'finished' THEN tap_emoji_rounds.started_at
+            WHEN excluded.started_at > tap_emoji_rounds.started_at THEN excluded.started_at
+            ELSE tap_emoji_rounds.started_at
+          END,
+          status = CASE
+            WHEN tap_emoji_rounds.status = 'finished' OR excluded.status = 'finished' THEN 'finished'
+            ELSE excluded.status
+          END,
+          inline_message_id = COALESCE(NULLIF(excluded.inline_message_id, ''), tap_emoji_rounds.inline_message_id),
+          chat_id = COALESCE(NULLIF(excluded.chat_id, ''), tap_emoji_rounds.chat_id),
+          message_id = CASE WHEN tap_emoji_rounds.message_id > 0 THEN tap_emoji_rounds.message_id ELSE excluded.message_id END,
+          winner_id = CASE WHEN tap_emoji_rounds.winner_id != '' THEN tap_emoji_rounds.winner_id ELSE excluded.winner_id END,
+          winner_name = CASE WHEN tap_emoji_rounds.winner_name != '' THEN tap_emoji_rounds.winner_name ELSE excluded.winner_name END,
+          winner_username = CASE WHEN tap_emoji_rounds.winner_username != '' THEN tap_emoji_rounds.winner_username ELSE excluded.winner_username END,
+          winner_ms = CASE WHEN tap_emoji_rounds.winner_ms > 0 THEN tap_emoji_rounds.winner_ms ELSE excluded.winner_ms END,
+          won_at = CASE WHEN tap_emoji_rounds.won_at > 0 THEN tap_emoji_rounds.won_at ELSE excluded.won_at END,
+          won_wib = CASE WHEN tap_emoji_rounds.won_wib != '' THEN tap_emoji_rounds.won_wib ELSE excluded.won_wib END
+      `);
+      for (const r of snap.tap_emoji_rounds) {
+        if (!r || !r.round_id) continue;
+        stmt.run({
+          round_id: String(r.round_id),
+          emoji: String(r.emoji || '🎯'),
+          started_at: Number(r.started_at || Date.now()),
+          status: String(r.status || 'active'),
+          inline_message_id: String(r.inline_message_id || ''),
+          chat_id: String(r.chat_id || ''),
+          message_id: Number(r.message_id || 0),
+          winner_id: String(r.winner_id || ''),
+          winner_name: String(r.winner_name || ''),
+          winner_username: String(r.winner_username || ''),
+          winner_ms: Number(r.winner_ms || 0),
+          won_at: Number(r.won_at || 0),
+          won_wib: String(r.won_wib || '')
+        });
+      }
+    }
+
+    if (Array.isArray(snap.tap_emoji_wins)) {
+      const stmt = db.prepare(`
+        INSERT INTO tap_emoji_wins (user_id, user_name, username, wins, updated_at)
+        VALUES (@user_id, @user_name, @username, @wins, @updated_at)
+        ON CONFLICT(user_id) DO UPDATE SET
+          wins = MAX(tap_emoji_wins.wins, excluded.wins),
+          user_name = CASE WHEN excluded.updated_at >= tap_emoji_wins.updated_at AND excluded.user_name != '' THEN excluded.user_name ELSE tap_emoji_wins.user_name END,
+          username = CASE WHEN excluded.updated_at >= tap_emoji_wins.updated_at THEN excluded.username ELSE tap_emoji_wins.username END,
+          updated_at = MAX(tap_emoji_wins.updated_at, excluded.updated_at)
+      `);
+      for (const w of snap.tap_emoji_wins) {
+        if (!w || !w.user_id) continue;
+        stmt.run({
+          user_id: String(w.user_id),
+          user_name: String(w.user_name || ''),
+          username: String(w.username || ''),
+          wins: Number(w.wins || 0),
+          updated_at: Number(w.updated_at || Date.now())
         });
       }
     }
@@ -2823,6 +2924,141 @@ function recordQuizAnswerAndTryWinAtomically({ quizId, userId, userName, usernam
   return tx();
 }
 
+function createOrUpdateTapEmojiRound({ roundId, emoji, startedAt = Date.now(), inlineMessageId = '', chatId = '', messageId = 0 }) {
+  const rid = String(roundId || '').trim();
+  if (!rid) return null;
+  const ts = Number(startedAt || Date.now());
+  db.prepare(`
+    INSERT INTO tap_emoji_rounds (
+      round_id, emoji, started_at, status, inline_message_id, chat_id, message_id
+    ) VALUES (?, ?, ?, 'active', ?, ?, ?)
+    ON CONFLICT(round_id) DO UPDATE SET
+      started_at = CASE WHEN tap_emoji_rounds.status = 'active' THEN excluded.started_at ELSE tap_emoji_rounds.started_at END,
+      inline_message_id = COALESCE(NULLIF(excluded.inline_message_id, ''), tap_emoji_rounds.inline_message_id),
+      chat_id = COALESCE(NULLIF(excluded.chat_id, ''), tap_emoji_rounds.chat_id),
+      message_id = CASE WHEN excluded.message_id > 0 THEN excluded.message_id ELSE tap_emoji_rounds.message_id END
+  `).run(rid, String(emoji || '🎯'), ts, String(inlineMessageId || ''), String(chatId || ''), Number(messageId || 0));
+  return db.prepare('SELECT * FROM tap_emoji_rounds WHERE round_id = ?').get(rid);
+}
+
+function getTapEmojiRound(roundId) {
+  const rid = String(roundId || '').trim();
+  if (!rid) return null;
+  return db.prepare('SELECT * FROM tap_emoji_rounds WHERE round_id = ?').get(rid) || null;
+}
+
+function getTapEmojiWins(userId) {
+  const row = db.prepare('SELECT wins FROM tap_emoji_wins WHERE user_id = ?').get(String(userId));
+  return row ? Number(row.wins || 0) : 0;
+}
+
+function claimTapEmojiWinAtomically({
+  roundId,
+  emoji,
+  fallbackStartedAt = Date.now(),
+  inlineMessageId = '',
+  chatId = '',
+  messageId = 0,
+  userId,
+  userName,
+  username,
+  now = Date.now(),
+  wonWib = ''
+}) {
+  const tx = db.transaction(() => {
+    const rid = String(roundId || '').trim();
+    const uid = String(userId || '').trim();
+    const cleanName = String(userName || 'Pemenang').trim();
+    const cleanUname = String(username || '').replace(/^@+/, '').trim();
+    const ts = Number(now || Date.now());
+    const fallbackStart = Number(fallbackStartedAt || ts);
+    if (!rid || !uid) return { outcome: 'invalid' };
+
+    const existing = db.prepare('SELECT * FROM tap_emoji_rounds WHERE round_id = ?').get(rid);
+    if (existing && existing.status === 'finished') {
+      return { outcome: 'already_won', round: existing };
+    }
+
+    const startTs = existing && Number(existing.started_at) > 0
+      ? Number(existing.started_at)
+      : fallbackStart;
+    const elapsedMs = Math.max(100, ts - startTs);
+
+    if (existing) {
+      const upd = db.prepare(`
+        UPDATE tap_emoji_rounds
+        SET status = 'finished',
+            inline_message_id = COALESCE(NULLIF(?, ''), inline_message_id),
+            chat_id = COALESCE(NULLIF(?, ''), chat_id),
+            message_id = CASE WHEN ? > 0 THEN ? ELSE message_id END,
+            winner_id = ?,
+            winner_name = ?,
+            winner_username = ?,
+            winner_ms = ?,
+            won_at = ?,
+            won_wib = ?
+        WHERE round_id = ? AND status = 'active'
+      `).run(
+        String(inlineMessageId || ''),
+        String(chatId || ''),
+        Number(messageId || 0),
+        Number(messageId || 0),
+        uid,
+        cleanName,
+        cleanUname,
+        elapsedMs,
+        ts,
+        String(wonWib || ''),
+        rid
+      );
+      if (upd.changes !== 1) {
+        const latest = db.prepare('SELECT * FROM tap_emoji_rounds WHERE round_id = ?').get(rid);
+        return { outcome: 'already_won', round: latest || existing };
+      }
+    } else {
+      const ins = db.prepare(`
+        INSERT OR IGNORE INTO tap_emoji_rounds (
+          round_id, emoji, started_at, status, inline_message_id, chat_id, message_id,
+          winner_id, winner_name, winner_username, winner_ms, won_at, won_wib
+        ) VALUES (?, ?, ?, 'finished', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        rid,
+        String(emoji || '🎯'),
+        startTs,
+        String(inlineMessageId || ''),
+        String(chatId || ''),
+        Number(messageId || 0),
+        uid,
+        cleanName,
+        cleanUname,
+        elapsedMs,
+        ts,
+        String(wonWib || '')
+      );
+      if (ins.changes !== 1) {
+        const latest = db.prepare('SELECT * FROM tap_emoji_rounds WHERE round_id = ?').get(rid);
+        return { outcome: 'already_won', round: latest || null };
+      }
+    }
+
+    db.prepare(`
+      INSERT INTO tap_emoji_wins (user_id, user_name, username, wins, updated_at)
+      VALUES (?, ?, ?, 1, ?)
+      ON CONFLICT(user_id) DO UPDATE SET
+        wins = tap_emoji_wins.wins + 1,
+        user_name = excluded.user_name,
+        username = excluded.username,
+        updated_at = excluded.updated_at
+    `).run(uid, cleanName, cleanUname, ts);
+
+    const winRow = db.prepare('SELECT wins FROM tap_emoji_wins WHERE user_id = ?').get(uid);
+    const totalWins = winRow ? Number(winRow.wins || 1) : 1;
+    const savedRound = db.prepare('SELECT * FROM tap_emoji_rounds WHERE round_id = ?').get(rid);
+    return { outcome: 'winner', round: savedRound, totalWins, elapsedMs };
+  });
+  return tx();
+}
+
 module.exports = {
   db,
   OWNER_ID,
@@ -2872,6 +3108,10 @@ module.exports = {
   getExpiredActiveQuizzes,
   markQuizExpiredAtomically,
   recordQuizAnswerAndTryWinAtomically,
+  createOrUpdateTapEmojiRound,
+  getTapEmojiRound,
+  getTapEmojiWins,
+  claimTapEmojiWinAtomically,
   getGroupMembers,
   getAllDiscoverableGroupMembers,
   getAllUsers,
