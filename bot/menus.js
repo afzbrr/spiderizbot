@@ -17,8 +17,8 @@ function formatMeText(user, isOwnerFlag) {
 
   return `╭━━〔 🕸 PROFIL BOT 〕━━
 │ 👤 Nama     : ${name}
-│ ✦ Username  : ${uname}
-│ ◈ ID        : ${uid}
+│ 🏷 Username : ${uname}
+│ 🆔 ID       : ${uid}
 │ 🔥 Limit    : ${limitDisplay}
 │ 🪙 Coin     : ${coinDisplay}
 │ 👑 Status   : ${roleVal}

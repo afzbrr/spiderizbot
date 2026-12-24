@@ -11,6 +11,7 @@ const {
   deleteQuizDraft,
   createQuizRecord,
   getQuizById,
+  getQuizByPollId,
   getActiveQuizForChat,
   getExpiredActiveQuizzes,
   markQuizExpiredAtomically,
@@ -85,9 +86,12 @@ function buildQuizPreviewText(draft) {
   const ansLetter = LETTERS[Number(draft.correct_index)] || '?';
   const ansVal = draft.options[Number(draft.correct_index)] || '';
   const targetDisplay = draft.target_username ? `@${draft.target_username}` : (draft.target_title || draft.target_chat_id);
+  const modeNote = draft.target_type === 'channel'
+    ? ' (channel: tombol cepat-cepatan)'
+    : ' (grup: polling quiz Telegram)';
   return (
     `📝 PREVIEW QUIZ (hanya kamu yang lihat)\n` +
-    `Tujuan: ${targetDisplay}\n` +
+    `Tujuan: ${targetDisplay}${modeNote}\n` +
     `Jawaban benar: ${ansLetter}. ${ansVal} ✅\n\n` +
     `${draft.question}\n\n` +
     `ketik /post kalo udah benar\n` +
@@ -122,8 +126,15 @@ function buildPickAnswerKeyboard(optionsCount) {
   return Markup.inlineKeyboard([btns]);
 }
 
-async function disableQuizButtons(telegram, quiz) {
+// Closes the quiz poll or disables inline buttons WITHOUT deleting the question message!
+async function closeQuizWithoutDeleting(telegram, quiz) {
   if (!quiz || !quiz.chat_id || !quiz.message_id) return;
+  if (quiz.poll_id) {
+    try {
+      await telegram.stopPoll(quiz.chat_id, Number(quiz.message_id));
+    } catch (_) {}
+    return;
+  }
   try {
     await telegram.editMessageReplyMarkup(quiz.chat_id, Number(quiz.message_id), undefined, {
       inline_keyboard: []
@@ -142,14 +153,14 @@ function buildWinnerAnnouncementHtml(quiz) {
 
   return (
     `🎉 YEY SELAMAT MENANG QUIZ\n\n` +
-    `nama: ${nameLine}\n` +
-    `username: ${usernameLine}\n` +
-    `timer jawab: ${timerStr}\n\n` +
-    `silahkan kirim link damin di komen`
+    `Nama: ${nameLine}\n` +
+    `Username: ${usernameLine}\n` +
+    `Timer jawab: ${timerStr}\n\n` +
+    `Silahkan kirim link damin di komen`
   );
 }
 
-async function sendReplyToQuizPost(telegram, quiz, { text, html, photoFileId }) {
+async function sendReplyToQuizPost(telegram, quiz, { text, html }) {
   const isChannel = quiz.chat_type === 'channel';
   let destChatId = quiz.chat_id;
   let replyMsgId = Number(quiz.message_id) || undefined;
@@ -168,16 +179,6 @@ async function sendReplyToQuizPost(telegram, quiz, { text, html, photoFileId }) 
     reply_parameters: replyMsgId ? { message_id: replyMsgId, allow_sending_without_reply: true } : undefined
   };
 
-  if (photoFileId) {
-    try {
-      await telegram.sendPhoto(destChatId, photoFileId, {
-        caption: (html || text).slice(0, 1024),
-        ...baseOpts
-      });
-      return true;
-    } catch (_) {}
-  }
-
   try {
     await telegram.sendMessage(destChatId, html || text, baseOpts);
     return true;
@@ -194,23 +195,11 @@ async function sendReplyToQuizPost(telegram, quiz, { text, html, photoFileId }) 
   return false;
 }
 
+// Text-only winner announcement (NO profile photo; avatars appear natively inside Telegram poll choices!)
 async function announceQuizWinner(telegram, quiz) {
   const html = buildWinnerAnnouncementHtml(quiz);
-  let photoFileId = null;
+  await sendReplyToQuizPost(telegram, quiz, { html });
 
-  try {
-    const photos = await telegram.getUserProfilePhotos(Number(quiz.winner_id), { limit: 1 });
-    if (photos && Array.isArray(photos.photos) && photos.photos.length > 0) {
-      const sizes = photos.photos[0];
-      if (Array.isArray(sizes) && sizes.length > 0) {
-        photoFileId = sizes[sizes.length - 1].file_id;
-      }
-    }
-  } catch (_) {}
-
-  await sendReplyToQuizPost(telegram, quiz, { html, photoFileId });
-
-  // Notify creator privately
   try {
     const uname = String(quiz.winner_username || '').replace(/^@+/, '').trim();
     const timerStr = formatTimerComma(quiz.winner_ms);
@@ -222,9 +211,9 @@ async function announceQuizWinner(telegram, quiz) {
     await telegram.sendMessage(
       Number(quiz.creator_id),
       `🏆 Quiz kamu di ${escapeHtml(targetDisp)} sudah ada pemenangnya!\n\n` +
-      `nama: ${creatorNameDisplay}\n` +
-      `username: ${uname ? `@${escapeHtml(uname)}` : '-'}\n` +
-      `timer jawab: ${timerStr}`,
+      `Nama: ${creatorNameDisplay}\n` +
+      `Username: ${uname ? `@${escapeHtml(uname)}` : '-'}\n` +
+      `Timer jawab: ${timerStr}`,
       { parse_mode: 'HTML' }
     );
   } catch (_) {}
@@ -241,7 +230,7 @@ async function finalizeExpiredQuiz(telegram, quiz) {
     quizTimers.delete(String(quiz.id));
   }
 
-  await disableQuizButtons(telegram, expiredRow);
+  await closeQuizWithoutDeleting(telegram, expiredRow);
 
   const ansLetter = LETTERS[Number(expiredRow.correct_index)] || '?';
   const ansText = expiredRow.options[Number(expiredRow.correct_index)] || '';
@@ -298,7 +287,6 @@ function scheduleQuizTimeout(bot, quiz) {
   quizTimers.set(key, timer);
 }
 
-// Capture Telegram's automatic forward from a channel into its linked discussion group
 function captureQuizDiscussionForward(message) {
   try {
     if (!message || !message.is_automatic_forward) return;
@@ -378,7 +366,6 @@ async function handleQuizPostCommand(ctx, bot) {
     return true;
   }
 
-  // First flush any expired quiz in target so stale ones never block
   await checkAndFinalizeExpiredQuizzes(ctx.telegram);
 
   const existingActive = getActiveQuizForChat(draft.target_chat_id);
@@ -388,7 +375,6 @@ async function handleQuizPostCommand(ctx, bot) {
     return true;
   }
 
-  // Re-validate permissions right before posting
   const check = await validateQuizTarget(ctx, draft.target_username || draft.target_chat_id);
   if (!check.ok) {
     await ctx.reply(check.message);
@@ -400,8 +386,8 @@ async function handleQuizPostCommand(ctx, bot) {
     const expiresAt = postedAt + QUIZ_DURATION_MS;
     const creatorName = [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(' ').trim() || ctx.from.username || 'Admin';
     const creatorUsername = String(ctx.from.username || '').replace(/^@+/, '');
+    const isChannel = check.chat.type === 'channel';
 
-    // Pre-insert to obtain quizId for callback_data buttons, then update message_id immediately
     const quiz = createQuizRecord({
       creator_id: ctx.from.id,
       creator_name: creatorName,
@@ -413,6 +399,7 @@ async function handleQuizPostCommand(ctx, bot) {
       discussion_chat_id: check.chat.linked_chat_id ? String(check.chat.linked_chat_id) : '',
       message_id: 0,
       discussion_msg_id: 0,
+      poll_id: '',
       question: draft.question,
       options: draft.options,
       correct_index: draft.correct_index,
@@ -420,16 +407,45 @@ async function handleQuizPostCommand(ctx, bot) {
       expires_at: expiresAt
     });
 
-    const sentMsg = await ctx.telegram.sendMessage(
-      check.chat.id,
-      buildQuizPostText(draft.question),
-      buildPlayKeyboard(quiz.id, draft.options)
-    );
+    let sentMsg = null;
+    let pollId = '';
+    let usedPoll = false;
+
+    // Groups/supergroups use NATIVE Telegram non-anonymous Quiz Poll so voters' profile pics appear beside answers!
+    if (!isChannel) {
+      try {
+        sentMsg = await ctx.telegram.sendPoll(
+          check.chat.id,
+          String(draft.question).slice(0, 300),
+          draft.options.map((o) => String(o).slice(0, 100)),
+          {
+            type: 'quiz',
+            correct_option_id: Number(draft.correct_index),
+            is_anonymous: false,
+            open_period: 30
+          }
+        );
+        pollId = sentMsg && sentMsg.poll ? String(sentMsg.poll.id) : '';
+        usedPoll = Boolean(pollId);
+      } catch (pollErr) {
+        console.warn(`[${formatWib()}] Quiz sendPoll fallback to buttons:`, sanitizeQuizErr(pollErr, ctx?.telegram?.token));
+      }
+    }
+
+    // Channels (Telegram forbids non-anonymous polls in channels) or sendPoll fallback use inline buttons
+    if (!sentMsg) {
+      sentMsg = await ctx.telegram.sendMessage(
+        check.chat.id,
+        buildQuizPostText(draft.question),
+        buildPlayKeyboard(quiz.id, draft.options)
+      );
+    }
 
     const actualPostedAt = Date.now();
     const actualExpiresAt = actualPostedAt + QUIZ_DURATION_MS;
-    db.prepare('UPDATE quizzes SET message_id = ?, posted_at = ?, expires_at = ? WHERE id = ?').run(
+    db.prepare('UPDATE quizzes SET message_id = ?, poll_id = ?, posted_at = ?, expires_at = ? WHERE id = ?').run(
       Number(sentMsg.message_id),
+      pollId,
       actualPostedAt,
       actualExpiresAt,
       quiz.id
@@ -446,7 +462,10 @@ async function handleQuizPostCommand(ctx, bot) {
     }
 
     const destLabel = savedQuiz.chat_username ? `@${savedQuiz.chat_username}` : (savedQuiz.chat_title || savedQuiz.chat_id);
-    await ctx.reply(`✅ Quiz berhasil diposting ke ${destLabel}! Waktu menjawab 30 detik dimulai sekarang.`);
+    const extraNote = isChannel
+      ? '\n(Catatan: di channel Telegram melarang polling non-anonim, jadi otomatis memakai tombol agar pemenang tercepat tetap terdeteksi.)'
+      : (usedPoll ? '\n(Polling quiz aktif — foto profil penjawab langsung tampil di pilihan jawaban!)' : '');
+    await ctx.reply(`✅ Quiz berhasil diposting ke ${destLabel}! Waktu menjawab 30 detik dimulai sekarang.${extraNote}`);
     return true;
   } catch (err) {
     console.error(`[${formatWib()}] Quiz post error:`, sanitizeQuizErr(err, ctx?.telegram?.token));
@@ -478,7 +497,6 @@ async function validateQuizTarget(ctx, rawInput) {
     return { ok: false, message: 'Channel/grupnya ga ketemu abangku, cek lagi usernamenya' };
   }
 
-  // Check bot admin + post permission
   let botId = ctx.botInfo && ctx.botInfo.id;
   if (!botId) {
     try {
@@ -500,7 +518,6 @@ async function validateQuizTarget(ctx, rawInput) {
     return { ok: false, message: 'Jadikan bot admin dulu di channel/grup itu abangku' };
   }
 
-  // Check user is admin/creator
   try {
     const userMember = await ctx.telegram.getChatMember(chat.id, ctx.from.id);
     if (!userMember || !['administrator', 'creator'].includes(userMember.status)) {
@@ -568,19 +585,17 @@ async function handleQuizDraftInput(ctx, text) {
     return true;
   }
 
-  // Step 3: Question
   if (draft.step === 'question') {
     if (!trimmed) {
       await ctx.reply('silahkan kirim pertanyaan');
       return true;
     }
-    saveQuizDraft(ctx.from.id, { question: trimmed.slice(0, 800), step: 'options' });
+    saveQuizDraft(ctx.from.id, { question: trimmed.slice(0, 300), step: 'options' });
     scheduleRemoteSync();
     await ctx.reply(`silahkan kirim pilihan jawaban\n\n${OPTIONS_FORMAT_GUIDE}`);
     return true;
   }
 
-  // Step 5: Options (2-4 in one message)
   if (draft.step === 'options') {
     const parsed = parseQuizOptions(trimmed);
     if (!parsed.ok) {
@@ -593,7 +608,6 @@ async function handleQuizDraftInput(ctx, text) {
     return true;
   }
 
-  // Step 7: Correct answer by typing letter
   if (draft.step === 'answer') {
     const m = trimmed.match(/^([a-dA-D])[.):]?$/);
     if (!m) {
@@ -617,7 +631,6 @@ async function handleQuizDraftInput(ctx, text) {
     return true;
   }
 
-  // Step 9: Target channel/group username
   if (draft.step === 'target') {
     const check = await validateQuizTarget(ctx, trimmed);
     if (!check.ok) {
@@ -636,13 +649,65 @@ async function handleQuizDraftInput(ctx, text) {
     return true;
   }
 
-  // Step 10-12: Confirm
   if (draft.step === 'confirm') {
     await ctx.reply('ketik /post kalo udah benar\nketik /batal buat batalin quiz');
     return true;
   }
 
   return false;
+}
+
+// Native Telegram Quiz Poll answer handler (shows voters' mini profile photos inside the poll choices!)
+async function handleQuizPollAnswer(ctx) {
+  const token = (ctx?.telegram?.token || process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  try {
+    const pa = ctx.pollAnswer || (ctx.update && ctx.update.poll_answer);
+    if (!pa || !pa.poll_id || !pa.user) return;
+    if (!Array.isArray(pa.option_ids) || pa.option_ids.length === 0) return;
+
+    const quiz = getQuizByPollId(pa.poll_id);
+    if (!quiz) return;
+
+    const now = Date.now();
+    const userName = [pa.user.first_name, pa.user.last_name].filter(Boolean).join(' ').trim() || pa.user.username || 'Peserta';
+    const username = String(pa.user.username || '').replace(/^@+/, '');
+    const choiceIdx = Number(pa.option_ids[0]);
+
+    const res = recordQuizAnswerAndTryWinAtomically({
+      quizId: quiz.id,
+      userId: pa.user.id,
+      userName,
+      username,
+      choiceIndex: choiceIdx,
+      now
+    });
+
+    if (res.outcome === 'expired_now') {
+      await finalizeExpiredQuiz(ctx.telegram, res.quiz).catch(() => {});
+      return;
+    }
+    if (res.outcome === 'wrong') {
+      scheduleRemoteSync();
+      return;
+    }
+    if (res.outcome === 'winner') {
+      const t = quizTimers.get(String(res.quiz.id));
+      if (t) {
+        clearTimeout(t);
+        quizTimers.delete(String(res.quiz.id));
+      }
+      // Keep the poll question & voter profile avatars visible (close polling without deleting!)
+      await closeQuizWithoutDeleting(ctx.telegram, res.quiz);
+      await announceQuizWinner(ctx.telegram, res.quiz);
+      if (isRemoteStoreConfigured()) {
+        await flushDbToRemote().catch(() => {});
+      } else {
+        scheduleRemoteSync();
+      }
+    }
+  } catch (err) {
+    console.error(`[${formatWib()}] quiz poll_answer error:`, sanitizeQuizErr(err, token));
+  }
 }
 
 async function handleQuizPlayCallback(ctx, quizId, choiceIdx) {
@@ -692,7 +757,7 @@ async function handleQuizPlayCallback(ctx, quizId, choiceIdx) {
         quizTimers.delete(String(res.quiz.id));
       }
       await ctx.answerCbQuery(`🎉 Kamu menang! (${formatTimerComma(res.timerMs)})`, { show_alert: true });
-      await disableQuizButtons(ctx.telegram, res.quiz);
+      await closeQuizWithoutDeleting(ctx.telegram, res.quiz);
       await announceQuizWinner(ctx.telegram, res.quiz);
       if (isRemoteStoreConfigured()) {
         await flushDbToRemote().catch(() => {});
@@ -719,6 +784,7 @@ module.exports = {
   handleQuizCancelCommand,
   handleQuizDraftAnswerCallback,
   handleQuizDraftInput,
+  handleQuizPollAnswer,
   handleQuizPlayCallback,
   checkAndFinalizeExpiredQuizzes,
   scheduleQuizTimeout

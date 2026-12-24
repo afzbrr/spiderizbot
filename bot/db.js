@@ -279,6 +279,7 @@ function initDb() {
       discussion_chat_id TEXT DEFAULT '',
       message_id INTEGER DEFAULT 0,
       discussion_msg_id INTEGER DEFAULT 0,
+      poll_id TEXT DEFAULT '',
       question TEXT NOT NULL,
       options_json TEXT NOT NULL,
       correct_index INTEGER NOT NULL,
@@ -451,6 +452,7 @@ function initDb() {
   ensureColumn('giveaways', 'mirror_message_id', 'INTEGER DEFAULT 0');
   ensureColumn('giveaways', 'finish_message_id', 'INTEGER DEFAULT 0');
   ensureColumn('giveaways', 'finish_pinned_at', 'INTEGER DEFAULT 0');
+  ensureColumn('quizzes', 'poll_id', "TEXT DEFAULT ''");
   ensureColumn('giveaways', 'catatan', "TEXT DEFAULT ''");
   ensureColumn('daget_claims', 'claim_slot', 'INTEGER DEFAULT 0');
   ensureColumn('daget_claims', 'chat_id', "TEXT DEFAULT ''");
@@ -2089,17 +2091,18 @@ function importDbSnapshot(snap) {
       const stmt = db.prepare(`
         INSERT INTO quizzes (
           id, creator_id, creator_name, creator_username, chat_id, chat_username, chat_title, chat_type,
-          discussion_chat_id, message_id, discussion_msg_id, question, options_json, correct_index,
+          discussion_chat_id, message_id, discussion_msg_id, poll_id, question, options_json, correct_index,
           status, posted_at, expires_at, finished_at, winner_id, winner_name, winner_username, winner_ms, timeout_announced, created_at
         ) VALUES (
           @id, @creator_id, @creator_name, @creator_username, @chat_id, @chat_username, @chat_title, @chat_type,
-          @discussion_chat_id, @message_id, @discussion_msg_id, @question, @options_json, @correct_index,
+          @discussion_chat_id, @message_id, @discussion_msg_id, @poll_id, @question, @options_json, @correct_index,
           @status, @posted_at, @expires_at, @finished_at, @winner_id, @winner_name, @winner_username, @winner_ms, @timeout_announced, @created_at
         )
         ON CONFLICT(id) DO UPDATE SET
           discussion_chat_id = COALESCE(NULLIF(excluded.discussion_chat_id, ''), quizzes.discussion_chat_id),
           message_id = CASE WHEN quizzes.message_id > 0 THEN quizzes.message_id ELSE excluded.message_id END,
           discussion_msg_id = CASE WHEN quizzes.discussion_msg_id > 0 THEN quizzes.discussion_msg_id ELSE excluded.discussion_msg_id END,
+          poll_id = COALESCE(NULLIF(excluded.poll_id, ''), quizzes.poll_id),
           status = CASE WHEN quizzes.status = 'finished' THEN 'finished' WHEN quizzes.status = 'expired' THEN 'expired' ELSE excluded.status END,
           finished_at = CASE WHEN quizzes.finished_at > 0 THEN quizzes.finished_at ELSE excluded.finished_at END,
           winner_id = CASE WHEN quizzes.winner_id != '' THEN quizzes.winner_id ELSE excluded.winner_id END,
@@ -2122,6 +2125,7 @@ function importDbSnapshot(snap) {
           discussion_chat_id: String(q.discussion_chat_id || ''),
           message_id: Number(q.message_id || 0),
           discussion_msg_id: Number(q.discussion_msg_id || 0),
+          poll_id: String(q.poll_id || ''),
           question: String(q.question || ''),
           options_json: String(q.options_json || '[]'),
           correct_index: Number(q.correct_index ?? 0),
@@ -2700,9 +2704,9 @@ function createQuizRecord(data) {
   const info = db.prepare(`
     INSERT INTO quizzes (
       creator_id, creator_name, creator_username, chat_id, chat_username, chat_title, chat_type,
-      discussion_chat_id, message_id, discussion_msg_id, question, options_json, correct_index,
+      discussion_chat_id, message_id, discussion_msg_id, poll_id, question, options_json, correct_index,
       status, posted_at, expires_at, finished_at, winner_id, winner_name, winner_username, winner_ms, timeout_announced, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, 0, '', '', '', 0, 0, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, 0, '', '', '', 0, 0, ?)
   `).run(
     String(data.creator_id),
     String(data.creator_name || ''),
@@ -2714,6 +2718,7 @@ function createQuizRecord(data) {
     String(data.discussion_chat_id || ''),
     Number(data.message_id || 0),
     Number(data.discussion_msg_id || 0),
+    String(data.poll_id || ''),
     String(data.question || ''),
     JSON.stringify(data.options || []),
     Number(data.correct_index),
@@ -2726,6 +2731,13 @@ function createQuizRecord(data) {
 
 function getQuizById(id) {
   const row = db.prepare('SELECT * FROM quizzes WHERE id = ?').get(Number(id));
+  return parseQuizRow(row);
+}
+
+function getQuizByPollId(pollId) {
+  const pid = String(pollId || '').trim();
+  if (!pid) return null;
+  const row = db.prepare('SELECT * FROM quizzes WHERE poll_id = ? LIMIT 1').get(pid);
   return parseQuizRow(row);
 }
 
@@ -2855,6 +2867,7 @@ module.exports = {
   deleteQuizDraft,
   createQuizRecord,
   getQuizById,
+  getQuizByPollId,
   getActiveQuizForChat,
   getExpiredActiveQuizzes,
   markQuizExpiredAtomically,

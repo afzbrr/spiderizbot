@@ -357,6 +357,7 @@ const {
   handleQuizCancelCommand,
   handleQuizDraftAnswerCallback,
   handleQuizDraftInput,
+  handleQuizPollAnswer,
   handleQuizPlayCallback,
   checkAndFinalizeExpiredQuizzes
 } = require('./quiz');
@@ -386,7 +387,7 @@ const BOT_NUMERIC_ID = /^\d+$/.test((BOT_TOKEN.split(':')[0] || '').trim())
   ? Number(BOT_TOKEN.split(':')[0].trim())
   : null;
 const START_TIME = Date.now();
-const ALLOWED_WEBHOOK_UPDATES = ['message', 'callback_query', 'my_chat_member', 'chat_member'];
+const ALLOWED_WEBHOOK_UPDATES = ['message', 'callback_query', 'my_chat_member', 'chat_member', 'poll_answer', 'poll'];
 
 let botOnline = false;
 let botUsername = '@spideriz_bot';
@@ -2395,7 +2396,9 @@ async function ensureWebhookIfNeeded(req = null) {
       ]).catch(() => null);
 
       const currentUrl = info && info.url ? normalizeWebhookUrl(info.url) : '';
-      if (currentUrl !== targetUrl) {
+      const currentUpdates = Array.isArray(info && info.allowed_updates) ? info.allowed_updates : [];
+      const missingUpdates = ALLOWED_WEBHOOK_UPDATES.some((u) => !currentUpdates.includes(u));
+      if (currentUrl !== targetUrl || missingUpdates) {
         await bot.telegram.setWebhook(targetUrl, {
           drop_pending_updates: false,
           allowed_updates: ALLOWED_WEBHOOK_UPDATES
@@ -5578,6 +5581,7 @@ if (bot) {
   bot.action('quiz_preview_noop', async (ctx) => {
     try { await ctx.answerCbQuery('Ini hanya preview abangku.'); } catch (_) {}
   });
+  bot.on('poll_answer', async (ctx) => handleQuizPollAnswer(ctx));
 
 
 
