@@ -33,7 +33,7 @@ function getMainMenu(user, isOwnerFlag) {
 ╭━━〔 📋 DAFTAR MENU 〕━━
 │ ▸ .menu download
 │ ▸ .menu game
-│ ▸ .menu game gc ch
+│ ▸ .menugamegcch
 │ ▸ .menu grup
 │ ▸ .menu fun
 │ ▸ .menu stiker

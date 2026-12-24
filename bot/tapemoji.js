@@ -75,8 +75,7 @@ function buildTapEmojiWinnerHtml({
   winnerName,
   winnerUsername,
   totalWins,
-  elapsedMs,
-  wonTimeWib
+  elapsedMs
 }) {
   const rawName = String(winnerName || 'Pemenang').trim();
   const uname = String(winnerUsername || '').replace(/^@+/, '').trim();
@@ -92,7 +91,7 @@ function buildTapEmojiWinnerHtml({
     `Nama: ${nameLine}\n` +
     `Username: ${usernameLine}\n` +
     `Jumlah menang: ${Number(totalWins || 1)}\n` +
-    `Waktu: ${secStr} (${wonTimeWib})`
+    `Waktu: ${secStr}`
   );
 }
 
@@ -263,8 +262,7 @@ async function handleTapEmojiCallback(ctx) {
         winnerName: userName,
         winnerUsername: username,
         totalWins: res.totalWins,
-        elapsedMs: res.elapsedMs,
-        wonTimeWib
+        elapsedMs: res.elapsedMs
       });
 
       // Keep the single emoji button underneath so late tappers trigger the "YAH KAMU TELAT..." popup!
