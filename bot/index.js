@@ -371,6 +371,10 @@ const {
 } = require('./tapemoji');
 
 const {
+  handleLirikLaguCommand
+} = require('./lyrics');
+
+const {
   ALL_PLAYABLE_GAMES,
   getActiveGame,
   startGameSession,
@@ -5377,11 +5381,15 @@ if (bot) {
           if (Number(fresh.mirror_message_id) > 0) {
             await bot.telegram.editMessageReplyMarkup(fresh.mirror_chat_id, Number(fresh.mirror_message_id), undefined, { inline_keyboard: [] }).catch(() => {});
           }
-          await bot.telegram.sendMessage(
-            fresh.mirror_chat_id,
-            finishText,
-            Number(fresh.mirror_message_id) > 0 ? { reply_to_message_id: Number(fresh.mirror_message_id) } : undefined
-          );
+          try {
+            await bot.telegram.sendMessage(
+              fresh.mirror_chat_id,
+              finishText,
+              Number(fresh.mirror_message_id) > 0 ? { reply_to_message_id: Number(fresh.mirror_message_id) } : undefined
+            );
+          } catch (_) {
+            await bot.telegram.sendMessage(fresh.mirror_chat_id, finishText).catch(() => {});
+          }
         } catch (_) {}
       }
 
@@ -6067,7 +6075,7 @@ if (bot) {
     `/addtime - Atur waktu / durasi giveaway\n` +
     `/catatan - Tambah catatan giveaway (ketik "kosong" jika tidak ada)\n` +
     `/data - Refresh preview format lengkap\n` +
-    `/post - Posting giveaway\n` +
+    `/postgiveaway - Posting giveaway\n` +
     `/manualinfowin - Umumkan pemenang manual\n` +
     `/cancel - Batalkan giveaway`;
 
@@ -6177,7 +6185,7 @@ if (bot) {
     if (!draft.end_time_ts) missing.push('/addtime');
     const nextHint = missing.length > 0
       ? `Lanjut isi: ${missing.join(', ')}`
-      : `Semua data wajib sudah lengkap! Klik /post untuk mulai.`;
+      : `Semua data wajib sudah lengkap! Klik /postgiveaway untuk mulai.`;
     return `${statusLine}\n${nextHint}`;
   }
 
@@ -6458,8 +6466,8 @@ if (bot) {
       const slashAllowedCmds = new Set([
         'menu', 'me', 'help', 'pasangantoday', 'jadian', 'couplegc', 'lagu', 'play', 'song', 'mp3',
         'menudownload', 'menustiker', 'menusticker', 'stiker', 'sticker', 's', 'brat', 'bratvid', 'ttp', 'attp',
-        'artimimpi', 'cekjin', 'menfess', 'mf', 'batal', 'quiz', 'tapemoji', 'menugamegcch', 'gamegcch', 'post', 'ww',
-        'translate', 'tr', 'kalkulator', 'calc', 'hitung',
+        'artimimpi', 'cekjin', 'menfess', 'mf', 'batal', 'quiz', 'tapemoji', 'menugamegcch', 'gamegcch', 'postquiz', 'ww',
+        'translate', 'tr', 'kalkulator', 'calc', 'hitung', 'liriklagu', 'lirik',
         'qc', 'qc2', 'stikergc', 'stikerteks', 'stikerssip', 'stikercampuran',
         'stikerteksip', 'stikerteksip2', 'emojimix', 'toimage', 'toimg', 'wm',
         'instagram', 'ig', 'tiktok', 'tt', 'spotify', 'facebook', 'fb',
@@ -6467,7 +6475,7 @@ if (bot) {
         'cekganteng', 'cekcantik', 'cekimut', 'pantun', 'puisi', 'faktaunik', 'katabijak',
         'kick', 'warn', 'ban', 'unban', 'mute', 'unmute', 'admin',
         'buatgiveaway', 'new', 'addhadiah', 'delhadiah', 'addsyarat', 'delsyarat',
-        'chpost', 'channelbuat', 'addpost', 'addclaim', 'addtime', 'addwaktu', 'data', 'post',
+        'chpost', 'channelbuat', 'addpost', 'addclaim', 'addtime', 'addwaktu', 'data', 'postgiveaway',
         'mygiveaway', 'cancel', 'manualinfowin', 'catatan', 'menurandom',
         'event', 'eventon', 'eventoff', 'eventbc', 'eventend', 'deleteevent', 'resetevent', 'invite', 'undang', 'ref',
         'laporan', 'saran', 'reqfitur', 'pengaduan', 'resetpengaduan', 'buatdaget', 'buatdagetch', 'resetdaget', 'bandaget', 'unbandaget',
@@ -6692,20 +6700,26 @@ if (bot) {
       }
 
       let freshUser = user;
-      if (cmd !== 'nyerah' && cmd !== 'stopgame' && cmd !== 'skipgame' && cmd !== 'hint' && cmd !== 'clue' && cmd !== 'batal' && cmd !== 'post') {
+      if (cmd !== 'nyerah' && cmd !== 'stopgame' && cmd !== 'skipgame' && cmd !== 'hint' && cmd !== 'clue' && cmd !== 'batal' && cmd !== 'postquiz' && cmd !== 'postgiveaway') {
         addCoin(ctx.from.id, 1);
         freshUser = getUser(ctx.from.id, ctx.from);
       }
 
-      // Quiz builder commands (.quiz, /post, /batal) & Tap Emoji (.tapemoji)
+      // Quiz builder commands (.quiz, /postquiz, /batal) & Tap Emoji (.tapemoji)
       if (cmd === 'quiz') {
         return handleQuizCommand(ctx, botUsername);
       }
       if (cmd === 'tapemoji') {
         return handleTapEmojiCommand(ctx, botUsername);
       }
-      if (cmd === 'post' && !isGroupChat(ctx)) {
-        if (await handleQuizPostCommand(ctx, bot)) return;
+      if (cmd === 'liriklagu' || cmd === 'lirik') {
+        return handleLirikLaguCommand(ctx, args.join(' '));
+      }
+      if (cmd === 'postquiz') {
+        if (isGroupChat(ctx)) {
+          return ctx.reply('Post quiz hanya bisa di chat pribadi bot ya abangku.');
+        }
+        return handleQuizPostCommand(ctx, bot);
       }
       if (cmd === 'batal' && !isGroupChat(ctx)) {
         if (await handleQuizCancelCommand(ctx)) return;
@@ -6947,7 +6961,7 @@ if (bot) {
       const giveawayCmds = new Set([
         'buatgiveaway', 'new', 'addhadiah', 'delhadiah', 'addsyarat', 'delsyarat',
         'chpost', 'channelbuat', 'addpost', 'addclaim', 'addtime', 'addwaktu',
-        'data', 'post', 'mygiveaway', 'cancel', 'catatan'
+        'data', 'postgiveaway', 'mygiveaway', 'cancel', 'catatan'
       ]);
 
       if (giveawayCmds.has(cmd)) {
@@ -7134,7 +7148,7 @@ if (bot) {
           return;
         }
 
-        if (cmd === 'post') {
+        if (cmd === 'postgiveaway') {
           await cleanGiveawayChatter(ctx, draft, true);
           draft.pending_step = '';
           draft.pending_hadiah_name = '';
@@ -7209,26 +7223,62 @@ if (bot) {
             await bot.telegram.pinChatMessage(targetChatId, sentMsg.message_id, { disable_notification: true });
           } catch (_) {}
 
-          // Auto-post giveaway collection card to @giveawayspiderizbot directory channel
+          // Auto-post giveaway collection card to @giveawayspiderizbot directory channel (with retry & ID fallback!)
+          let mirrorStatusNote = '';
           try {
-            const isSameAsDirectory =
-              String(draft.post_channel || '').toLowerCase() === GIVEAWAY_DIRECTORY_CHANNEL.toLowerCase();
-            if (!isSameAsDirectory) {
-              let dirChatId = GIVEAWAY_DIRECTORY_CHANNEL;
-              try {
-                const dirInfo = await bot.telegram.getChat(GIVEAWAY_DIRECTORY_CHANNEL);
-                if (dirInfo && dirInfo.id) {
-                  dirChatId = String(dirInfo.id);
+            const cachedDirId = getSetting('giveaway_dir_chat_id', '') || '-1005858834384';
+            let dirChatId = cachedDirId;
+            try {
+              const dirInfo = await bot.telegram.getChat(GIVEAWAY_DIRECTORY_CHANNEL);
+              if (dirInfo && dirInfo.id) {
+                dirChatId = String(dirInfo.id);
+                if (cachedDirId !== dirChatId) {
+                  setSetting('giveaway_dir_chat_id', dirChatId);
                 }
-              } catch (_) {}
-              if (String(dirChatId) !== String(targetChatId)) {
-                const mirrorText = buildGiveawayStartText(createdGw, 0, true);
-                const sentMirror = await bot.telegram.sendMessage(dirChatId, mirrorText, buildGiveawayKeyboard(gwId));
+              }
+            } catch (_) {}
+
+            const isSameAsDirectory =
+              String(draft.post_channel || '').trim().toLowerCase() === GIVEAWAY_DIRECTORY_CHANNEL.toLowerCase() ||
+              String(targetChatId) === String(dirChatId) ||
+              String(targetChatId) === '-1005858834384';
+
+            if (!isSameAsDirectory) {
+              const mirrorText = buildGiveawayStartText(createdGw, 0, true);
+              const mirrorTargets = Array.from(new Set([dirChatId, GIVEAWAY_DIRECTORY_CHANNEL].filter(Boolean)));
+              let sentMirror = null;
+              let lastMirrorErr = null;
+
+              for (let attempt = 0; attempt < 2 && !sentMirror; attempt++) {
+                for (const mTarget of mirrorTargets) {
+                  try {
+                    sentMirror = await bot.telegram.sendMessage(mTarget, mirrorText, buildGiveawayKeyboard(gwId));
+                    dirChatId = String((sentMirror && sentMirror.chat && sentMirror.chat.id) || mTarget);
+                    if (/^-?\d+$/.test(dirChatId)) {
+                      setSetting('giveaway_dir_chat_id', dirChatId);
+                    }
+                    break;
+                  } catch (err) {
+                    lastMirrorErr = err;
+                  }
+                }
+                if (!sentMirror && attempt === 0) {
+                  await new Promise((resolve) => setTimeout(resolve, 600));
+                }
+              }
+
+              if (sentMirror && sentMirror.message_id) {
                 setGiveawayMirrorMessage(gwId, dirChatId, sentMirror.message_id);
+                mirrorStatusNote = `\n📣 Ikut otomatis diposting ke ${GIVEAWAY_DIRECTORY_CHANNEL}!`;
+              } else {
+                const reason = lastMirrorErr ? (lastMirrorErr.description || lastMirrorErr.message || 'error') : 'error';
+                console.error(`[${formatWib()}] Mirror post ke ${GIVEAWAY_DIRECTORY_CHANNEL} gagal:`, reason);
+                mirrorStatusNote = `\n⚠️ Belum masuk ke ${GIVEAWAY_DIRECTORY_CHANNEL} (pastikan bot jadi Admin dengan izin kirim pesan di sana).`;
               }
             }
           } catch (mirrorErr) {
             console.error(`[${formatWib()}] Mirror post ke ${GIVEAWAY_DIRECTORY_CHANNEL} gagal:`, mirrorErr.message);
+            mirrorStatusNote = `\n⚠️ Belum masuk ke ${GIVEAWAY_DIRECTORY_CHANNEL} (pastikan bot jadi Admin dengan izin kirim pesan di sana).`;
           }
 
           const finalGw = getGiveaway(gwId);
@@ -7265,7 +7315,7 @@ if (bot) {
           }
 
           const successMsg =
-            `✅ GIVEAWAY #${gwNum} BERHASIL DIPOSTING ke ${postedTargetLabel}!\n` +
+            `✅ GIVEAWAY #${gwNum} BERHASIL DIPOSTING ke ${postedTargetLabel}!${mirrorStatusNote}\n` +
             `Selesai: ${finalGw.end_time_str}\n` +
             `Pengumuman pemenang akan dikirim & disematkan otomatis tepat waktu.\n` +
             `(Ketik /manualinfowin jika ingin umumkan manual atau /buatgiveaway untuk buat lagi)`;

@@ -94,7 +94,7 @@ function buildQuizPreviewText(draft) {
     `Tujuan: ${targetDisplay}${modeNote}\n` +
     `Jawaban benar: ${ansLetter}. ${ansVal} ✅\n\n` +
     `${draft.question}\n\n` +
-    `ketik /post kalo udah benar\n` +
+    `ketik /postquiz kalo udah benar\n` +
     `ketik /batal buat batalin quiz`
   );
 }
@@ -367,7 +367,10 @@ async function handleQuizCancelCommand(ctx) {
 async function handleQuizPostCommand(ctx, bot) {
   if (!ctx.chat || ctx.chat.type !== 'private') return false;
   const draft = getQuizDraft(ctx.from.id, true);
-  if (!draft) return false;
+  if (!draft) {
+    await ctx.reply('Tidak ada draft quiz aktif abangku. Mulai dulu dari .quiz ya.');
+    return true;
+  }
 
   if (draft.expired) {
     scheduleRemoteSync();
@@ -664,7 +667,7 @@ async function handleQuizDraftInput(ctx, text) {
   }
 
   if (draft.step === 'confirm') {
-    await ctx.reply('ketik /post kalo udah benar\nketik /batal buat batalin quiz');
+    await ctx.reply('ketik /postquiz kalo udah benar\nketik /batal buat batalin quiz');
     return true;
   }
 

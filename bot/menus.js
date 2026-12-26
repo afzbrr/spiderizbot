@@ -187,6 +187,7 @@ const MENU_RANDOM = `╭━━〔 🧩 MENU RANDOM 〕━━
 │ ▸ .buatgiveaway
 │ ▸ .translate
 │ ▸ .kalkulator
+│ ▸ .liriklagu (judul)
 │ ▸ .laporan
 │ ▸ .saran
 │ ▸ .reqfitur
