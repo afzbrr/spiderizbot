@@ -23,8 +23,6 @@ const {
   getExpiredDaduRounds,
   claimDaduRegistrationCloseAtomically,
   claimDaduRoundTimeoutAtomically,
-  getUser,
-  addCoin,
   upsertChannel
 } = require('./db');
 
@@ -1086,13 +1084,31 @@ async function handleDaduDiceMessage(ctx) {
       if (claimWin.changes !== 1) return;
 
       clearGameTimers(game.id);
-      getUser(ctx.from.id, ctx.from);
-      const reward = addCoin(ctx.from.id, 50);
+
+      // Record winner ONLY for winning rounds (never for failed or timed-out players)
+      const curWinners = Array.isArray(game.winners) ? [...game.winners] : [];
+      const winUid = String(ctx.from.id);
+      const existingWinner = curWinners.find((w) => String(w.id) === winUid);
+      let winCount = 1;
+      if (existingWinner) {
+        existingWinner.wins = Number(existingWinner.wins || 1) + 1;
+        existingWinner.first_name = ctx.from.first_name || existingWinner.first_name || 'Pemain';
+        existingWinner.username = String(ctx.from.username || existingWinner.username || '').replace(/^@+/, '');
+        winCount = existingWinner.wins;
+      } else {
+        curWinners.push({
+          id: winUid,
+          first_name: ctx.from.first_name || game.current_player_name || 'Pemain',
+          username: String(ctx.from.username || game.current_player_username || '').replace(/^@+/, ''),
+          wins: 1
+        });
+      }
+      updateDaduGame(game.id, { winners_json: JSON.stringify(curWinners) });
 
       const winText =
         `🎉 MENANG!\n\n` +
         `Keluar ${value}! ${playerLabel} berhasil dapetin angka ${target} 🎲\n` +
-        `Bonus: +50 coin (Total: ${reward.coin} coin)\n\n` +
+        `Jumlah menang: ${winCount}x menang\n\n` +
         `Lanjut ronde berikutnya atau selesai?`;
 
       const targetChatId = isChannelGame ? game.chat_id : chatId;
@@ -1214,23 +1230,21 @@ async function handleDaduEndCallback(ctx, gameId) {
     await ctx.answerCbQuery('Game dadu selesai!').catch(() => {});
     await ctx.editMessageReplyMarkup({ inline_keyboard: [] }).catch(() => {});
 
-    // Show quick scoreboard of participants based on their coin balance
-    const board = (game.participants || [])
-      .map((p) => {
-        const u = getUser(p.id, p);
-        return { label: displayPlayer(p), coins: Number(u?.coin || 0) };
-      })
-      .sort((a, b) => b.coins - a.coins)
-      .slice(0, 10);
+    // Show ONLY the winners from this game session (exclude failed / timed-out / non-winning players)
+    const winners = (Array.isArray(game.winners) ? [...game.winners] : [])
+      .sort((a, b) => Number(b.wins || 0) - Number(a.wins || 0));
 
-    const boardText = board.length > 0
-      ? `\n\n🏆 Coin Peserta:\n` + board.map((b, i) => `${i + 1}. ${b.label} — ${b.coins} coin`).join('\n')
-      : '';
+    const boardText = winners.length > 0
+      ? `\n\n🏆 Daftar Pemenang:\n` + winners.map((w, i) => {
+          const count = Number(w.wins || 1);
+          return `${i + 1}. ${displayPlayer(w)} — ${count}x menang`;
+        }).join('\n')
+      : `\n\n😔 Belum ada pemenang di game kali ini.`;
 
     await sendReplyWithFallback(
       ctx.telegram,
       game.chat_id,
-      `🏁 GAME DADU SELESAI!\nMakasih udah pada main 🎉${boardText}\n\nCek coin kamu kapan saja dengan .me`,
+      `🏁 GAME DADU SELESAI!\nMakasih udah pada main 🎉${boardText}`,
       0,
       {},
       ctx?.telegram?.token || ''

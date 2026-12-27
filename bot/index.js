@@ -4493,33 +4493,178 @@ if (bot) {
     };
   }
 
+  function normalizeChannelLookup(raw) {
+    let s = String(raw || '').trim();
+    if (!s) return '';
+    if (/^-100\d+$/.test(s)) return s;
+    const tmeMatch = s.match(/^(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me)\/([A-Za-z0-9_]{4,})(?:[/?#].*)?$/i);
+    if (tmeMatch) {
+      const slug = tmeMatch[1];
+      if (/^(?:joinchat|c|s|share|addstickers|proxy|socks|iv)$/i.test(slug)) return '';
+      return `@${slug}`;
+    }
+    if (/^@[A-Za-z0-9_]{4,}$/.test(s)) return s;
+    if (/^[A-Za-z0-9_]{5,}$/.test(s)) return `@${s}`;
+    return '';
+  }
+
   async function renderLeaderboardChannelPage(ctx, requestedPage = 1) {
     const perPage = 10;
-    // Also discover any active channels previously saved in dadu_games / quizzes / giveaways
     const knownMap = new Map();
+    const knownUsernames = new Set();
+    let discoveredNew = false;
+
+    const registerKnown = (row) => {
+      if (!row) return;
+      const cid = String(row.id);
+      knownMap.set(cid, row);
+      const uname = String(row.username || '').replace(/^@+/, '').toLowerCase();
+      if (uname) knownUsernames.add(uname);
+    };
+
     for (const c of getAllChannels()) {
-      knownMap.set(String(c.id), c);
+      registerKnown(c);
     }
-    try {
-      const daduChs = db.prepare("SELECT DISTINCT chat_id, chat_username, chat_title FROM dadu_games WHERE chat_type = 'channel' AND chat_id != ''").all();
-      for (const r of daduChs) {
-        const cid = String(r.chat_id);
-        if (!knownMap.has(cid) && !isChatRemoved(cid)) {
-          const uname = String(r.chat_username || '').replace(/^@+/, '');
-          const saved = upsertChannel(cid, r.chat_title || 'Channel Telegram', uname, uname ? `https://t.me/${uname}` : '', 0);
-          if (saved) knownMap.set(cid, saved);
-        }
+
+    // 1. Direct structured channel tables (already verified as channel when saved)
+    const directQueries = [
+      {
+        sql: "SELECT DISTINCT chat_id AS id, chat_username AS username, chat_title AS title FROM dadu_games WHERE chat_type = 'channel' AND chat_id != ''"
+      },
+      {
+        sql: "SELECT DISTINCT target_chat_id AS id, target_username AS username, target_title AS title FROM dadu_drafts WHERE target_type = 'channel' AND target_chat_id != ''"
+      },
+      {
+        sql: "SELECT DISTINCT chat_id AS id, chat_username AS username, chat_title AS title FROM quizzes WHERE chat_type = 'channel' AND chat_id != ''"
+      },
+      {
+        sql: "SELECT DISTINCT target_chat_id AS id, target_username AS username, target_title AS title FROM quiz_drafts WHERE target_type = 'channel' AND target_chat_id != ''"
       }
-      const quizChs = db.prepare("SELECT DISTINCT target_chat_id, target_username, target_title FROM quizzes WHERE target_type = 'channel' AND target_chat_id != ''").all();
-      for (const r of quizChs) {
-        const cid = String(r.target_chat_id);
-        if (!knownMap.has(cid) && !isChatRemoved(cid)) {
-          const uname = String(r.target_username || '').replace(/^@+/, '');
-          const saved = upsertChannel(cid, r.target_title || 'Channel Telegram', uname, uname ? `https://t.me/${uname}` : '', 0);
-          if (saved) knownMap.set(cid, saved);
+    ];
+    for (const q of directQueries) {
+      try {
+        const rows = db.prepare(q.sql).all();
+        for (const r of rows) {
+          const cid = String(r.id || '').trim();
+          if (!cid || knownMap.has(cid) || isChatRemoved(cid)) continue;
+          const uname = String(r.username || '').replace(/^@+/, '');
+          const saved = upsertChannel(cid, r.title || 'Channel Telegram', uname, uname ? `https://t.me/${uname}` : '', 0);
+          if (saved) {
+            registerKnown(saved);
+            discoveredNew = true;
+          }
+        }
+      } catch (_) {}
+    }
+
+    // 2. Collect candidate IDs / @usernames from older tables & bot channels
+    const candidateLookups = new Set();
+    const pushCandidate = (raw) => {
+      const lookup = normalizeChannelLookup(raw);
+      if (!lookup) return;
+      if (/^-100\d+$/.test(lookup)) {
+        if (knownMap.has(lookup) || isChatRemoved(lookup)) return;
+      } else {
+        const uname = lookup.replace(/^@+/, '').toLowerCase();
+        if (knownUsernames.has(uname)) return;
+      }
+      candidateLookups.add(lookup);
+    };
+
+    try {
+      const rows = db.prepare("SELECT DISTINCT chat_id, post_channel, mirror_chat_id FROM giveaways").all();
+      for (const r of rows) {
+        pushCandidate(r.chat_id);
+        pushCandidate(r.post_channel);
+        pushCandidate(r.mirror_chat_id);
+      }
+    } catch (_) {}
+    try {
+      const rows = db.prepare("SELECT DISTINCT post_channel FROM giveaway_drafts WHERE post_channel != ''").all();
+      for (const r of rows) pushCandidate(r.post_channel);
+    } catch (_) {}
+    try {
+      const rows = db.prepare("SELECT DISTINCT required_channel FROM daget WHERE required_channel != ''").all();
+      for (const r of rows) pushCandidate(r.required_channel);
+    } catch (_) {}
+    try {
+      const rows = db.prepare("SELECT DISTINCT chat_id FROM tap_emoji_rounds WHERE chat_id != ''").all();
+      for (const r of rows) {
+        if (/^-100\d+$/.test(String(r.chat_id || '').trim())) {
+          pushCandidate(r.chat_id);
         }
       }
     } catch (_) {}
+    pushCandidate(INFO_CHANNEL_USERNAME);
+    pushCandidate('@giveawayspiderizbot');
+
+    if (candidateLookups.size > 0) {
+      let botId = (ctx.botInfo && ctx.botInfo.id) || (bot && bot.botInfo && bot.botInfo.id) || BOT_NUMERIC_ID || null;
+      if (!botId) {
+        try {
+          const me = await Promise.race([
+            ctx.telegram.getMe(),
+            new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 1500))
+          ]);
+          botId = me && me.id;
+        } catch (_) {}
+      }
+
+      const candidatesArr = Array.from(candidateLookups).slice(0, 40);
+      await Promise.all(
+        candidatesArr.map(async (lookup) => {
+          try {
+            const chatInfo = await Promise.race([
+              ctx.telegram.getChat(lookup),
+              new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 1500))
+            ]);
+            if (!chatInfo || chatInfo.type !== 'channel') return;
+            const cid = String(chatInfo.id);
+            if (knownMap.has(cid) || isChatRemoved(cid)) return;
+
+            if (botId) {
+              try {
+                const mem = await Promise.race([
+                  ctx.telegram.getChatMember(chatInfo.id, botId),
+                  new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 1500))
+                ]);
+                if (!mem || !['administrator', 'creator', 'member'].includes(mem.status)) return;
+              } catch (memErr) {
+                const memMsg = String(memErr?.message || '').toLowerCase();
+                if (
+                  memMsg.includes('kicked') ||
+                  memMsg.includes('not a member') ||
+                  memMsg.includes('chat not found') ||
+                  memMsg.includes('member list is inaccessible')
+                ) {
+                  return;
+                }
+                return;
+              }
+            }
+
+            let memberCount = 0;
+            try {
+              memberCount = await Promise.race([
+                ctx.telegram.getChatMembersCount(chatInfo.id),
+                new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 1500))
+              ]);
+            } catch (_) {}
+            const uname = String(chatInfo.username || '').replace(/^@+/, '');
+            const link = uname ? `https://t.me/${uname}` : (chatInfo.invite_link || '');
+            const saved = upsertChannel(cid, chatInfo.title || 'Channel Telegram', uname, link, memberCount);
+            if (saved) {
+              registerKnown(saved);
+              discoveredNew = true;
+            }
+          } catch (_) {}
+        })
+      );
+    }
+
+    if (discoveredNew) {
+      try { scheduleRemoteSync(); } catch (_) {}
+    }
 
     const allChannels = getAllChannels().sort((a, b) => {
       const mDiff = Number(b.member_count || 0) - Number(a.member_count || 0);
@@ -4560,7 +4705,11 @@ if (bot) {
           upsertChannel(c.id, name, username, link, memberCount);
         } catch (err) {
           const msg = String(err?.message || '').toLowerCase();
-          if (msg.includes('kicked') || msg.includes('chat not found') || msg.includes('forbidden')) {
+          if (
+            msg.includes('bot was kicked') ||
+            msg.includes('chat not found') ||
+            msg.includes('bot is not a member')
+          ) {
             deleteChannelRecord(c.id);
             return null;
           }

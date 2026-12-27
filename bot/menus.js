@@ -95,7 +95,7 @@ const MENU_GAME_GC_CH = `╭━━〔 🎯 MENU GAME GC CH 〕━━
 
 • .quiz — buat quiz sendiri untuk channel/grup
 • .tapemoji — rebutan tap emoji (ketik @spideriz_bot di channel/grup)
-• .dadu — main dadu di channel/grup (+50 coin tiap menang)`;
+• .dadu — main dadu di channel/grup (rebutan lempar dadu)`;
 
 const MENU_GRUP = `╭━━〔 👥 MENU GRUP 〕━━
 │ ▸ .afk
