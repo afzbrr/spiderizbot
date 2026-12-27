@@ -241,6 +241,8 @@ function buildRegistrationText(game, closed = false) {
   const roundsLine = maxRounds > 0 ? `🎯 Total main: ${maxRounds}x ronde\n` : '';
   const claimTarget = String(game.claim_target || '').trim();
   const claimLine = claimTarget ? `🎁 Claim hadiah: ${claimTarget}\n` : '';
+  const noteText = String(game.note_text || '').trim();
+  const noteLine = noteText ? `📝 Catatan: ${noteText}\n` : '';
   const timeLines = closed
     ? `🔒 Pendaftaran DITUTUP! (${formatWibClock(Date.now())})`
     : `⏳ Sisa waktu pendaftaran: ${formatRemainingTime(remainMs)}\n⏰ Berakhir pukul: ${endClock}`;
@@ -250,6 +252,7 @@ function buildRegistrationText(game, closed = false) {
     `${timeLines}\n` +
     `${roundsLine}` +
     `${claimLine}` +
+    `${noteLine}` +
     `👥 Peserta (${list.length} orang):\n${listText}\n\n` +
     (closed
       ? `Menyiapkan ronde...`
@@ -553,11 +556,15 @@ async function finishDaduGameAndAnnounce(telegram, game, token = '') {
 
   const claimTarget = String(game.claim_target || '').trim();
   const claimText = claimTarget ? `\n\n🎁 Claim hadiah ke: ${claimTarget}` : '';
+  const noteText = String(game.note_text || '').trim();
+  const noteTextBlock = noteText
+    ? (claimText ? `\n📝 Catatan: ${noteText}` : `\n\n📝 Catatan: ${noteText}`)
+    : '';
 
   await sendReplyWithFallback(
     telegram,
     game.chat_id,
-    `${headerLine}\nMakasih udah pada main 🎉${boardText}${claimText}`,
+    `${headerLine}\nMakasih udah pada main 🎉${boardText}${claimText}${noteTextBlock}`,
     0,
     {},
     token || telegram?.token || ''
@@ -899,6 +906,32 @@ async function validateDaduTarget(ctx, rawInput) {
   }
 
   if (chat.type === 'channel') {
+    if (!chat.linked_chat_id) {
+      return {
+        ok: false,
+        keepDraft: false,
+        message: 'Channel itu belum punya grup komen (grup diskusi yang terhubung). Tambahkan grup diskusi dulu dan jadikan bot admin di keduanya ya, terus ketik .dadu lagi.'
+      };
+    }
+
+    try {
+      const discMember = await ctx.telegram.getChatMember(chat.linked_chat_id, botId);
+      const isDiscAdmin = discMember && (discMember.status === 'administrator' || discMember.status === 'creator');
+      if (!isDiscAdmin) {
+        return {
+          ok: false,
+          keepDraft: false,
+          message: 'Gue belum jadi admin di grup komen (grup diskusi) channel itu. Jadiin bot admin di channel DAN grup komen dulu ya, terus ketik .dadu lagi.'
+        };
+      }
+    } catch (_) {
+      return {
+        ok: false,
+        keepDraft: false,
+        message: 'Gue belum jadi admin di grup komen (grup diskusi) channel itu. Jadiin bot admin di channel DAN grup komen dulu ya, terus ketik .dadu lagi.'
+      };
+    }
+
     try {
       upsertChannel(
         chat.id,
@@ -938,7 +971,7 @@ function parseClaimTargetInput(rawInput, ownBotUsername = 'spideriz_bot') {
   return { ok: true, claimTarget: `@${clean}` };
 }
 
-async function launchDaduGameFromDraft(ctx, draft, minutes, maxRounds = 0, claimTarget = '') {
+async function launchDaduGameFromDraft(ctx, draft, minutes, maxRounds = 0, claimTarget = '', noteText = '') {
   const mins = Number(minutes);
   if (!Number.isInteger(mins) || mins < 1 || mins > 120) {
     saveDaduDraft(ctx.from.id, { step: 'duration', duration_min: 0 });
@@ -968,6 +1001,7 @@ async function launchDaduGameFromDraft(ctx, draft, minutes, maxRounds = 0, claim
   const regEndsAt = Date.now() + mins * 60 * 1000;
   const targetLabel = draft.target_username ? `@${draft.target_username}` : (draft.target_title || draft.target_chat_id);
   const cleanClaim = String(claimTarget || '').trim();
+  const cleanNote = String(noteText || '').trim().slice(0, 300);
 
   const game = createDaduGame({
     creator_id: ctx.from.id,
@@ -978,6 +1012,7 @@ async function launchDaduGameFromDraft(ctx, draft, minutes, maxRounds = 0, claim
     discussion_chat_id: draft.linked_chat_id || '',
     max_rounds: rounds,
     claim_target: cleanClaim,
+    note_text: cleanNote,
     duration_min: mins,
     reg_ends_at: regEndsAt
   });
@@ -1003,7 +1038,8 @@ async function launchDaduGameFromDraft(ctx, draft, minutes, maxRounds = 0, claim
       scheduleDaduQStash(updated.id, delaySec, 'tick').catch(() => {});
     }
     const claimInfo = cleanClaim ? `, claim hadiah ke ${cleanClaim}` : '';
-    return ctx.reply(`Oke, game dadu dimulai di ${targetLabel}, pendaftaran dibuka selama ${mins} menit, total ${rounds}x main${claimInfo} (selesai ${formatWibClock(regEndsAt)})`);
+    const noteInfo = cleanNote ? `\n📝 Catatan: ${cleanNote}` : '';
+    return ctx.reply(`Oke, game dadu dimulai di ${targetLabel}, pendaftaran dibuka selama ${mins} menit, total ${rounds}x main${claimInfo} (selesai ${formatWibClock(regEndsAt)})${noteInfo}`);
   } catch (err) {
     updateDaduGame(game.id, { status: 'cancelled' });
     deleteDaduDraft(ctx.from.id);
@@ -1049,6 +1085,19 @@ async function promptDaduClaimStep(ctx, rounds) {
   );
 }
 
+async function promptDaduNoteStep(ctx, rounds, claimTarget) {
+  const r = Number(rounds) || 1;
+  saveDaduDraft(ctx.from.id, {
+    step: `note:${r}`,
+    claim_target: String(claimTarget || '').trim(),
+    note_text: ''
+  });
+  scheduleRemoteSync();
+  return ctx.reply(
+    'Ada catatan tambahan untuk pemenang?\nContoh: langsung send link damin ya\nKetik - kalau tanpa catatan.'
+  );
+}
+
 async function handleDaduCommand(ctx, botUsername = 'spideriz_bot') {
   try {
     const isGroup = ctx.chat && (ctx.chat.type === 'group' || ctx.chat.type === 'supergroup');
@@ -1068,10 +1117,14 @@ async function handleDaduCommand(ctx, botUsername = 'spideriz_bot') {
       target_type: '',
       linked_chat_id: '',
       duration_min: 0,
-      claim_target: ''
+      claim_target: '',
+      note_text: ''
     });
     scheduleRemoteSync();
-    return ctx.reply('Mau main dadu di channel/grup mana? Kirim username-nya, contoh: @namachannel');
+    return ctx.reply(
+      'Mau main dadu di channel/grup mana? Kirim username-nya, contoh: @namachannel\n\n' +
+      '⚠️ Wajib jadikan bot admin di channel DAN grup komen (grup diskusi) ya. Kalau channel belum punya grup komen, game nggak bisa dimulai.'
+    );
   } catch (err) {
     console.error(`[${formatWib()}] .dadu start error:`, sanitizeErr(err, ctx?.telegram?.token));
     return ctx.reply('⚠️ Gagal memulai game dadu. Coba lagi sebentar ya.');
@@ -1174,7 +1227,23 @@ async function handleDaduDraftInput(ctx, text) {
       await ctx.reply('Username tidak valid nih. Kirim username akun/bot Telegram (contoh: @username atau @namabot), atau ketik - untuk tanpa claim hadiah.');
       return true;
     }
-    await launchDaduGameFromDraft(ctx, draft, draft.duration_min || 1, rounds, parsed.claimTarget);
+    await promptDaduNoteStep(ctx, rounds, parsed.claimTarget);
+    return true;
+  }
+
+  if (String(draft.step || '').startsWith('note:')) {
+    const rounds = parseInt(String(draft.step).split(':')[1], 10) || 1;
+    const noteText = /^(-|skip|tidak|no|kosong|none)$/i.test(trimmed)
+      ? ''
+      : trimmed.slice(0, 300);
+    await launchDaduGameFromDraft(
+      ctx,
+      draft,
+      draft.duration_min || 1,
+      rounds,
+      draft.claim_target || '',
+      noteText
+    );
     return true;
   }
 

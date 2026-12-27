@@ -190,6 +190,7 @@ const MENU_RANDOM = `╭━━〔 🧩 MENU RANDOM 〕━━
 │ ▸ .translate
 │ ▸ .kalkulator
 │ ▸ .liriklagu (judul)
+│ ▸ .fototeksip (kata kata)
 │ ▸ .laporan
 │ ▸ .saran
 │ ▸ .reqfitur

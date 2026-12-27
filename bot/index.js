@@ -4412,19 +4412,23 @@ if (bot) {
 
   async function renderLeaderboardGroupPage(ctx, requestedPage = 1) {
     const perPage = 10;
-    const allGroups = getAllGroups().sort((a, b) => {
-      const mDiff = Number(b.member_count || 0) - Number(a.member_count || 0);
-      if (mDiff !== 0) return mDiff;
-      return Number(a.created_at || 0) - Number(b.created_at || 0);
-    });
+    const allGroups = getAllGroups()
+      .filter((g) => !isChatRemoved(g.id))
+      .sort((a, b) => {
+        const mDiff = Number(b.member_count || 0) - Number(a.member_count || 0);
+        if (mDiff !== 0) return mDiff;
+        return Number(a.created_at || 0) - Number(b.created_at || 0);
+      });
     if (allGroups.length === 0) return null;
     const totalPages = Math.max(1, Math.ceil(allGroups.length / perPage));
     const page = Math.max(1, Math.min(totalPages, Number(requestedPage) || 1));
     const startIdx = (page - 1) * perPage;
     const pageSlice = allGroups.slice(startIdx, startIdx + perPage);
 
+    let removedAny = false;
     const refreshedSlice = (await Promise.all(
       pageSlice.map(async (g) => {
+        if (isChatRemoved(g.id)) return null;
         let link = g.link || '';
         let name = g.name || 'Grup Telegram';
         let memberCount = Number(g.member_count || 0);
@@ -4435,6 +4439,7 @@ if (bot) {
           ]);
           if (chatInfo && chatInfo.type === 'channel') {
             deleteGroupRecord(g.id);
+            removedAny = true;
             return null;
           }
           if (chatInfo && chatInfo.title) name = chatInfo.title;
@@ -4455,18 +4460,45 @@ if (bot) {
             ]);
           } catch (_) {}
           getGroup(g.id, name, link, memberCount);
-        } catch (_) {}
+        } catch (err) {
+          const msg = String(err?.message || '').toLowerCase();
+          if (
+            msg.includes('bot was kicked') ||
+            msg.includes('chat not found') ||
+            msg.includes('bot is not a member') ||
+            msg.includes('group chat was upgraded')
+          ) {
+            deleteGroupRecord(g.id);
+            invalidateGroupCaches(g.id);
+            removedAny = true;
+            return null;
+          }
+        }
         return { id: g.id, name, link, memberCount };
       })
     )).filter(Boolean);
 
-    const displayGroups = refreshedSlice.length > 0 ? refreshedSlice : pageSlice.map((g) => ({
-      id: g.id,
-      name: g.name || 'Grup Telegram',
-      link: g.link || '',
-      memberCount: Number(g.member_count || 0)
-    }));
-    const currentTotal = getAllGroups().length || allGroups.length;
+    if (removedAny) {
+      if (isRemoteStoreConfigured()) {
+        await flushDbToRemote().catch(() => {});
+      } else {
+        scheduleRemoteSync();
+      }
+    }
+
+    const remainingGroups = getAllGroups().filter((g) => !isChatRemoved(g.id));
+    if (remainingGroups.length === 0) return null;
+    const fallbackSlice = pageSlice
+      .filter((g) => !isChatRemoved(g.id))
+      .map((g) => ({
+        id: g.id,
+        name: g.name || 'Grup Telegram',
+        link: g.link || '',
+        memberCount: Number(g.member_count || 0)
+      }));
+    const displayGroups = refreshedSlice.length > 0 ? refreshedSlice : fallbackSlice;
+    if (displayGroups.length === 0) return null;
+    const currentTotal = remainingGroups.length;
     const finalTotalPages = Math.max(1, Math.ceil(currentTotal / perPage));
     const finalPage = Math.max(1, Math.min(finalTotalPages, page));
     const header =
@@ -4667,11 +4699,13 @@ if (bot) {
       try { scheduleRemoteSync(); } catch (_) {}
     }
 
-    const allChannels = getAllChannels().sort((a, b) => {
-      const mDiff = Number(b.member_count || 0) - Number(a.member_count || 0);
-      if (mDiff !== 0) return mDiff;
-      return Number(a.created_at || 0) - Number(b.created_at || 0);
-    });
+    const allChannels = getAllChannels()
+      .filter((c) => !isChatRemoved(c.id))
+      .sort((a, b) => {
+        const mDiff = Number(b.member_count || 0) - Number(a.member_count || 0);
+        if (mDiff !== 0) return mDiff;
+        return Number(a.created_at || 0) - Number(b.created_at || 0);
+      });
     if (allChannels.length === 0) return null;
 
     const totalPages = Math.max(1, Math.ceil(allChannels.length / perPage));
@@ -4679,8 +4713,10 @@ if (bot) {
     const startIdx = (page - 1) * perPage;
     const pageSlice = allChannels.slice(startIdx, startIdx + perPage);
 
+    let removedAny = false;
     const refreshedSlice = (await Promise.all(
       pageSlice.map(async (c) => {
+        if (isChatRemoved(c.id)) return null;
         let link = c.link || '';
         let name = c.name || 'Channel Telegram';
         let username = c.username || '';
@@ -4712,6 +4748,7 @@ if (bot) {
             msg.includes('bot is not a member')
           ) {
             deleteChannelRecord(c.id);
+            removedAny = true;
             return null;
           }
         }
@@ -4719,15 +4756,28 @@ if (bot) {
       })
     )).filter(Boolean);
 
-    const currentTotal = getAllChannels().length;
+    if (removedAny) {
+      if (isRemoteStoreConfigured()) {
+        await flushDbToRemote().catch(() => {});
+      } else {
+        scheduleRemoteSync();
+      }
+    }
+
+    const remainingChannels = getAllChannels().filter((c) => !isChatRemoved(c.id));
+    const currentTotal = remainingChannels.length;
     if (currentTotal === 0) return null;
-    const displayChannels = refreshedSlice.length > 0 ? refreshedSlice : pageSlice.map((c) => ({
-      id: c.id,
-      name: c.name || 'Channel Telegram',
-      username: c.username || '',
-      link: c.link || '',
-      memberCount: Number(c.member_count || 0)
-    }));
+    const fallbackSlice = pageSlice
+      .filter((c) => !isChatRemoved(c.id))
+      .map((c) => ({
+        id: c.id,
+        name: c.name || 'Channel Telegram',
+        username: c.username || '',
+        link: c.link || '',
+        memberCount: Number(c.member_count || 0)
+      }));
+    const displayChannels = refreshedSlice.length > 0 ? refreshedSlice : fallbackSlice;
+    if (displayChannels.length === 0) return null;
     const finalTotalPages = Math.max(1, Math.ceil(currentTotal / perPage));
     const finalPage = Math.max(1, Math.min(finalTotalPages, page));
     const header =
@@ -4790,6 +4840,9 @@ if (bot) {
     if (!isOwner(ctx)) {
       return ctx.answerCbQuery('Khusus owner!', { show_alert: true });
     }
+    if (isRemoteStoreConfigured()) {
+      await hydrateDbFromRemote(true, true).catch(() => {});
+    }
     const page = parseInt(ctx.match[1], 10) || 1;
     const rendered = await renderLeaderboardGroupPage(ctx, page);
     if (!rendered) {
@@ -4804,6 +4857,9 @@ if (bot) {
   bot.action(/^lb_ch:(\d+)$/, async (ctx) => {
     if (!isOwner(ctx)) {
       return ctx.answerCbQuery('Khusus owner!', { show_alert: true });
+    }
+    if (isRemoteStoreConfigured()) {
+      await hydrateDbFromRemote(true, true).catch(() => {});
     }
     const page = parseInt(ctx.match[1], 10) || 1;
     const rendered = await renderLeaderboardChannelPage(ctx, page);
@@ -5303,9 +5359,12 @@ if (bot) {
       if (!newStatus || newStatus === 'left' || newStatus === 'kicked') {
         if (isChannel) {
           deleteChannelRecord(chat.id);
-          scheduleRemoteSync();
         } else if (isGroupOrSupergroup) {
           deleteGroupRecord(chat.id);
+        }
+        if (isRemoteStoreConfigured()) {
+          await flushDbToRemote().catch(() => {});
+        } else {
           scheduleRemoteSync();
         }
         return;
@@ -5354,8 +5413,13 @@ if (bot) {
           updateGroupField(chat.id, 'link', resolvedLink);
         }
       } else if (isChannel) {
+        clearRemovedChat(chat.id);
         upsertChannel(chat.id, chat.title || 'Channel Telegram', chat.username || '', resolvedLink || '', memberCount);
-        scheduleRemoteSync();
+        if (isRemoteStoreConfigured()) {
+          await flushDbToRemote().catch(() => {});
+        } else {
+          scheduleRemoteSync();
+        }
       }
 
       const isFreshJoin = !oldStatus || oldStatus === 'left' || oldStatus === 'kicked';
@@ -6869,7 +6933,7 @@ if (bot) {
         'artimimpi', 'cekjin', 'menfess', 'mf', 'batal', 'quiz', 'tapemoji', 'dadu', 'menugamegcch', 'gamegcch', 'postquiz', 'ww',
         'translate', 'tr', 'kalkulator', 'calc', 'hitung', 'liriklagu', 'lirik',
         'qc', 'qc2', 'stikergc', 'stikerteks', 'stikerssip', 'stikercampuran',
-        'stikerteksip', 'stikerteksip2', 'emojimix', 'toimage', 'toimg', 'wm',
+        'stikerteksip', 'stikerteksip2', 'fototeksip', 'emojimix', 'toimage', 'toimg', 'wm',
         'instagram', 'ig', 'tiktok', 'tt', 'spotify', 'facebook', 'fb',
         'threads', 'x', 'twitter', 'capcut', 'am', 'pinterest', 'pin', 'toaudio',
         'cekganteng', 'cekcantik', 'cekimut', 'pantun', 'puisi', 'faktaunik', 'katabijak',
@@ -8230,18 +8294,27 @@ if (bot) {
         }
 
         if (cmd === 'leaderboardgrup') {
+          if (isRemoteStoreConfigured()) {
+            await hydrateDbFromRemote(true, true).catch(() => {});
+          }
           const rendered = await renderLeaderboardGroupPage(ctx, 1);
           if (!rendered) return ctx.reply('Belum ada data grup.');
           return ctx.reply(rendered.text, rendered.extra);
         }
 
         if (cmd === 'leaderboardch') {
+          if (isRemoteStoreConfigured()) {
+            await hydrateDbFromRemote(true, true).catch(() => {});
+          }
           const rendered = await renderLeaderboardChannelPage(ctx, 1);
           if (!rendered) return ctx.reply('Belum ada data channel.');
           return ctx.reply(rendered.text, rendered.extra);
         }
 
         if (cmd === 'outgc') {
+          if (isRemoteStoreConfigured()) {
+            await hydrateDbFromRemote(true, true).catch(() => {});
+          }
           if (!argsText) {
             return ctx.reply(
               'Format: .outgc <link grup / nama grup / ID>\nContoh:\n• .outgc https://t.me/namagrup\n• .outgc Nama Grup\n• .outgc -1001234567890'
@@ -8298,6 +8371,9 @@ if (bot) {
         }
 
         if (cmd === 'outch') {
+          if (isRemoteStoreConfigured()) {
+            await hydrateDbFromRemote(true, true).catch(() => {});
+          }
           if (!argsText) {
             return ctx.reply(
               'Format: .outch <link channel / nama channel / ID>\nContoh:\n• .outch https://t.me/namachannel\n• .outch Nama Channel\n• .outch -1001234567890'

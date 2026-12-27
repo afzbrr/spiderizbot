@@ -21,6 +21,7 @@ const STICKER_COMMANDS = new Set([
   'bratvid',
   'qc',
   'stikerteksip',
+  'fototeksip',
   'emojimix',
   'stiker',
   'toimage',
@@ -1738,6 +1739,22 @@ async function handleStickerCommand(ctx, cmd, argsText) {
       const sent = await sendStickerFile(ctx, buf, 'sticker.webp', { exactSquare: false, transparent: false });
       const sentUniqueId = sent && sent.sticker && sent.sticker.file_unique_id;
       if (sentUniqueId) rememberStikerTeksIpMeta(sentUniqueId, text, timeText);
+      return true;
+    }
+
+    if (name === 'fototeksip') {
+      const text = input || getRepliedText(msg);
+      if (!text) {
+        await ctx.reply('Kirim teks atau reply chat abangku, contoh: .fototeksip faiz ganteng');
+        return true;
+      }
+      await sendProcessingReply(ctx);
+      const timeText = getCurrentWibTimeDot();
+      const pngBuf = await createStikerTeksIpPhotoHD(text, timeText);
+      await ctx.replyWithPhoto(
+        { source: pngBuf, filename: 'fototeksip.png' },
+        { caption: '' }
+      );
       return true;
     }
 

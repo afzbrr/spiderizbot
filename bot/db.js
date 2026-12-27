@@ -351,6 +351,7 @@ function initDb() {
       linked_chat_id TEXT DEFAULT '',
       duration_min INTEGER DEFAULT 0,
       claim_target TEXT DEFAULT '',
+      note_text TEXT DEFAULT '',
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
@@ -381,6 +382,7 @@ function initDb() {
       picked_ids_json TEXT DEFAULT '[]',
       max_rounds INTEGER DEFAULT 0,
       claim_target TEXT DEFAULT '',
+      note_text TEXT DEFAULT '',
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
@@ -560,8 +562,10 @@ function initDb() {
   ensureColumn('dadu_games', 'picked_ids_json', "TEXT DEFAULT '[]'");
   ensureColumn('dadu_games', 'max_rounds', 'INTEGER DEFAULT 0');
   ensureColumn('dadu_games', 'claim_target', "TEXT DEFAULT ''");
+  ensureColumn('dadu_games', 'note_text', "TEXT DEFAULT ''");
   ensureColumn('dadu_drafts', 'duration_min', 'INTEGER DEFAULT 0');
   ensureColumn('dadu_drafts', 'claim_target', "TEXT DEFAULT ''");
+  ensureColumn('dadu_drafts', 'note_text', "TEXT DEFAULT ''");
   ensureColumn('giveaways', 'catatan', "TEXT DEFAULT ''");
   ensureColumn('daget_claims', 'claim_slot', 'INTEGER DEFAULT 0');
   ensureColumn('daget_claims', 'chat_id', "TEXT DEFAULT ''");
@@ -867,6 +871,16 @@ function getGroup(groupId, name = '', link = null, memberCount = null) {
   let group = db.prepare('SELECT * FROM groups WHERE id = ?').get(gid);
   const now = Date.now();
   if (!group) {
+    if (isChatRemoved(gid)) {
+      return {
+        id: gid,
+        name: name || 'Grup Telegram',
+        link: link || '',
+        member_count: memberCount || 0,
+        is_approved: 0,
+        created_at: now
+      };
+    }
     db.prepare(`
       INSERT INTO groups (id, name, link, member_count, created_at)
       VALUES (?, ?, ?, ?, ?)
@@ -906,11 +920,11 @@ function deleteGroupRecord(groupId) {
 function upsertChannel(channelId, name = 'Channel Telegram', username = '', link = '', memberCount = null) {
   const cid = normalizeScalarId(channelId);
   if (!cid || !/^-\d+$/.test(cid)) return null;
+  if (isChatRemoved(cid)) return null;
   const now = Date.now();
   const cleanUname = String(username || '').replace(/^@+/, '').trim();
   const resolvedLink = link || (cleanUname ? `https://t.me/${cleanUname}` : '');
   const existing = db.prepare('SELECT * FROM channels WHERE id = ?').get(cid);
-  clearRemovedChat(cid);
   if (!existing) {
     db.prepare(
       'INSERT INTO channels (id, name, username, link, member_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
@@ -928,7 +942,7 @@ function upsertChannel(channelId, name = 'Channel Telegram', username = '', link
 }
 
 function getAllChannels() {
-  return db.prepare('SELECT * FROM channels ORDER BY member_count DESC, created_at ASC').all();
+  return db.prepare('SELECT * FROM channels WHERE id NOT IN (SELECT id FROM removed_chats) ORDER BY member_count DESC, created_at ASC').all();
 }
 
 function deleteChannelRecord(channelId) {
@@ -1111,7 +1125,7 @@ function getAllUsers() {
 }
 
 function getAllGroups() {
-  return db.prepare('SELECT * FROM groups').all().filter(g => isValidTelegramGroupId(g.id));
+  return db.prepare('SELECT * FROM groups WHERE id NOT IN (SELECT id FROM removed_chats)').all().filter(g => isValidTelegramGroupId(g.id));
 }
 
 function getTopUsers(limit = 50) {
@@ -1756,6 +1770,27 @@ function importDbSnapshot(snap) {
       }
     }
 
+    if (Array.isArray(snap.removed_chats)) {
+      const rmStmt = db.prepare(`
+        INSERT INTO removed_chats (id, kind, removed_at)
+        VALUES (@id, @kind, @removed_at)
+        ON CONFLICT(id) DO UPDATE SET
+          kind = excluded.kind,
+          removed_at = MAX(removed_chats.removed_at, excluded.removed_at)
+      `);
+      for (const r of snap.removed_chats) {
+        if (!r || !r.id) continue;
+        rmStmt.run({
+          id: normalizeScalarId(r.id),
+          kind: String(r.kind || 'group'),
+          removed_at: Number(r.removed_at || Date.now())
+        });
+      }
+      // Immediately purge any local rows covered by imported tombstones
+      db.prepare('DELETE FROM groups WHERE id IN (SELECT id FROM removed_chats)').run();
+      db.prepare('DELETE FROM channels WHERE id IN (SELECT id FROM removed_chats)').run();
+    }
+
     if (Array.isArray(snap.groups)) {
       const stmt = db.prepare(`
         INSERT INTO groups (id, name, link, member_count, welcome_text, left_text, welcome_on, close_on, open_on, close_text, open_text, antilink, antibadword, antifoto, antistiker, antivideo, antitagsw, badwords, is_approved, created_at)
@@ -1766,28 +1801,11 @@ function importDbSnapshot(snap) {
           member_count = MAX(groups.member_count, excluded.member_count),
           is_approved = MAX(groups.is_approved, excluded.is_approved)
       `);
-      if (Array.isArray(snap.removed_chats)) {
-        const rmStmt = db.prepare(`
-          INSERT INTO removed_chats (id, kind, removed_at)
-          VALUES (@id, @kind, @removed_at)
-          ON CONFLICT(id) DO UPDATE SET
-            kind = excluded.kind,
-            removed_at = MAX(removed_chats.removed_at, excluded.removed_at)
-        `);
-        for (const r of snap.removed_chats) {
-          if (!r || !r.id) continue;
-          rmStmt.run({
-            id: normalizeScalarId(r.id),
-            kind: String(r.kind || 'group'),
-            removed_at: Number(r.removed_at || Date.now())
-          });
-        }
-      }
       for (const g of snap.groups) {
         if (!g || !isValidTelegramGroupId(g.id)) continue;
         const gidNorm = normalizeScalarId(g.id);
         const rmRow = db.prepare('SELECT removed_at FROM removed_chats WHERE id = ?').get(gidNorm);
-        if (rmRow && Number(rmRow.removed_at || 0) >= Number(g.created_at || 0)) {
+        if (rmRow) {
           db.prepare('DELETE FROM groups WHERE id = ?').run(gidNorm);
           continue;
         }
@@ -2549,9 +2567,9 @@ function importDbSnapshot(snap) {
     if (Array.isArray(snap.dadu_drafts)) {
       const stmt = db.prepare(`
         INSERT INTO dadu_drafts (
-          user_id, step, target_chat_id, target_username, target_title, target_type, linked_chat_id, duration_min, claim_target, created_at, updated_at
+          user_id, step, target_chat_id, target_username, target_title, target_type, linked_chat_id, duration_min, claim_target, note_text, created_at, updated_at
         ) VALUES (
-          @user_id, @step, @target_chat_id, @target_username, @target_title, @target_type, @linked_chat_id, @duration_min, @claim_target, @created_at, @updated_at
+          @user_id, @step, @target_chat_id, @target_username, @target_title, @target_type, @linked_chat_id, @duration_min, @claim_target, @note_text, @created_at, @updated_at
         )
         ON CONFLICT(user_id) DO UPDATE SET
           step = excluded.step,
@@ -2562,6 +2580,7 @@ function importDbSnapshot(snap) {
           linked_chat_id = excluded.linked_chat_id,
           duration_min = excluded.duration_min,
           claim_target = excluded.claim_target,
+          note_text = excluded.note_text,
           updated_at = excluded.updated_at
         WHERE excluded.updated_at >= dadu_drafts.updated_at
       `);
@@ -2577,6 +2596,7 @@ function importDbSnapshot(snap) {
           linked_chat_id: String(d.linked_chat_id || ''),
           duration_min: Number(d.duration_min || 0),
           claim_target: String(d.claim_target || ''),
+          note_text: String(d.note_text || ''),
           created_at: Number(d.created_at || Date.now()),
           updated_at: Number(d.updated_at || Date.now())
         });
@@ -2587,12 +2607,12 @@ function importDbSnapshot(snap) {
       const stmt = db.prepare(`
         INSERT INTO dadu_games (
           id, creator_id, chat_id, chat_username, chat_title, chat_type, discussion_chat_id,
-          reg_message_id, announce_message_id, discussion_msg_id, participants_json, winners_json, picked_ids_json, max_rounds, claim_target, duration_min,
+          reg_message_id, announce_message_id, discussion_msg_id, participants_json, winners_json, picked_ids_json, max_rounds, claim_target, note_text, duration_min,
           reg_ends_at, status, current_player_id, current_player_name, current_player_username,
           target_number, attempts_left, round_ends_at, round_num, created_at, updated_at
         ) VALUES (
           @id, @creator_id, @chat_id, @chat_username, @chat_title, @chat_type, @discussion_chat_id,
-          @reg_message_id, @announce_message_id, @discussion_msg_id, @participants_json, @winners_json, @picked_ids_json, @max_rounds, @claim_target, @duration_min,
+          @reg_message_id, @announce_message_id, @discussion_msg_id, @participants_json, @winners_json, @picked_ids_json, @max_rounds, @claim_target, @note_text, @duration_min,
           @reg_ends_at, @status, @current_player_id, @current_player_name, @current_player_username,
           @target_number, @attempts_left, @round_ends_at, @round_num, @created_at, @updated_at
         )
@@ -2606,6 +2626,7 @@ function importDbSnapshot(snap) {
           picked_ids_json = CASE WHEN excluded.updated_at >= dadu_games.updated_at THEN excluded.picked_ids_json ELSE dadu_games.picked_ids_json END,
           max_rounds = MAX(dadu_games.max_rounds, excluded.max_rounds),
           claim_target = COALESCE(NULLIF(excluded.claim_target, ''), dadu_games.claim_target),
+          note_text = COALESCE(NULLIF(excluded.note_text, ''), dadu_games.note_text),
           status = CASE WHEN dadu_games.status IN ('finished', 'cancelled') THEN dadu_games.status WHEN excluded.updated_at >= dadu_games.updated_at THEN excluded.status ELSE dadu_games.status END,
           current_player_id = CASE WHEN excluded.updated_at >= dadu_games.updated_at THEN excluded.current_player_id ELSE dadu_games.current_player_id END,
           current_player_name = CASE WHEN excluded.updated_at >= dadu_games.updated_at THEN excluded.current_player_name ELSE dadu_games.current_player_name END,
@@ -2634,6 +2655,7 @@ function importDbSnapshot(snap) {
           picked_ids_json: String(g.picked_ids_json || '[]'),
           max_rounds: Number(g.max_rounds || 0),
           claim_target: String(g.claim_target || ''),
+          note_text: String(g.note_text || ''),
           duration_min: Number(g.duration_min || 1),
           reg_ends_at: Number(g.reg_ends_at || 0),
           status: String(g.status || 'registering'),
@@ -2705,7 +2727,7 @@ function importDbSnapshot(snap) {
         if (!c || !c.id) continue;
         const cidNorm = normalizeScalarId(c.id);
         const rmRow = db.prepare('SELECT removed_at FROM removed_chats WHERE id = ?').get(cidNorm);
-        if (rmRow && Number(rmRow.removed_at || 0) >= Number(c.updated_at || c.created_at || 0)) {
+        if (rmRow) {
           db.prepare('DELETE FROM channels WHERE id = ?').run(cidNorm);
           continue;
         }
@@ -3604,13 +3626,14 @@ function saveDaduDraft(userId, patch = {}) {
     linked_chat_id: patch.linked_chat_id !== undefined ? String(patch.linked_chat_id) : String(prev.linked_chat_id || ''),
     duration_min: patch.duration_min !== undefined ? Number(patch.duration_min || 0) : Number(prev.duration_min || 0),
     claim_target: patch.claim_target !== undefined ? String(patch.claim_target || '') : String(prev.claim_target || ''),
+    note_text: patch.note_text !== undefined ? String(patch.note_text || '') : String(prev.note_text || ''),
     created_at: Number(prev.created_at || now),
     updated_at: now
   };
   db.prepare(`
     INSERT INTO dadu_drafts (
-      user_id, step, target_chat_id, target_username, target_title, target_type, linked_chat_id, duration_min, claim_target, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      user_id, step, target_chat_id, target_username, target_title, target_type, linked_chat_id, duration_min, claim_target, note_text, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(user_id) DO UPDATE SET
       step = excluded.step,
       target_chat_id = excluded.target_chat_id,
@@ -3620,6 +3643,7 @@ function saveDaduDraft(userId, patch = {}) {
       linked_chat_id = excluded.linked_chat_id,
       duration_min = excluded.duration_min,
       claim_target = excluded.claim_target,
+      note_text = excluded.note_text,
       updated_at = excluded.updated_at
   `).run(
     next.user_id,
@@ -3631,6 +3655,7 @@ function saveDaduDraft(userId, patch = {}) {
     next.linked_chat_id,
     next.duration_min,
     next.claim_target,
+    next.note_text,
     next.created_at,
     next.updated_at
   );
@@ -3660,10 +3685,10 @@ function createDaduGame(data) {
   const info = db.prepare(`
     INSERT INTO dadu_games (
       creator_id, chat_id, chat_username, chat_title, chat_type, discussion_chat_id,
-      reg_message_id, announce_message_id, discussion_msg_id, participants_json, winners_json, picked_ids_json, max_rounds, claim_target, duration_min,
+      reg_message_id, announce_message_id, discussion_msg_id, participants_json, winners_json, picked_ids_json, max_rounds, claim_target, note_text, duration_min,
       reg_ends_at, status, current_player_id, current_player_name, current_player_username,
       target_number, attempts_left, round_ends_at, round_num, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, '[]', '[]', '[]', ?, ?, ?, ?, 'registering', '', '', '', 0, 3, 0, 0, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, '[]', '[]', '[]', ?, ?, ?, ?, ?, 'registering', '', '', '', 0, 3, 0, 0, ?, ?)
   `).run(
     String(data.creator_id),
     String(data.chat_id),
@@ -3673,6 +3698,7 @@ function createDaduGame(data) {
     String(data.discussion_chat_id || ''),
     Number(data.max_rounds || 0),
     String(data.claim_target || ''),
+    String(data.note_text || ''),
     Number(data.duration_min || 1),
     Number(data.reg_ends_at || (now + 60000)),
     now,
@@ -3708,7 +3734,7 @@ function updateDaduGame(id, patch = {}) {
   const vals = [];
   const allowed = [
     'discussion_chat_id', 'reg_message_id', 'announce_message_id', 'discussion_msg_id',
-    'participants_json', 'winners_json', 'picked_ids_json', 'max_rounds', 'claim_target', 'status', 'current_player_id', 'current_player_name',
+    'participants_json', 'winners_json', 'picked_ids_json', 'max_rounds', 'claim_target', 'note_text', 'status', 'current_player_id', 'current_player_name',
     'current_player_username', 'target_number', 'attempts_left', 'round_ends_at', 'round_num'
   ];
   for (const k of allowed) {
