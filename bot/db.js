@@ -387,6 +387,22 @@ function initDb() {
       updated_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS channels (
+      id TEXT PRIMARY KEY,
+      name TEXT DEFAULT 'Channel Telegram',
+      username TEXT DEFAULT '',
+      link TEXT DEFAULT '',
+      member_count INTEGER DEFAULT 0,
+      created_at INTEGER,
+      updated_at INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS removed_chats (
+      id TEXT PRIMARY KEY,
+      kind TEXT DEFAULT 'group',
+      removed_at INTEGER
+    );
+
     CREATE TABLE IF NOT EXISTS group_requests (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       group_id TEXT NOT NULL,
@@ -857,9 +873,126 @@ function getGroup(groupId, name = '', link = null, memberCount = null) {
   return group;
 }
 
+function clearRemovedChat(chatId) {
+  const cid = normalizeScalarId(chatId);
+  if (!cid) return;
+  try {
+    db.prepare('DELETE FROM removed_chats WHERE id = ?').run(cid);
+  } catch (_) {}
+}
+
 function deleteGroupRecord(groupId) {
   const gid = normalizeScalarId(groupId);
   db.prepare('DELETE FROM groups WHERE id = ?').run(gid);
+  try {
+    db.prepare(
+      "INSERT INTO removed_chats (id, kind, removed_at) VALUES (?, 'group', ?) ON CONFLICT(id) DO UPDATE SET kind = 'group', removed_at = excluded.removed_at"
+    ).run(gid, Date.now());
+  } catch (_) {}
+}
+
+function upsertChannel(channelId, name = 'Channel Telegram', username = '', link = '', memberCount = null) {
+  const cid = normalizeScalarId(channelId);
+  if (!cid || !/^-\d+$/.test(cid)) return null;
+  const now = Date.now();
+  const cleanUname = String(username || '').replace(/^@+/, '').trim();
+  const resolvedLink = link || (cleanUname ? `https://t.me/${cleanUname}` : '');
+  const existing = db.prepare('SELECT * FROM channels WHERE id = ?').get(cid);
+  clearRemovedChat(cid);
+  if (!existing) {
+    db.prepare(
+      'INSERT INTO channels (id, name, username, link, member_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    ).run(cid, String(name || 'Channel Telegram').trim(), cleanUname, resolvedLink, Number(memberCount ?? 0), now, now);
+  } else {
+    const nextName = name ? String(name).trim() : (existing.name || 'Channel Telegram');
+    const nextUname = cleanUname || existing.username || '';
+    const nextLink = resolvedLink || existing.link || (nextUname ? `https://t.me/${nextUname}` : '');
+    const nextCount = memberCount !== null && memberCount !== undefined ? Number(memberCount) : Number(existing.member_count || 0);
+    db.prepare(
+      'UPDATE channels SET name = ?, username = ?, link = ?, member_count = ?, updated_at = ? WHERE id = ?'
+    ).run(nextName, nextUname, nextLink, nextCount, now, cid);
+  }
+  return db.prepare('SELECT * FROM channels WHERE id = ?').get(cid);
+}
+
+function getAllChannels() {
+  return db.prepare('SELECT * FROM channels ORDER BY member_count DESC, created_at ASC').all();
+}
+
+function deleteChannelRecord(channelId) {
+  const cid = normalizeScalarId(channelId);
+  db.prepare('DELETE FROM channels WHERE id = ?').run(cid);
+  try {
+    db.prepare(
+      "INSERT INTO removed_chats (id, kind, removed_at) VALUES (?, 'channel', ?) ON CONFLICT(id) DO UPDATE SET kind = 'channel', removed_at = excluded.removed_at"
+    ).run(cid, Date.now());
+  } catch (_) {}
+}
+
+function isChatRemoved(chatId) {
+  const cid = normalizeScalarId(chatId);
+  if (!cid) return false;
+  try {
+    return Boolean(db.prepare('SELECT 1 FROM removed_chats WHERE id = ?').get(cid));
+  } catch (_) {
+    return false;
+  }
+}
+
+function normalizeChatQuery(rawQuery) {
+  const raw = String(rawQuery || '').trim();
+  const slug = raw
+    .replace(/^https?:\/\/(?:www\.)?(?:t\.me|telegram\.me)\//i, '')
+    .replace(/^@+/, '')
+    .split(/[?#]/)[0]
+    .trim()
+    .replace(/\/+$/, '');
+  return { raw, lower: raw.toLowerCase(), slug, slugLower: slug.toLowerCase() };
+}
+
+function findGroupByQuery(rawQuery) {
+  const q = normalizeChatQuery(rawQuery);
+  if (!q.raw) return null;
+  const groups = getAllGroups();
+  if (/^-?\d+$/.test(q.raw)) {
+    const exactId = groups.find((g) => String(g.id) === q.raw);
+    if (exactId) return exactId;
+  }
+  const byLinkExact = groups.find((g) => {
+    const link = String(g.link || '').toLowerCase();
+    if (!link) return false;
+    const linkSlug = link.replace(/^https?:\/\/(?:www\.)?(?:t\.me|telegram\.me)\//i, '').replace(/\/+$/, '');
+    return link === q.lower || (q.slugLower && (linkSlug === q.slugLower || link.includes(q.slugLower)));
+  });
+  if (byLinkExact) return byLinkExact;
+  const byNameExact = groups.find((g) => String(g.name || '').trim().toLowerCase() === q.lower);
+  if (byNameExact) return byNameExact;
+  return groups.find((g) => String(g.name || '').trim().toLowerCase().includes(q.lower)) || null;
+}
+
+function findChannelByQuery(rawQuery) {
+  const q = normalizeChatQuery(rawQuery);
+  if (!q.raw) return null;
+  const channels = getAllChannels();
+  if (/^-?\d+$/.test(q.raw)) {
+    const exactId = channels.find((c) => String(c.id) === q.raw);
+    if (exactId) return exactId;
+  }
+  const byUname = channels.find((c) => {
+    const uname = String(c.username || '').replace(/^@+/, '').toLowerCase();
+    return uname && uname === q.slugLower;
+  });
+  if (byUname) return byUname;
+  const byLink = channels.find((c) => {
+    const link = String(c.link || '').toLowerCase();
+    if (!link) return false;
+    const linkSlug = link.replace(/^https?:\/\/(?:www\.)?(?:t\.me|telegram\.me)\//i, '').replace(/\/+$/, '');
+    return link === q.lower || (q.slugLower && (linkSlug === q.slugLower || link.includes(q.slugLower)));
+  });
+  if (byLink) return byLink;
+  const byNameExact = channels.find((c) => String(c.name || '').trim().toLowerCase() === q.lower);
+  if (byNameExact) return byNameExact;
+  return channels.find((c) => String(c.name || '').trim().toLowerCase().includes(q.lower)) || null;
 }
 
 function updateGroupField(groupId, field, value) {
@@ -1560,7 +1693,9 @@ function exportDbSnapshot() {
     tap_emoji_session: db.prepare('SELECT * FROM tap_emoji_session WHERE id = 1').get() || null,
     dadu_drafts: db.prepare('SELECT * FROM dadu_drafts').all(),
     dadu_games: db.prepare('SELECT * FROM dadu_games ORDER BY id DESC LIMIT 200').all(),
-    dadu_points: db.prepare('SELECT * FROM dadu_points').all()
+    dadu_points: db.prepare('SELECT * FROM dadu_points').all(),
+    channels: db.prepare('SELECT * FROM channels').all(),
+    removed_chats: db.prepare('SELECT * FROM removed_chats').all()
   };
 }
 
@@ -1619,10 +1754,33 @@ function importDbSnapshot(snap) {
           member_count = MAX(groups.member_count, excluded.member_count),
           is_approved = MAX(groups.is_approved, excluded.is_approved)
       `);
+      if (Array.isArray(snap.removed_chats)) {
+        const rmStmt = db.prepare(`
+          INSERT INTO removed_chats (id, kind, removed_at)
+          VALUES (@id, @kind, @removed_at)
+          ON CONFLICT(id) DO UPDATE SET
+            kind = excluded.kind,
+            removed_at = MAX(removed_chats.removed_at, excluded.removed_at)
+        `);
+        for (const r of snap.removed_chats) {
+          if (!r || !r.id) continue;
+          rmStmt.run({
+            id: normalizeScalarId(r.id),
+            kind: String(r.kind || 'group'),
+            removed_at: Number(r.removed_at || Date.now())
+          });
+        }
+      }
       for (const g of snap.groups) {
         if (!g || !isValidTelegramGroupId(g.id)) continue;
+        const gidNorm = normalizeScalarId(g.id);
+        const rmRow = db.prepare('SELECT removed_at FROM removed_chats WHERE id = ?').get(gidNorm);
+        if (rmRow && Number(rmRow.removed_at || 0) >= Number(g.created_at || 0)) {
+          db.prepare('DELETE FROM groups WHERE id = ?').run(gidNorm);
+          continue;
+        }
         stmt.run({
-          id: normalizeScalarId(g.id),
+          id: gidNorm,
           name: g.name || 'Grup Telegram',
           link: g.link || '',
           member_count: Number(g.member_count ?? 0),
@@ -2486,6 +2644,55 @@ function importDbSnapshot(snap) {
           username: String(p.username || ''),
           points: Number(p.points || 0),
           updated_at: Number(p.updated_at || Date.now())
+        });
+      }
+    }
+
+    if (Array.isArray(snap.removed_chats)) {
+      const rmStmt = db.prepare(`
+        INSERT INTO removed_chats (id, kind, removed_at)
+        VALUES (@id, @kind, @removed_at)
+        ON CONFLICT(id) DO UPDATE SET
+          kind = excluded.kind,
+          removed_at = MAX(removed_chats.removed_at, excluded.removed_at)
+      `);
+      for (const r of snap.removed_chats) {
+        if (!r || !r.id) continue;
+        rmStmt.run({
+          id: normalizeScalarId(r.id),
+          kind: String(r.kind || 'group'),
+          removed_at: Number(r.removed_at || Date.now())
+        });
+      }
+    }
+
+    if (Array.isArray(snap.channels)) {
+      const stmt = db.prepare(`
+        INSERT INTO channels (id, name, username, link, member_count, created_at, updated_at)
+        VALUES (@id, @name, @username, @link, @member_count, @created_at, @updated_at)
+        ON CONFLICT(id) DO UPDATE SET
+          name = CASE WHEN excluded.updated_at >= channels.updated_at AND excluded.name != '' THEN excluded.name ELSE channels.name END,
+          username = CASE WHEN excluded.updated_at >= channels.updated_at THEN COALESCE(NULLIF(excluded.username, ''), channels.username) ELSE channels.username END,
+          link = CASE WHEN excluded.updated_at >= channels.updated_at THEN COALESCE(NULLIF(excluded.link, ''), channels.link) ELSE channels.link END,
+          member_count = CASE WHEN excluded.updated_at >= channels.updated_at AND excluded.member_count > 0 THEN excluded.member_count ELSE MAX(channels.member_count, excluded.member_count) END,
+          updated_at = MAX(channels.updated_at, excluded.updated_at)
+      `);
+      for (const c of snap.channels) {
+        if (!c || !c.id) continue;
+        const cidNorm = normalizeScalarId(c.id);
+        const rmRow = db.prepare('SELECT removed_at FROM removed_chats WHERE id = ?').get(cidNorm);
+        if (rmRow && Number(rmRow.removed_at || 0) >= Number(c.updated_at || c.created_at || 0)) {
+          db.prepare('DELETE FROM channels WHERE id = ?').run(cidNorm);
+          continue;
+        }
+        stmt.run({
+          id: cidNorm,
+          name: String(c.name || 'Channel Telegram'),
+          username: String(c.username || ''),
+          link: String(c.link || ''),
+          member_count: Number(c.member_count || 0),
+          created_at: Number(c.created_at || Date.now()),
+          updated_at: Number(c.updated_at || Date.now())
         });
       }
     }
@@ -3635,6 +3842,13 @@ module.exports = {
   getAllPrivateUsers,
   getAllGroupUsers,
   getAllGroups,
+  clearRemovedChat,
+  upsertChannel,
+  getAllChannels,
+  deleteChannelRecord,
+  isChatRemoved,
+  findGroupByQuery,
+  findChannelByQuery,
   getTopUsers,
   getTopLimitUsers,
   getTopCoinUsers,

@@ -226,6 +226,9 @@ const MENU_OWNER = `╭━━〔 👑 MENU OWNER 〕━━
 │ ▸ .leaderboarduser
 │ ▸ .leaderboardgc
 │ ▸ .leaderboardgrup
+│ ▸ .leaderboardch
+│ ▸ .outgc
+│ ▸ .outch
 │ ▸ .leaderboardinvite
 │ ▸ .leaderboardlimit
 │ ▸ .leaderboardcoin

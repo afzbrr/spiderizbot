@@ -225,6 +225,13 @@ const {
   getAllPrivateUsers,
   getAllGroupUsers,
   getAllGroups,
+  clearRemovedChat,
+  upsertChannel,
+  getAllChannels,
+  deleteChannelRecord,
+  isChatRemoved,
+  findGroupByQuery,
+  findChannelByQuery,
   getTopUsers,
   getTopLimitUsers,
   getTopCoinUsers,
@@ -4486,6 +4493,119 @@ if (bot) {
     };
   }
 
+  async function renderLeaderboardChannelPage(ctx, requestedPage = 1) {
+    const perPage = 10;
+    // Also discover any active channels previously saved in dadu_games / quizzes / giveaways
+    const knownMap = new Map();
+    for (const c of getAllChannels()) {
+      knownMap.set(String(c.id), c);
+    }
+    try {
+      const daduChs = db.prepare("SELECT DISTINCT chat_id, chat_username, chat_title FROM dadu_games WHERE chat_type = 'channel' AND chat_id != ''").all();
+      for (const r of daduChs) {
+        const cid = String(r.chat_id);
+        if (!knownMap.has(cid) && !isChatRemoved(cid)) {
+          const uname = String(r.chat_username || '').replace(/^@+/, '');
+          const saved = upsertChannel(cid, r.chat_title || 'Channel Telegram', uname, uname ? `https://t.me/${uname}` : '', 0);
+          if (saved) knownMap.set(cid, saved);
+        }
+      }
+      const quizChs = db.prepare("SELECT DISTINCT target_chat_id, target_username, target_title FROM quizzes WHERE target_type = 'channel' AND target_chat_id != ''").all();
+      for (const r of quizChs) {
+        const cid = String(r.target_chat_id);
+        if (!knownMap.has(cid) && !isChatRemoved(cid)) {
+          const uname = String(r.target_username || '').replace(/^@+/, '');
+          const saved = upsertChannel(cid, r.target_title || 'Channel Telegram', uname, uname ? `https://t.me/${uname}` : '', 0);
+          if (saved) knownMap.set(cid, saved);
+        }
+      }
+    } catch (_) {}
+
+    const allChannels = getAllChannels().sort((a, b) => {
+      const mDiff = Number(b.member_count || 0) - Number(a.member_count || 0);
+      if (mDiff !== 0) return mDiff;
+      return Number(a.created_at || 0) - Number(b.created_at || 0);
+    });
+    if (allChannels.length === 0) return null;
+
+    const totalPages = Math.max(1, Math.ceil(allChannels.length / perPage));
+    const page = Math.max(1, Math.min(totalPages, Number(requestedPage) || 1));
+    const startIdx = (page - 1) * perPage;
+    const pageSlice = allChannels.slice(startIdx, startIdx + perPage);
+
+    const refreshedSlice = (await Promise.all(
+      pageSlice.map(async (c) => {
+        let link = c.link || '';
+        let name = c.name || 'Channel Telegram';
+        let username = c.username || '';
+        let memberCount = Number(c.member_count || 0);
+        try {
+          const chatInfo = await Promise.race([
+            ctx.telegram.getChat(c.id),
+            new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 1500))
+          ]);
+          if (chatInfo && chatInfo.title) name = chatInfo.title;
+          if (chatInfo && chatInfo.username) {
+            username = chatInfo.username;
+            link = `https://t.me/${chatInfo.username}`;
+          } else if (chatInfo && chatInfo.invite_link && !link) {
+            link = chatInfo.invite_link;
+          }
+          try {
+            memberCount = await Promise.race([
+              ctx.telegram.getChatMembersCount(c.id),
+              new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 1500))
+            ]);
+          } catch (_) {}
+          upsertChannel(c.id, name, username, link, memberCount);
+        } catch (err) {
+          const msg = String(err?.message || '').toLowerCase();
+          if (msg.includes('kicked') || msg.includes('chat not found') || msg.includes('forbidden')) {
+            deleteChannelRecord(c.id);
+            return null;
+          }
+        }
+        return { id: c.id, name, username, link, memberCount };
+      })
+    )).filter(Boolean);
+
+    const currentTotal = getAllChannels().length;
+    if (currentTotal === 0) return null;
+    const displayChannels = refreshedSlice.length > 0 ? refreshedSlice : pageSlice.map((c) => ({
+      id: c.id,
+      name: c.name || 'Channel Telegram',
+      username: c.username || '',
+      link: c.link || '',
+      memberCount: Number(c.member_count || 0)
+    }));
+    const finalTotalPages = Math.max(1, Math.ceil(currentTotal / perPage));
+    const finalPage = Math.max(1, Math.min(finalTotalPages, page));
+    const header =
+      `📢 <b>Channel List</b>\n\n` +
+      `Total: <b>${currentTotal.toLocaleString('id-ID')} Channels</b>\n` +
+      `Halaman: <b>${finalPage} dari ${finalTotalPages}</b>`;
+    const blocks = displayChannels.map((c, idx) => {
+      const rank = startIdx + idx + 1;
+      const safeTitle = escapeHtml(c.name || 'Channel Telegram');
+      const safeCount = Number(c.memberCount || 0).toLocaleString('id-ID');
+      const linkLine = c.link ? `🔗 ${escapeHtml(c.link)}` : (c.username ? `🔗 https://t.me/${escapeHtml(c.username)}` : `🔒 <i>Channel Privat</i>`);
+      return (
+        `<b>${rank}. ${safeTitle}</b>\n` +
+        `👥 ${safeCount} subscribers\n` +
+        `🆔 <code>${escapeHtml(c.id)}</code>\n` +
+        `${linkLine}`
+      );
+    });
+    return {
+      text: `${header}\n\n${blocks.join('\n\n')}`,
+      extra: {
+        parse_mode: 'HTML',
+        link_preview_options: { is_disabled: true },
+        ...buildLeaderboardPaginationKeyboard('lb_ch', finalPage, finalTotalPages)
+      }
+    };
+  }
+
   bot.action(/^lb_user:(\d+)$/, async (ctx) => {
     if (!isOwner(ctx)) {
       return ctx.answerCbQuery('Khusus owner!', { show_alert: true });
@@ -4524,6 +4644,21 @@ if (bot) {
     const rendered = await renderLeaderboardGroupPage(ctx, page);
     if (!rendered) {
       return ctx.answerCbQuery('Belum ada data grup.', { show_alert: true });
+    }
+    await ctx.answerCbQuery().catch(() => {});
+    try {
+      await ctx.editMessageText(rendered.text, rendered.extra);
+    } catch (_) {}
+  });
+
+  bot.action(/^lb_ch:(\d+)$/, async (ctx) => {
+    if (!isOwner(ctx)) {
+      return ctx.answerCbQuery('Khusus owner!', { show_alert: true });
+    }
+    const page = parseInt(ctx.match[1], 10) || 1;
+    const rendered = await renderLeaderboardChannelPage(ctx, page);
+    if (!rendered) {
+      return ctx.answerCbQuery('Belum ada data channel.', { show_alert: true });
     }
     await ctx.answerCbQuery().catch(() => {});
     try {
@@ -5015,7 +5150,16 @@ if (bot) {
         invalidateGroupCaches(chat.id);
       }
 
-      if (!newStatus || newStatus === 'left' || newStatus === 'kicked') return;
+      if (!newStatus || newStatus === 'left' || newStatus === 'kicked') {
+        if (isChannel) {
+          deleteChannelRecord(chat.id);
+          scheduleRemoteSync();
+        } else if (isGroupOrSupergroup) {
+          deleteGroupRecord(chat.id);
+          scheduleRemoteSync();
+        }
+        return;
+      }
 
       const resolveChatInviteLink = async (existingDbLink = '') => {
         if (chat.username) {
@@ -5046,6 +5190,7 @@ if (bot) {
 
       let existingLink = '';
       if (isGroupOrSupergroup) {
+        clearRemovedChat(chat.id);
         const existingGroup = getGroup(chat.id, chat.title || 'Grup Telegram');
         existingLink = (existingGroup && existingGroup.link) || '';
       }
@@ -5058,6 +5203,9 @@ if (bot) {
         if (resolvedLink) {
           updateGroupField(chat.id, 'link', resolvedLink);
         }
+      } else if (isChannel) {
+        upsertChannel(chat.id, chat.title || 'Channel Telegram', chat.username || '', resolvedLink || '', memberCount);
+        scheduleRemoteSync();
       }
 
       const isFreshJoin = !oldStatus || oldStatus === 'left' || oldStatus === 'kicked';
@@ -6580,8 +6728,8 @@ if (bot) {
         'mygiveaway', 'cancel', 'manualinfowin', 'catatan', 'menurandom',
         'event', 'eventon', 'eventoff', 'eventbc', 'eventend', 'deleteevent', 'resetevent', 'invite', 'undang', 'ref',
         'laporan', 'saran', 'reqfitur', 'pengaduan', 'resetpengaduan', 'buatdaget', 'buatdagetch', 'resetdaget', 'bandaget', 'unbandaget',
-        'leaderboarduser', 'leaderboardgc', 'leaderboardgrup', 'leaderboardinvite',
-        'leaderboardlimit', 'leaderboardcoin'
+        'leaderboarduser', 'leaderboardgc', 'leaderboardgrup', 'leaderboardch', 'leaderboardinvite',
+        'leaderboardlimit', 'leaderboardcoin', 'outgc', 'outch'
       ]);
       let text = rawText;
       if (rawText.startsWith('/')) {
@@ -7596,8 +7744,8 @@ if (bot) {
       if ([
         'broadcastbot', 'broadcastgrup',
         'event', 'eventon', 'eventoff', 'eventbc', 'eventend', 'deleteevent', 'resetevent',
-        'leaderboarduser', 'leaderboardgc', 'leaderboardgrup', 'leaderboardinvite',
-        'leaderboardlimit', 'leaderboardcoin', 'pengaduan', 'resetpengaduan', 'resetdaget', 'bandaget', 'unbandaget', 'pribadibot', 'publicbot', 'delete', 'del'
+        'leaderboarduser', 'leaderboardgc', 'leaderboardgrup', 'leaderboardch', 'leaderboardinvite',
+        'leaderboardlimit', 'leaderboardcoin', 'outgc', 'outch', 'pengaduan', 'resetpengaduan', 'resetdaget', 'bandaget', 'unbandaget', 'pribadibot', 'publicbot', 'delete', 'del'
       ].includes(cmd)) {
         if (!isOwner(ctx)) {
           return ctx.reply('Kamu bukan owner!');
@@ -7934,6 +8082,123 @@ if (bot) {
           const rendered = await renderLeaderboardGroupPage(ctx, 1);
           if (!rendered) return ctx.reply('Belum ada data grup.');
           return ctx.reply(rendered.text, rendered.extra);
+        }
+
+        if (cmd === 'leaderboardch') {
+          const rendered = await renderLeaderboardChannelPage(ctx, 1);
+          if (!rendered) return ctx.reply('Belum ada data channel.');
+          return ctx.reply(rendered.text, rendered.extra);
+        }
+
+        if (cmd === 'outgc') {
+          if (!argsText) {
+            return ctx.reply(
+              'Format: .outgc <link grup / nama grup / ID>\nContoh:\n• .outgc https://t.me/namagrup\n• .outgc Nama Grup\n• .outgc -1001234567890'
+            );
+          }
+          let targetGroup = findGroupByQuery(argsText);
+          let targetId = targetGroup ? String(targetGroup.id) : '';
+          let targetName = targetGroup ? (targetGroup.name || targetId) : argsText;
+
+          if (!targetId) {
+            const cleanSlug = argsText
+              .replace(/^https?:\/\/(?:www\.)?(?:t\.me|telegram\.me)\//i, '')
+              .split(/[?#]/)[0]
+              .trim()
+              .replace(/\/+$/, '');
+            const lookup = /^-?\d+$/.test(argsText.trim())
+              ? Number(argsText.trim())
+              : (cleanSlug && !cleanSlug.startsWith('+') && !/\s/.test(cleanSlug) ? `@${cleanSlug.replace(/^@+/, '')}` : null);
+            if (lookup !== null) {
+              try {
+                const info = await ctx.telegram.getChat(lookup);
+                if (info && (info.type === 'group' || info.type === 'supergroup')) {
+                  targetId = String(info.id);
+                  targetName = info.title || targetId;
+                }
+              } catch (_) {}
+            }
+          }
+
+          if (!targetId) {
+            return ctx.reply(`❌ Grup "${argsText}" tidak ditemukan di leaderboard maupun Telegram. Coba kirim nama persis, @username, atau ID grup (-100...).`);
+          }
+
+          let leftNote = 'Berhasil keluar dari grup.';
+          try {
+            await ctx.telegram.leaveChat(targetId);
+          } catch (err) {
+            leftNote = `Bot sudah tidak ada di grup / gagal leaveChat (${String(err?.message || 'unknown').slice(0, 80)}).`;
+          }
+          deleteGroupRecord(targetId);
+          invalidateGroupCaches(targetId);
+          if (isRemoteStoreConfigured()) {
+            await flushDbToRemote().catch(() => {});
+          } else {
+            scheduleRemoteSync();
+          }
+          return ctx.reply(
+            `✅ PROSES OUT GRUP SELESAI\n\n` +
+            `• Grup: ${targetName}\n` +
+            `• ID: ${targetId}\n` +
+            `• Status: ${leftNote}\n` +
+            `• Leaderboard: Sudah dihapus dari daftar grup.`
+          );
+        }
+
+        if (cmd === 'outch') {
+          if (!argsText) {
+            return ctx.reply(
+              'Format: .outch <link channel / nama channel / ID>\nContoh:\n• .outch https://t.me/namachannel\n• .outch Nama Channel\n• .outch -1001234567890'
+            );
+          }
+          let targetCh = findChannelByQuery(argsText);
+          let targetId = targetCh ? String(targetCh.id) : '';
+          let targetName = targetCh ? (targetCh.name || targetId) : argsText;
+
+          if (!targetId) {
+            const cleanSlug = argsText
+              .replace(/^https?:\/\/(?:www\.)?(?:t\.me|telegram\.me)\//i, '')
+              .split(/[?#]/)[0]
+              .trim()
+              .replace(/\/+$/, '');
+            const lookup = /^-?\d+$/.test(argsText.trim())
+              ? Number(argsText.trim())
+              : (cleanSlug && !cleanSlug.startsWith('+') && !/\s/.test(cleanSlug) ? `@${cleanSlug.replace(/^@+/, '')}` : null);
+            if (lookup !== null) {
+              try {
+                const info = await ctx.telegram.getChat(lookup);
+                if (info && info.type === 'channel') {
+                  targetId = String(info.id);
+                  targetName = info.title || targetId;
+                }
+              } catch (_) {}
+            }
+          }
+
+          if (!targetId) {
+            return ctx.reply(`❌ Channel "${argsText}" tidak ditemukan di leaderboard maupun Telegram. Coba kirim nama persis, @username, atau ID channel (-100...).`);
+          }
+
+          let leftNote = 'Berhasil keluar dari channel.';
+          try {
+            await ctx.telegram.leaveChat(targetId);
+          } catch (err) {
+            leftNote = `Bot sudah tidak ada di channel / gagal leaveChat (${String(err?.message || 'unknown').slice(0, 80)}).`;
+          }
+          deleteChannelRecord(targetId);
+          if (isRemoteStoreConfigured()) {
+            await flushDbToRemote().catch(() => {});
+          } else {
+            scheduleRemoteSync();
+          }
+          return ctx.reply(
+            `✅ PROSES OUT CHANNEL SELESAI\n\n` +
+            `• Channel: ${targetName}\n` +
+            `• ID: ${targetId}\n` +
+            `• Status: ${leftNote}\n` +
+            `• Leaderboard: Sudah dihapus dari daftar channel.`
+          );
         }
       }
 

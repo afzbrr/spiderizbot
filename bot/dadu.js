@@ -24,7 +24,8 @@ const {
   claimDaduRegistrationCloseAtomically,
   claimDaduRoundTimeoutAtomically,
   getUser,
-  addCoin
+  addCoin,
+  upsertChannel
 } = require('./db');
 
 const DADU_ROUND_DURATION_MS = 60 * 1000;
@@ -739,6 +740,18 @@ async function validateDaduTarget(ctx, rawInput) {
       keepDraft: false,
       message: 'Gue belum jadi admin di sana. Jadiin admin dulu ya, terus ketik .dadu lagi.'
     };
+  }
+
+  if (chat.type === 'channel') {
+    try {
+      upsertChannel(
+        chat.id,
+        chat.title || 'Channel Telegram',
+        chat.username || '',
+        chat.username ? `https://t.me/${chat.username}` : '',
+        null
+      );
+    } catch (_) {}
   }
 
   return { ok: true, chat };
