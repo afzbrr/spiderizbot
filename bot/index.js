@@ -2602,7 +2602,7 @@ app.all('/api/cron/dadu', async (req, res) => {
       }
       const result = await runDaduCronTick(bot.telegram, gameId, {
         budgetMs: 35000,
-        intervalMs: 10000
+        intervalMs: 4000
       });
       if (result && result.continueChain) {
         await triggerDaduCronNextHop(gameId, result.mode || mode).catch(() => {});
@@ -2719,7 +2719,7 @@ async function handleTelegramWebhook(req, res) {
           const ok = await triggerDaduCronNextHop(item.gameId, item.mode || 'tick').catch(() => false);
           if (!ok) {
             const fallbackTask = async () => {
-              const r = await runDaduCronTick(bot.telegram, item.gameId, { budgetMs: 35000, intervalMs: 10000 });
+              const r = await runDaduCronTick(bot.telegram, item.gameId, { budgetMs: 35000, intervalMs: 4000 });
               if (r && r.continueChain) await triggerDaduCronNextHop(item.gameId, r.mode || 'tick').catch(() => {});
               else if (r && r.started && r.nextDelaySec) await triggerDaduCronNextHop(item.gameId, 'round').catch(() => {});
             };
@@ -3441,6 +3441,9 @@ if (bot) {
       ctx.replyWithDocument = wrapReplyMethod(ctx.replyWithDocument.bind(ctx));
       ctx.replyWithMediaGroup = wrapReplyMethod(ctx.replyWithMediaGroup.bind(ctx));
 
+      if (ctx.message && ctx.message.is_automatic_forward) {
+        captureDaduDiscussionForward(ctx.message);
+      }
       if (ctx.from) {
         const senderChat = ctx.message && ctx.message.sender_chat;
         const isChannelOrAnonSender = Boolean(

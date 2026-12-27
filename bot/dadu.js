@@ -28,8 +28,8 @@ const {
 } = require('./db');
 
 const DADU_ROUND_DURATION_MS = 60 * 1000;
-const DADU_CLOCK_TICK_MS = 10 * 1000;
-const DADU_MIN_EDIT_GAP_MS = 4 * 1000;
+const DADU_CLOCK_TICK_MS = 4 * 1000;
+const DADU_MIN_EDIT_GAP_MS = 3 * 1000;
 const daduRegTimers = new Map();
 const daduRegIntervals = new Map();
 const daduRoundTimers = new Map();
@@ -65,11 +65,12 @@ function displayPlayer(p) {
 
 function formatRemainingTime(ms) {
   const totalSec = Math.max(0, Math.ceil(Number(ms || 0) / 1000));
-  const min = Math.floor(totalSec / 60);
+  const hrs = Math.floor(totalSec / 3600);
+  const min = Math.floor((totalSec % 3600) / 60);
   const sec = totalSec % 60;
-  if (min > 0 && sec > 0) return `${min} menit ${sec} detik`;
-  if (min > 0) return `${min} menit`;
-  return `${sec} detik`;
+  const pad = (n) => String(n).padStart(2, '0');
+  if (hrs > 0) return `${pad(hrs)}:${pad(min)}:${pad(sec)}`;
+  return `${pad(min)}:${pad(sec)}`;
 }
 
 function formatWibClock(ts = Date.now()) {
@@ -220,11 +221,11 @@ function buildRegistrationText(game, closed = false) {
   const listText = list.length > 0
     ? list.map((p, i) => `${i + 1}. ${displayPlayer(p)}`).join('\n')
     : '(Belum ada peserta)';
-  const nowClock = formatWibClock(Date.now());
   const endClock = formatWibClock(Number(game.reg_ends_at || Date.now()));
+  const remainMs = Number(game.reg_ends_at || 0) - Date.now();
   const timeLines = closed
-    ? `🕐 Waktu WIB: ${nowClock}\n🔒 Pendaftaran DITUTUP!`
-    : `🕐 Waktu WIB: ${nowClock}\n⏰ Selesai: ${endClock}\n⏳ Sisa waktu pendaftaran: ${formatRemainingTime(Number(game.reg_ends_at) - Date.now())}`;
+    ? `🔒 Pendaftaran DITUTUP! (${formatWibClock(Date.now())})`
+    : `⏳ Sisa waktu pendaftaran: ${formatRemainingTime(remainMs)}\n⏰ Berakhir pukul: ${endClock}`;
 
   return (
     `🎲 GAME DADU DIBUKA!\n\n` +
@@ -485,9 +486,14 @@ async function finalizeRoundTimeout(telegram, gameId) {
     `${label} gagal mengeluarkan angka ${claimed.target_number} dalam 60 detik.\n` +
     `Lanjut ronde berikutnya atau selesai?`;
 
-  try {
-    await sendToGameChat(telegram, claimed, msg, buildRoundEndKeyboard(claimed.id));
-  } catch (_) {}
+  await sendReplyWithFallback(
+    telegram,
+    claimed.chat_id,
+    msg,
+    claimed.announce_message_id || 0,
+    buildRoundEndKeyboard(claimed.id),
+    telegram?.token || ''
+  );
 
   if (isRemoteStoreConfigured()) {
     await flushDbToRemote().catch(() => {});
@@ -602,23 +608,73 @@ async function runDaduCronTick(telegram, gameId, options = {}) {
   return { ok: true, done: true };
 }
 
+function extractAutoForwardOrigin(message) {
+  if (!message) return null;
+  let origChatId = null;
+  let origMsgId = null;
+
+  if (message.forward_origin && message.forward_origin.type === 'channel' && message.forward_origin.chat) {
+    origChatId = message.forward_origin.chat.id;
+    origMsgId = message.forward_origin.message_id || null;
+  }
+  if (!origChatId && message.forward_from_chat) {
+    origChatId = message.forward_from_chat.id;
+    origMsgId = message.forward_from_message_id || origMsgId;
+  }
+  if (!origChatId) return null;
+  return {
+    origChatId: String(origChatId),
+    origMsgId: origMsgId ? Number(origMsgId) : 0
+  };
+}
+
 function captureDaduDiscussionForward(message) {
   try {
     if (!message || !message.is_automatic_forward) return;
-    const origChatId = message.forward_from_chat && message.forward_from_chat.id;
-    const origMsgId = message.forward_from_message_id;
-    if (!origChatId || !origMsgId) return;
+    const origin = extractAutoForwardOrigin(message);
+    if (!origin) return;
     const discChatId = message.chat && message.chat.id;
     const discMsgId = message.message_id;
-    if (!discChatId || !discMsgId) return;
+    if (!discChatId) return;
 
-    const info = db.prepare(
-      'UPDATE dadu_games SET discussion_chat_id = ?, discussion_msg_id = ?, updated_at = ? WHERE chat_id = ? AND announce_message_id = ?'
-    ).run(String(discChatId), Number(discMsgId), Date.now(), String(origChatId), Number(origMsgId));
-    if (info.changes > 0) {
+    let changed = 0;
+    if (origin.origMsgId > 0) {
+      const info = db.prepare(
+        'UPDATE dadu_games SET discussion_chat_id = ?, discussion_msg_id = ?, updated_at = ? WHERE chat_id = ? AND announce_message_id = ?'
+      ).run(String(discChatId), Number(discMsgId || 0), Date.now(), origin.origChatId, origin.origMsgId);
+      changed += info.changes;
+    }
+    if (changed === 0) {
+      const fallbackInfo = db.prepare(
+        "UPDATE dadu_games SET discussion_chat_id = ?, updated_at = ? WHERE chat_id = ? AND status IN ('registering', 'picking', 'playing', 'round_end') AND (discussion_chat_id = '' OR discussion_chat_id IS NULL)"
+      ).run(String(discChatId), Date.now(), origin.origChatId);
+      changed += fallbackInfo.changes;
+    }
+    if (changed > 0) {
       scheduleRemoteSync();
     }
   } catch (_) {}
+}
+
+async function sendReplyWithFallback(telegram, chatId, text, replyMsgId, extra = {}, token = '') {
+  const withReply = replyMsgId
+    ? {
+        ...extra,
+        reply_parameters: { message_id: Number(replyMsgId), allow_sending_without_reply: true }
+      }
+    : { ...extra };
+
+  try {
+    return await telegram.sendMessage(chatId, text, withReply);
+  } catch (err) {
+    console.error(`[${formatWib()}] dadu sendMessage retry (no reply_parameters):`, sanitizeErr(err, token));
+    try {
+      return await telegram.sendMessage(chatId, text, extra);
+    } catch (err2) {
+      console.error(`[${formatWib()}] dadu sendMessage failed:`, sanitizeErr(err2, token));
+      return null;
+    }
+  }
 }
 
 async function validateDaduTarget(ctx, rawInput) {
@@ -909,11 +965,71 @@ async function handleDaduJoinCallback(ctx, gameId) {
   }
 }
 
+function resolvePlayingDaduGameForDice(msg, chatId, fromUserId) {
+  // 1. Direct match by chat_id or saved discussion_chat_id
+  let game = getPlayingDaduGameForChat(chatId);
+  if (game) return game;
+
+  // 2. Match via reply_to_message automatic forward (channel comment thread!)
+  const replyMsg = msg && msg.reply_to_message;
+  if (replyMsg) {
+    captureDaduDiscussionForward(replyMsg);
+    game = getPlayingDaduGameForChat(chatId);
+    if (game) return game;
+
+    const origin = extractAutoForwardOrigin(replyMsg);
+    if (origin) {
+      const row = db.prepare(
+        "SELECT * FROM dadu_games WHERE chat_id = ? AND status = 'playing' ORDER BY id DESC LIMIT 1"
+      ).get(origin.origChatId);
+      if (row) {
+        return updateDaduGame(row.id, {
+          discussion_chat_id: String(chatId),
+          discussion_msg_id: Number(replyMsg.message_id || row.discussion_msg_id || 0)
+        });
+      }
+    }
+
+    if (replyMsg.sender_chat && replyMsg.sender_chat.id) {
+      const row = db.prepare(
+        "SELECT * FROM dadu_games WHERE chat_id = ? AND status = 'playing' ORDER BY id DESC LIMIT 1"
+      ).get(String(replyMsg.sender_chat.id));
+      if (row) {
+        return updateDaduGame(row.id, { discussion_chat_id: String(chatId) });
+      }
+    }
+  }
+
+  // 3. Match by discussion thread id if recorded
+  if (msg && msg.message_thread_id) {
+    const row = db.prepare(
+      "SELECT * FROM dadu_games WHERE discussion_msg_id = ? AND status = 'playing' ORDER BY id DESC LIMIT 1"
+    ).get(Number(msg.message_thread_id));
+    if (row) {
+      return updateDaduGame(row.id, { discussion_chat_id: String(chatId) });
+    }
+  }
+
+  // 4. Last-resort for channel comments when discussion_chat_id wasn't linked yet:
+  //    only match if it's a comment/reply inside a supergroup from the active selected player
+  if (msg && (msg.reply_to_message || msg.message_thread_id) && msg.chat && msg.chat.type === 'supergroup') {
+    const row = db.prepare(
+      "SELECT * FROM dadu_games WHERE chat_type = 'channel' AND status = 'playing' AND current_player_id = ? AND (discussion_chat_id = '' OR discussion_chat_id IS NULL) ORDER BY id DESC LIMIT 1"
+    ).get(String(fromUserId));
+    if (row) {
+      return updateDaduGame(row.id, { discussion_chat_id: String(chatId) });
+    }
+  }
+
+  return null;
+}
+
 async function handleDaduDiceMessage(ctx) {
   const token = (ctx?.telegram?.token || process.env.TELEGRAM_BOT_TOKEN || '').trim();
   try {
     const msg = ctx.message;
     if (!msg || !msg.dice || msg.dice.emoji !== '🎲') return;
+    if (!ctx.from || !ctx.from.id) return;
 
     // Ignore forwarded dice!
     const isForwarded = Boolean(
@@ -928,11 +1044,11 @@ async function handleDaduDiceMessage(ctx) {
     const chatId = msg.chat && String(msg.chat.id);
     if (!chatId) return;
 
-    const game = getPlayingDaduGameForChat(chatId);
+    const game = resolvePlayingDaduGameForDice(msg, chatId, ctx.from.id);
     if (!game) return;
 
-    // Ignore if round expired
-    if (Date.now() > Number(game.round_ends_at || 0)) {
+    // Grace buffer of 3s so dice sent right before deadline isn't silently dropped
+    if (Number(game.round_ends_at || 0) > 0 && Date.now() > Number(game.round_ends_at) + 3000) {
       await finalizeRoundTimeout(ctx.telegram, game.id).catch(() => {});
       return;
     }
@@ -946,71 +1062,109 @@ async function handleDaduDiceMessage(ctx) {
       first_name: ctx.from.first_name || game.current_player_name,
       username: ctx.from.username || game.current_player_username
     });
-    const replyOpts = {
-      reply_parameters: { message_id: msg.message_id, allow_sending_without_reply: true }
-    };
+    const isChannelGame = game.chat_type === 'channel';
+
+    console.log(`[${formatWib()}] [DADU] game=${game.id} chat=${chatId} from=${ctx.from.id} dice=${value} target=${target} left=${game.attempts_left}`);
 
     if (value === target) {
+      const claimWin = db.prepare(
+        "UPDATE dadu_games SET status = 'round_end', round_ends_at = 0, updated_at = ? WHERE id = ? AND status = 'playing'"
+      ).run(Date.now(), Number(game.id));
+      if (claimWin.changes !== 1) return;
+
       clearGameTimers(game.id);
-      updateDaduGame(game.id, { status: 'round_end', round_ends_at: 0 });
       getUser(ctx.from.id, ctx.from);
       const reward = addCoin(ctx.from.id, 50);
 
-      await ctx.telegram.sendMessage(
-        chatId,
+      const winText =
         `🎉 MENANG!\n\n` +
         `Keluar ${value}! ${playerLabel} berhasil dapetin angka ${target} 🎲\n` +
         `Bonus: +50 coin (Total: ${reward.coin} coin)\n\n` +
-        `Lanjut ronde berikutnya atau selesai?`,
-        {
-          ...replyOpts,
-          ...buildRoundEndKeyboard(game.id)
-        }
-      ).catch(() => {});
+        `Lanjut ronde berikutnya atau selesai?`;
 
+      const targetChatId = isChannelGame ? game.chat_id : chatId;
+      const targetReplyId = isChannelGame ? (game.announce_message_id || 0) : msg.message_id;
+
+      const tasks = [
+        sendReplyWithFallback(
+          ctx.telegram,
+          targetChatId,
+          winText,
+          targetReplyId,
+          buildRoundEndKeyboard(game.id),
+          token
+        )
+      ];
       if (isRemoteStoreConfigured()) {
-        await flushDbToRemote().catch(() => {});
+        tasks.push(flushDbToRemote().catch(() => {}));
       } else {
         scheduleRemoteSync();
       }
+      await Promise.all(tasks);
       return;
     }
 
-    const remaining = Math.max(0, Number(game.attempts_left || 1) - 1);
+    // Atomic decrement so rapid consecutive dice throws always count accurately toward 3x limit
+    const dec = db.prepare(
+      "UPDATE dadu_games SET attempts_left = MAX(0, attempts_left - 1), updated_at = ? WHERE id = ? AND status = 'playing'"
+    ).run(Date.now(), Number(game.id));
+    if (dec.changes !== 1) return;
+
+    const afterRoll = getDaduGameById(game.id);
+    const remaining = Math.max(0, Number(afterRoll?.attempts_left ?? 0));
+
     if (remaining > 0) {
-      updateDaduGame(game.id, { attempts_left: remaining });
-      await ctx.telegram.sendMessage(
-        chatId,
-        `Keluar ${value}, belum dapet. Sisa ${remaining}x lagi`,
-        replyOpts
-      ).catch(() => {});
+      const tasks = [
+        sendReplyWithFallback(
+          ctx.telegram,
+          chatId,
+          `Keluar ${value}, belum dapet. Sisa ${remaining}x lagi`,
+          msg.message_id,
+          {},
+          token
+        )
+      ];
       if (isRemoteStoreConfigured()) {
-        await flushDbToRemote().catch(() => {});
+        tasks.push(flushDbToRemote().catch(() => {}));
       } else {
         scheduleRemoteSync();
       }
+      await Promise.all(tasks);
       return;
     }
 
-    // All 3 rolls failed!
+    // All 3 rolls failed! Atomically close round and send GAGAL directly in the channel/group.
+    const claimFail = db.prepare(
+      "UPDATE dadu_games SET status = 'round_end', attempts_left = 0, round_ends_at = 0, updated_at = ? WHERE id = ? AND status = 'playing'"
+    ).run(Date.now(), Number(game.id));
+    if (claimFail.changes !== 1) return;
+
     clearGameTimers(game.id);
-    updateDaduGame(game.id, { status: 'round_end', attempts_left: 0, round_ends_at: 0 });
-    await ctx.telegram.sendMessage(
-      chatId,
+    const failText =
       `😢 GAGAL!\n\n` +
       `Keluar ${value}, kesempatan 3x lemparan ${playerLabel} sudah habis (target: ${target} 🎲).\n\n` +
-      `Lanjut ronde berikutnya atau selesai?`,
-      {
-        ...replyOpts,
-        ...buildRoundEndKeyboard(game.id)
-      }
-    ).catch(() => {});
+      `Lanjut ronde berikutnya atau selesai?`;
+
+    const failTargetChatId = isChannelGame ? game.chat_id : chatId;
+    const failTargetReplyId = isChannelGame ? (game.announce_message_id || 0) : msg.message_id;
+
+    const failTasks = [
+      sendReplyWithFallback(
+        ctx.telegram,
+        failTargetChatId,
+        failText,
+        failTargetReplyId,
+        buildRoundEndKeyboard(game.id),
+        token
+      )
+    ];
 
     if (isRemoteStoreConfigured()) {
-      await flushDbToRemote().catch(() => {});
+      failTasks.push(flushDbToRemote().catch(() => {}));
     } else {
       scheduleRemoteSync();
     }
+    await Promise.all(failTasks);
   } catch (err) {
     console.error(`[${formatWib()}] dadu dice handler error:`, sanitizeErr(err, token));
   }
@@ -1060,11 +1214,14 @@ async function handleDaduEndCallback(ctx, gameId) {
       ? `\n\n🏆 Coin Peserta:\n` + board.map((b, i) => `${i + 1}. ${b.label} — ${b.coins} coin`).join('\n')
       : '';
 
-    await sendToGameChat(
+    await sendReplyWithFallback(
       ctx.telegram,
-      game,
-      `🏁 GAME DADU SELESAI!\nMakasih udah pada main 🎉${boardText}\n\nCek coin kamu kapan saja dengan .me`
-    ).catch(() => {});
+      game.chat_id,
+      `🏁 GAME DADU SELESAI!\nMakasih udah pada main 🎉${boardText}\n\nCek coin kamu kapan saja dengan .me`,
+      0,
+      {},
+      ctx?.telegram?.token || ''
+    );
 
     if (isRemoteStoreConfigured()) {
       await flushDbToRemote().catch(() => {});
