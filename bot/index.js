@@ -384,8 +384,15 @@ const {
   handleDaduDiceMessage,
   handleDaduAgainCallback,
   handleDaduEndCallback,
-  checkAndFinalizeExpiredDaduGames
+  checkAndFinalizeExpiredDaduGames,
+  setDaduWebhookUrlResolver,
+  verifyDaduTickSig,
+  runDaduCronTick,
+  triggerDaduCronNextHop,
+  consumePendingDaduStarts
 } = require('./dadu');
+
+setDaduWebhookUrlResolver(() => (typeof liveWebhookUrl === 'string' && liveWebhookUrl) || getSetting('vercel_webhook_url', '') || (typeof resolveTargetWebhookUrl === 'function' ? resolveTargetWebhookUrl() : ''));
 
 const {
   ALL_PLAYABLE_GAMES,
@@ -2573,6 +2580,58 @@ app.all('/api/cron/giveaways', async (_req, res) => {
   }
 });
 
+app.all('/api/cron/dadu', async (req, res) => {
+  try {
+    if (!bot) {
+      return res.status(503).json({ ok: false, error: 'BOT_TOKEN belum dikonfigurasi' });
+    }
+    const gameId = Number(req.query.id || req.body?.id || req.body?.gameId || 0);
+    const sig = String(req.query.sig || req.body?.sig || '');
+    const mode = String(req.query.mode || req.body?.mode || 'tick');
+    const isAsync = String(req.query.async || '') === '1';
+
+    if (!gameId || !verifyDaduTickSig(gameId, sig)) {
+      return res.status(403).json({ ok: false, error: 'invalid_signature' });
+    }
+
+    const executeTick = async () => {
+      if (isRemoteStoreConfigured()) {
+        await hydrateDbFromRemote(true).catch(() => {});
+      } else {
+        await ensureRemoteReady();
+      }
+      const result = await runDaduCronTick(bot.telegram, gameId, {
+        budgetMs: 35000,
+        intervalMs: 10000
+      });
+      if (result && result.continueChain) {
+        await triggerDaduCronNextHop(gameId, result.mode || mode).catch(() => {});
+      } else if (result && result.started && result.nextDelaySec) {
+        await triggerDaduCronNextHop(gameId, 'round').catch(() => {});
+      }
+      return result;
+    };
+
+    const hasWaitUntil = IS_VERCEL &&
+      typeof vercelWaitUntil === 'function' &&
+      typeof vercelGetContext === 'function' &&
+      typeof vercelGetContext()?.waitUntil === 'function';
+
+    if (isAsync && hasWaitUntil) {
+      vercelWaitUntil(executeTick().catch((err) => {
+        console.error(`[${formatWib()}] /api/cron/dadu async error:`, err && err.message ? err.message : err);
+      }));
+      return res.status(200).json({ ok: true, queued: true, gameId, mode });
+    }
+
+    const result = await executeTick();
+    return res.status(200).json({ ok: true, ...result, wibTime: formatWib() });
+  } catch (err) {
+    console.error(`[${formatWib()}] /api/cron/dadu error:`, err && err.message ? err.message : err);
+    return res.status(500).json({ ok: false, error: err && err.message ? err.message : 'error' });
+  }
+});
+
 async function handleTelegramWebhook(req, res) {
   try {
     if (!bot) {
@@ -2653,6 +2712,22 @@ async function handleTelegramWebhook(req, res) {
           flushDbToRemote().catch(() => {}),
           new Promise((resolve) => setTimeout(resolve, 3500))
         ]);
+      }
+      if (IS_VERCEL) {
+        const startedDadu = consumePendingDaduStarts();
+        for (const item of startedDadu) {
+          const ok = await triggerDaduCronNextHop(item.gameId, item.mode || 'tick').catch(() => false);
+          if (!ok) {
+            const fallbackTask = async () => {
+              const r = await runDaduCronTick(bot.telegram, item.gameId, { budgetMs: 35000, intervalMs: 10000 });
+              if (r && r.continueChain) await triggerDaduCronNextHop(item.gameId, r.mode || 'tick').catch(() => {});
+              else if (r && r.started && r.nextDelaySec) await triggerDaduCronNextHop(item.gameId, 'round').catch(() => {});
+            };
+            if (typeof vercelWaitUntil === 'function' && typeof vercelGetContext === 'function' && typeof vercelGetContext()?.waitUntil === 'function') {
+              vercelWaitUntil(fallbackTask().catch(() => {}));
+            }
+          }
+        }
       }
     })().catch((err) => {
       console.error(`[${formatWib()}] Async webhook task error:`, err && err.message ? err.message : err);
