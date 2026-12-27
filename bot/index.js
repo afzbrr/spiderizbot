@@ -375,6 +375,19 @@ const {
 } = require('./lyrics');
 
 const {
+  captureDaduDiscussionForward,
+  handleDaduCommand,
+  handleDaduCancelCommand,
+  handleDaduDraftInput,
+  handleDaduDurationCallback,
+  handleDaduJoinCallback,
+  handleDaduDiceMessage,
+  handleDaduAgainCallback,
+  handleDaduEndCallback,
+  checkAndFinalizeExpiredDaduGames
+} = require('./dadu');
+
+const {
   ALL_PLAYABLE_GAMES,
   getActiveGame,
   startGameSession,
@@ -3925,6 +3938,9 @@ if (bot) {
     if (payload.toLowerCase() === 'quiz') {
       return handleQuizCommand(ctx, botUsername);
     }
+    if (payload.toLowerCase() === 'dadu') {
+      return handleDaduCommand(ctx, botUsername);
+    }
     return ctx.reply(WELCOME_TEXT, { link_preview_options: { is_disabled: true } });
   });
 
@@ -5452,9 +5468,10 @@ if (bot) {
         clearGiveawayFinishMessageId(pinRow.id);
         scheduleRemoteSync();
       }
-      // Finalize expired 30-second quizzes (skip on local preview when external Vercel webhook handles live traffic)
+      // Finalize expired 30-second quizzes & dadu games (skip on local preview when external Vercel webhook handles live traffic)
       if (IS_VERCEL || !liveWebhookUrl) {
         await checkAndFinalizeExpiredQuizzes(bot).catch(() => {});
+        await checkAndFinalizeExpiredDaduGames(bot).catch(() => {});
       }
     } catch (err) {
       console.error(`[${formatWib()}] Giveaway loop error:`, err.message);
@@ -5628,6 +5645,11 @@ if (bot) {
   bot.action(/^te:([A-Za-z0-9_-]+):(\d+):([a-z0-9]+)$/, async (ctx) => handleTapEmojiCallback(ctx));
   bot.on('inline_query', async (ctx) => handleTapEmojiInlineQuery(ctx));
   bot.on('chosen_inline_result', async (ctx) => handleTapEmojiChosenInline(ctx));
+  bot.action(/^dadu_dur:(\d+)$/, async (ctx) => handleDaduDurationCallback(ctx, ctx.match[1]));
+  bot.action(/^dadu_join:(\d+)$/, async (ctx) => handleDaduJoinCallback(ctx, ctx.match[1]));
+  bot.action(/^dadu_again:(\d+)$/, async (ctx) => handleDaduAgainCallback(ctx, ctx.match[1]));
+  bot.action(/^dadu_end:(\d+)$/, async (ctx) => handleDaduEndCallback(ctx, ctx.match[1]));
+  bot.on('dice', async (ctx) => handleDaduDiceMessage(ctx));
 
 
 
@@ -6459,6 +6481,7 @@ if (bot) {
     try {
       const rawText = (ctx.message.text || '').trim();
       captureQuizDiscussionForward(ctx.message);
+      captureDaduDiscussionForward(ctx.message);
       if (!rawText) return;
 
       // Support /cmd@spideriz_bot and /cmd aliases for menu, sticker, giveaway, and main commands
@@ -6466,7 +6489,7 @@ if (bot) {
       const slashAllowedCmds = new Set([
         'menu', 'me', 'help', 'pasangantoday', 'jadian', 'couplegc', 'lagu', 'play', 'song', 'mp3',
         'menudownload', 'menustiker', 'menusticker', 'stiker', 'sticker', 's', 'brat', 'bratvid', 'ttp', 'attp',
-        'artimimpi', 'cekjin', 'menfess', 'mf', 'batal', 'quiz', 'tapemoji', 'menugamegcch', 'gamegcch', 'postquiz', 'ww',
+        'artimimpi', 'cekjin', 'menfess', 'mf', 'batal', 'quiz', 'tapemoji', 'dadu', 'menugamegcch', 'gamegcch', 'postquiz', 'ww',
         'translate', 'tr', 'kalkulator', 'calc', 'hitung', 'liriklagu', 'lirik',
         'qc', 'qc2', 'stikergc', 'stikerteks', 'stikerssip', 'stikercampuran',
         'stikerteksip', 'stikerteksip2', 'emojimix', 'toimage', 'toimg', 'wm',
@@ -6626,6 +6649,9 @@ if (bot) {
       if (startPayload.toLowerCase() === 'quiz') {
         return handleQuizCommand(ctx, botUsername);
       }
+      if (startPayload.toLowerCase() === 'dadu') {
+        return handleDaduCommand(ctx, botUsername);
+      }
       return ctx.reply(WELCOME_TEXT, { link_preview_options: { is_disabled: true } });
     }
 
@@ -6705,12 +6731,15 @@ if (bot) {
         freshUser = getUser(ctx.from.id, ctx.from);
       }
 
-      // Quiz builder commands (.quiz, /postquiz, /batal) & Tap Emoji (.tapemoji)
+      // Quiz builder commands (.quiz, /postquiz, /batal), Tap Emoji (.tapemoji), & Dadu (.dadu)
       if (cmd === 'quiz') {
         return handleQuizCommand(ctx, botUsername);
       }
       if (cmd === 'tapemoji') {
         return handleTapEmojiCommand(ctx, botUsername);
+      }
+      if (cmd === 'dadu') {
+        return handleDaduCommand(ctx, botUsername);
       }
       if (cmd === 'liriklagu' || cmd === 'lirik') {
         return handleLirikLaguCommand(ctx, args.join(' '));
@@ -6722,6 +6751,7 @@ if (bot) {
         return handleQuizPostCommand(ctx, bot);
       }
       if (cmd === 'batal' && !isGroupChat(ctx)) {
+        if (await handleDaduCancelCommand(ctx)) return;
         if (await handleQuizCancelCommand(ctx)) return;
       }
 
@@ -9353,6 +9383,7 @@ if (bot) {
 
     // 5. Non-command text in Private: Menfess Reply/Submit, then Anonymous Paired Chat
     if (!isGroupChat(ctx)) {
+      if (await handleDaduDraftInput(ctx, text)) return;
       if (await handleQuizDraftInput(ctx, text)) return;
       const mfHooks = {
         checkAndUseLimit: () => {

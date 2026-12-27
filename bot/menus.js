@@ -90,10 +90,12 @@ const MENU_GAME = `╭━━〔 🎮 MENU GAME 〕━━
 const MENU_GAME_GC_CH = `╭━━〔 🎯 MENU GAME GC CH 〕━━
 │ ▸ .quiz
 │ ▸ .tapemoji
+│ ▸ .dadu
 ╰━━━━━━━━━━━━━━━━━━━━━
 
 • .quiz — buat quiz sendiri untuk channel/grup
-• .tapemoji — rebutan tap emoji (ketik @spideriz_bot di channel/grup)`;
+• .tapemoji — rebutan tap emoji (ketik @spideriz_bot di channel/grup)
+• .dadu — main dadu di channel/grup (+50 coin tiap menang)`;
 
 const MENU_GRUP = `╭━━〔 👥 MENU GRUP 〕━━
 │ ▸ .afk

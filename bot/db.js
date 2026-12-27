@@ -341,6 +341,52 @@ function initDb() {
       last_streak INTEGER NOT NULL DEFAULT 0
     );
 
+    CREATE TABLE IF NOT EXISTS dadu_drafts (
+      user_id TEXT PRIMARY KEY,
+      step TEXT NOT NULL DEFAULT 'target',
+      target_chat_id TEXT DEFAULT '',
+      target_username TEXT DEFAULT '',
+      target_title TEXT DEFAULT '',
+      target_type TEXT DEFAULT '',
+      linked_chat_id TEXT DEFAULT '',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS dadu_games (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      creator_id TEXT NOT NULL,
+      chat_id TEXT NOT NULL,
+      chat_username TEXT DEFAULT '',
+      chat_title TEXT DEFAULT '',
+      chat_type TEXT DEFAULT 'supergroup',
+      discussion_chat_id TEXT DEFAULT '',
+      reg_message_id INTEGER DEFAULT 0,
+      announce_message_id INTEGER DEFAULT 0,
+      discussion_msg_id INTEGER DEFAULT 0,
+      participants_json TEXT DEFAULT '[]',
+      duration_min INTEGER DEFAULT 1,
+      reg_ends_at INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'registering',
+      current_player_id TEXT DEFAULT '',
+      current_player_name TEXT DEFAULT '',
+      current_player_username TEXT DEFAULT '',
+      target_number INTEGER DEFAULT 0,
+      attempts_left INTEGER DEFAULT 3,
+      round_ends_at INTEGER DEFAULT 0,
+      round_num INTEGER DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS dadu_points (
+      user_id TEXT PRIMARY KEY,
+      user_name TEXT DEFAULT '',
+      username TEXT DEFAULT '',
+      points INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS group_requests (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       group_id TEXT NOT NULL,
@@ -1511,7 +1557,10 @@ function exportDbSnapshot() {
     quiz_answers: db.prepare('SELECT * FROM quiz_answers ORDER BY clicked_at DESC LIMIT 1000').all(),
     tap_emoji_rounds: db.prepare('SELECT * FROM tap_emoji_rounds ORDER BY started_at DESC LIMIT 300').all(),
     tap_emoji_wins: db.prepare('SELECT * FROM tap_emoji_wins').all(),
-    tap_emoji_session: db.prepare('SELECT * FROM tap_emoji_session WHERE id = 1').get() || null
+    tap_emoji_session: db.prepare('SELECT * FROM tap_emoji_session WHERE id = 1').get() || null,
+    dadu_drafts: db.prepare('SELECT * FROM dadu_drafts').all(),
+    dadu_games: db.prepare('SELECT * FROM dadu_games ORDER BY id DESC LIMIT 200').all(),
+    dadu_points: db.prepare('SELECT * FROM dadu_points').all()
   };
 }
 
@@ -2323,6 +2372,120 @@ function importDbSnapshot(snap) {
           username: String(w.username || ''),
           wins: Number(w.wins || 0),
           updated_at: Number(w.updated_at || Date.now())
+        });
+      }
+    }
+
+    if (Array.isArray(snap.dadu_drafts)) {
+      const stmt = db.prepare(`
+        INSERT INTO dadu_drafts (
+          user_id, step, target_chat_id, target_username, target_title, target_type, linked_chat_id, created_at, updated_at
+        ) VALUES (
+          @user_id, @step, @target_chat_id, @target_username, @target_title, @target_type, @linked_chat_id, @created_at, @updated_at
+        )
+        ON CONFLICT(user_id) DO UPDATE SET
+          step = excluded.step,
+          target_chat_id = excluded.target_chat_id,
+          target_username = excluded.target_username,
+          target_title = excluded.target_title,
+          target_type = excluded.target_type,
+          linked_chat_id = excluded.linked_chat_id,
+          updated_at = excluded.updated_at
+        WHERE excluded.updated_at >= dadu_drafts.updated_at
+      `);
+      for (const d of snap.dadu_drafts) {
+        if (!d || !d.user_id) continue;
+        stmt.run({
+          user_id: String(d.user_id),
+          step: String(d.step || 'target'),
+          target_chat_id: String(d.target_chat_id || ''),
+          target_username: String(d.target_username || ''),
+          target_title: String(d.target_title || ''),
+          target_type: String(d.target_type || ''),
+          linked_chat_id: String(d.linked_chat_id || ''),
+          created_at: Number(d.created_at || Date.now()),
+          updated_at: Number(d.updated_at || Date.now())
+        });
+      }
+    }
+
+    if (Array.isArray(snap.dadu_games)) {
+      const stmt = db.prepare(`
+        INSERT INTO dadu_games (
+          id, creator_id, chat_id, chat_username, chat_title, chat_type, discussion_chat_id,
+          reg_message_id, announce_message_id, discussion_msg_id, participants_json, duration_min,
+          reg_ends_at, status, current_player_id, current_player_name, current_player_username,
+          target_number, attempts_left, round_ends_at, round_num, created_at, updated_at
+        ) VALUES (
+          @id, @creator_id, @chat_id, @chat_username, @chat_title, @chat_type, @discussion_chat_id,
+          @reg_message_id, @announce_message_id, @discussion_msg_id, @participants_json, @duration_min,
+          @reg_ends_at, @status, @current_player_id, @current_player_name, @current_player_username,
+          @target_number, @attempts_left, @round_ends_at, @round_num, @created_at, @updated_at
+        )
+        ON CONFLICT(id) DO UPDATE SET
+          discussion_chat_id = COALESCE(NULLIF(excluded.discussion_chat_id, ''), dadu_games.discussion_chat_id),
+          reg_message_id = CASE WHEN dadu_games.reg_message_id > 0 THEN dadu_games.reg_message_id ELSE excluded.reg_message_id END,
+          announce_message_id = CASE WHEN excluded.updated_at >= dadu_games.updated_at THEN excluded.announce_message_id ELSE dadu_games.announce_message_id END,
+          discussion_msg_id = CASE WHEN excluded.updated_at >= dadu_games.updated_at AND excluded.discussion_msg_id > 0 THEN excluded.discussion_msg_id ELSE dadu_games.discussion_msg_id END,
+          participants_json = CASE WHEN excluded.updated_at >= dadu_games.updated_at THEN excluded.participants_json ELSE dadu_games.participants_json END,
+          status = CASE WHEN dadu_games.status IN ('finished', 'cancelled') THEN dadu_games.status WHEN excluded.updated_at >= dadu_games.updated_at THEN excluded.status ELSE dadu_games.status END,
+          current_player_id = CASE WHEN excluded.updated_at >= dadu_games.updated_at THEN excluded.current_player_id ELSE dadu_games.current_player_id END,
+          current_player_name = CASE WHEN excluded.updated_at >= dadu_games.updated_at THEN excluded.current_player_name ELSE dadu_games.current_player_name END,
+          current_player_username = CASE WHEN excluded.updated_at >= dadu_games.updated_at THEN excluded.current_player_username ELSE dadu_games.current_player_username END,
+          target_number = CASE WHEN excluded.updated_at >= dadu_games.updated_at THEN excluded.target_number ELSE dadu_games.target_number END,
+          attempts_left = CASE WHEN excluded.updated_at >= dadu_games.updated_at THEN excluded.attempts_left ELSE dadu_games.attempts_left END,
+          round_ends_at = CASE WHEN excluded.updated_at >= dadu_games.updated_at THEN excluded.round_ends_at ELSE dadu_games.round_ends_at END,
+          round_num = MAX(dadu_games.round_num, excluded.round_num),
+          updated_at = MAX(dadu_games.updated_at, excluded.updated_at)
+      `);
+      for (const g of snap.dadu_games) {
+        if (!g || !g.id) continue;
+        stmt.run({
+          id: Number(g.id),
+          creator_id: String(g.creator_id || ''),
+          chat_id: String(g.chat_id || ''),
+          chat_username: String(g.chat_username || ''),
+          chat_title: String(g.chat_title || ''),
+          chat_type: String(g.chat_type || 'supergroup'),
+          discussion_chat_id: String(g.discussion_chat_id || ''),
+          reg_message_id: Number(g.reg_message_id || 0),
+          announce_message_id: Number(g.announce_message_id || 0),
+          discussion_msg_id: Number(g.discussion_msg_id || 0),
+          participants_json: String(g.participants_json || '[]'),
+          duration_min: Number(g.duration_min || 1),
+          reg_ends_at: Number(g.reg_ends_at || 0),
+          status: String(g.status || 'registering'),
+          current_player_id: String(g.current_player_id || ''),
+          current_player_name: String(g.current_player_name || ''),
+          current_player_username: String(g.current_player_username || ''),
+          target_number: Number(g.target_number || 0),
+          attempts_left: Number(g.attempts_left ?? 3),
+          round_ends_at: Number(g.round_ends_at || 0),
+          round_num: Number(g.round_num || 0),
+          created_at: Number(g.created_at || Date.now()),
+          updated_at: Number(g.updated_at || Date.now())
+        });
+      }
+    }
+
+    if (Array.isArray(snap.dadu_points)) {
+      const stmt = db.prepare(`
+        INSERT INTO dadu_points (user_id, user_name, username, points, updated_at)
+        VALUES (@user_id, @user_name, @username, @points, @updated_at)
+        ON CONFLICT(user_id) DO UPDATE SET
+          points = MAX(dadu_points.points, excluded.points),
+          user_name = CASE WHEN excluded.updated_at >= dadu_points.updated_at AND excluded.user_name != '' THEN excluded.user_name ELSE dadu_points.user_name END,
+          username = CASE WHEN excluded.updated_at >= dadu_points.updated_at THEN excluded.username ELSE dadu_points.username END,
+          updated_at = MAX(dadu_points.updated_at, excluded.updated_at)
+      `);
+      for (const p of snap.dadu_points) {
+        if (!p || !p.user_id) continue;
+        stmt.run({
+          user_id: String(p.user_id),
+          user_name: String(p.user_name || ''),
+          username: String(p.username || ''),
+          points: Number(p.points || 0),
+          updated_at: Number(p.updated_at || Date.now())
         });
       }
     }
@@ -3183,6 +3346,221 @@ function claimTapEmojiWinAtomically({
   return tx();
 }
 
+// --- GAME DADU DB HELPERS ---
+const DADU_DRAFT_TTL_MS = 10 * 60 * 1000;
+
+function getDaduDraft(userId, checkExpiry = false) {
+  const row = db.prepare('SELECT * FROM dadu_drafts WHERE user_id = ?').get(String(userId));
+  if (!row) return null;
+  if (checkExpiry && Date.now() - Number(row.updated_at || 0) > DADU_DRAFT_TTL_MS) {
+    db.prepare('DELETE FROM dadu_drafts WHERE user_id = ?').run(String(userId));
+    return { expired: true };
+  }
+  return row;
+}
+
+function saveDaduDraft(userId, patch = {}) {
+  const uid = String(userId);
+  const now = Date.now();
+  const prev = db.prepare('SELECT * FROM dadu_drafts WHERE user_id = ?').get(uid) || {};
+  const next = {
+    user_id: uid,
+    step: patch.step !== undefined ? String(patch.step) : String(prev.step || 'target'),
+    target_chat_id: patch.target_chat_id !== undefined ? String(patch.target_chat_id) : String(prev.target_chat_id || ''),
+    target_username: patch.target_username !== undefined ? String(patch.target_username) : String(prev.target_username || ''),
+    target_title: patch.target_title !== undefined ? String(patch.target_title) : String(prev.target_title || ''),
+    target_type: patch.target_type !== undefined ? String(patch.target_type) : String(prev.target_type || ''),
+    linked_chat_id: patch.linked_chat_id !== undefined ? String(patch.linked_chat_id) : String(prev.linked_chat_id || ''),
+    created_at: Number(prev.created_at || now),
+    updated_at: now
+  };
+  db.prepare(`
+    INSERT INTO dadu_drafts (
+      user_id, step, target_chat_id, target_username, target_title, target_type, linked_chat_id, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(user_id) DO UPDATE SET
+      step = excluded.step,
+      target_chat_id = excluded.target_chat_id,
+      target_username = excluded.target_username,
+      target_title = excluded.target_title,
+      target_type = excluded.target_type,
+      linked_chat_id = excluded.linked_chat_id,
+      updated_at = excluded.updated_at
+  `).run(
+    next.user_id,
+    next.step,
+    next.target_chat_id,
+    next.target_username,
+    next.target_title,
+    next.target_type,
+    next.linked_chat_id,
+    next.created_at,
+    next.updated_at
+  );
+  return next;
+}
+
+function deleteDaduDraft(userId) {
+  db.prepare('DELETE FROM dadu_drafts WHERE user_id = ?').run(String(userId));
+}
+
+function parseDaduGameRow(row) {
+  if (!row) return null;
+  let participants = [];
+  try { participants = JSON.parse(row.participants_json || '[]'); } catch (_) {}
+  if (!Array.isArray(participants)) participants = [];
+  return { ...row, participants };
+}
+
+function createDaduGame(data) {
+  const now = Date.now();
+  const info = db.prepare(`
+    INSERT INTO dadu_games (
+      creator_id, chat_id, chat_username, chat_title, chat_type, discussion_chat_id,
+      reg_message_id, announce_message_id, discussion_msg_id, participants_json, duration_min,
+      reg_ends_at, status, current_player_id, current_player_name, current_player_username,
+      target_number, attempts_left, round_ends_at, round_num, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, '[]', ?, ?, 'registering', '', '', '', 0, 3, 0, 0, ?, ?)
+  `).run(
+    String(data.creator_id),
+    String(data.chat_id),
+    String(data.chat_username || '').replace(/^@+/, ''),
+    String(data.chat_title || ''),
+    String(data.chat_type || 'supergroup'),
+    String(data.discussion_chat_id || ''),
+    Number(data.duration_min || 1),
+    Number(data.reg_ends_at || (now + 60000)),
+    now,
+    now
+  );
+  return getDaduGameById(info.lastInsertRowid);
+}
+
+function getDaduGameById(id) {
+  const row = db.prepare('SELECT * FROM dadu_games WHERE id = ?').get(Number(id));
+  return parseDaduGameRow(row);
+}
+
+function getActiveDaduGameForChat(chatId) {
+  const cid = String(chatId || '');
+  const row = db.prepare(
+    "SELECT * FROM dadu_games WHERE (chat_id = ? OR discussion_chat_id = ?) AND status IN ('registering', 'picking', 'playing', 'round_end') ORDER BY id DESC LIMIT 1"
+  ).get(cid, cid);
+  return parseDaduGameRow(row);
+}
+
+function getPlayingDaduGameForChat(chatId) {
+  const cid = String(chatId || '');
+  const row = db.prepare(
+    "SELECT * FROM dadu_games WHERE (chat_id = ? OR discussion_chat_id = ?) AND status = 'playing' ORDER BY id DESC LIMIT 1"
+  ).get(cid, cid);
+  return parseDaduGameRow(row);
+}
+
+function updateDaduGame(id, patch = {}) {
+  const now = Date.now();
+  const fields = [];
+  const vals = [];
+  const allowed = [
+    'discussion_chat_id', 'reg_message_id', 'announce_message_id', 'discussion_msg_id',
+    'participants_json', 'status', 'current_player_id', 'current_player_name',
+    'current_player_username', 'target_number', 'attempts_left', 'round_ends_at', 'round_num'
+  ];
+  for (const k of allowed) {
+    if (patch[k] !== undefined) {
+      fields.push(`${k} = ?`);
+      vals.push(patch[k]);
+    }
+  }
+  if (patch.participants !== undefined) {
+    fields.push('participants_json = ?');
+    vals.push(JSON.stringify(patch.participants));
+  }
+  fields.push('updated_at = ?');
+  vals.push(now);
+  vals.push(Number(id));
+  db.prepare(`UPDATE dadu_games SET ${fields.join(', ')} WHERE id = ?`).run(...vals);
+  return getDaduGameById(id);
+}
+
+function toggleDaduParticipantAtomically(gameId, user) {
+  const tx = db.transaction(() => {
+    const row = db.prepare('SELECT * FROM dadu_games WHERE id = ?').get(Number(gameId));
+    if (!row) return { outcome: 'not_found' };
+    if (row.status !== 'registering') return { outcome: 'closed', game: parseDaduGameRow(row) };
+    if (Date.now() >= Number(row.reg_ends_at || 0)) return { outcome: 'expired', game: parseDaduGameRow(row) };
+
+    const game = parseDaduGameRow(row);
+    const uid = String(user.id);
+    const firstName = String(user.first_name || user.username || 'Pemain').trim();
+    const username = String(user.username || '').replace(/^@+/, '').trim();
+    const idx = game.participants.findIndex((p) => String(p.id) === uid);
+
+    let action = 'joined';
+    if (idx >= 0) {
+      game.participants.splice(idx, 1);
+      action = 'left';
+    } else {
+      game.participants.push({ id: uid, first_name: firstName, username });
+    }
+    const now = Date.now();
+    db.prepare('UPDATE dadu_games SET participants_json = ?, updated_at = ? WHERE id = ?').run(
+      JSON.stringify(game.participants),
+      now,
+      game.id
+    );
+    return { outcome: action, game: getDaduGameById(game.id) };
+  });
+  return tx();
+}
+
+function getExpiredDaduRegistrations(now = Date.now()) {
+  return db.prepare("SELECT * FROM dadu_games WHERE status = 'registering' AND reg_ends_at <= ? ORDER BY id ASC")
+    .all(Number(now))
+    .map(parseDaduGameRow);
+}
+
+function getExpiredDaduRounds(now = Date.now()) {
+  return db.prepare("SELECT * FROM dadu_games WHERE status = 'playing' AND round_ends_at > 0 AND round_ends_at <= ? ORDER BY id ASC")
+    .all(Number(now))
+    .map(parseDaduGameRow);
+}
+
+function claimDaduRegistrationCloseAtomically(gameId) {
+  const now = Date.now();
+  const res = db.prepare("UPDATE dadu_games SET status = 'picking', updated_at = ? WHERE id = ? AND status = 'registering'").run(now, Number(gameId));
+  return res.changes === 1 ? getDaduGameById(gameId) : null;
+}
+
+function claimDaduRoundTimeoutAtomically(gameId) {
+  const now = Date.now();
+  const res = db.prepare("UPDATE dadu_games SET status = 'round_end', round_ends_at = 0, updated_at = ? WHERE id = ? AND status = 'playing'").run(now, Number(gameId));
+  return res.changes === 1 ? getDaduGameById(gameId) : null;
+}
+
+function addDaduPoints(userId, userName, username, delta = 50) {
+  const uid = String(userId);
+  const now = Date.now();
+  const cleanName = String(userName || 'Pemain').trim();
+  const cleanUname = String(username || '').replace(/^@+/, '').trim();
+  db.prepare(`
+    INSERT INTO dadu_points (user_id, user_name, username, points, updated_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(user_id) DO UPDATE SET
+      points = dadu_points.points + excluded.points,
+      user_name = excluded.user_name,
+      username = excluded.username,
+      updated_at = excluded.updated_at
+  `).run(uid, cleanName, cleanUname, Number(delta || 0), now);
+  const row = db.prepare('SELECT * FROM dadu_points WHERE user_id = ?').get(uid);
+  return row ? Number(row.points || 0) : 0;
+}
+
+function getDaduPoints(userId) {
+  const row = db.prepare('SELECT * FROM dadu_points WHERE user_id = ?').get(String(userId));
+  return row ? Number(row.points || 0) : 0;
+}
+
 module.exports = {
   db,
   OWNER_ID,
@@ -3236,6 +3614,21 @@ module.exports = {
   getTapEmojiRound,
   getTapEmojiWins,
   claimTapEmojiWinAtomically,
+  getDaduDraft,
+  saveDaduDraft,
+  deleteDaduDraft,
+  createDaduGame,
+  getDaduGameById,
+  getActiveDaduGameForChat,
+  getPlayingDaduGameForChat,
+  updateDaduGame,
+  toggleDaduParticipantAtomically,
+  getExpiredDaduRegistrations,
+  getExpiredDaduRounds,
+  claimDaduRegistrationCloseAtomically,
+  claimDaduRoundTimeoutAtomically,
+  addDaduPoints,
+  getDaduPoints,
   getGroupMembers,
   getAllDiscoverableGroupMembers,
   getAllUsers,
