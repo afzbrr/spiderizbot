@@ -1203,15 +1203,24 @@ async function handleDaduAgainCallback(ctx, gameId) {
   try {
     const game = getDaduGameById(gameId);
     if (!game) return ctx.answerCbQuery('Game dadu tidak ditemukan.', { show_alert: true });
+    const callerId = String(ctx.from?.id || '');
+    if (!callerId || callerId !== String(game.creator_id || '')) {
+      return ctx.answerCbQuery('Cuma pembuat game dadu ini yang bisa klik tombol Main Lagi ya!', { show_alert: true });
+    }
     if (game.status !== 'round_end') {
       return ctx.answerCbQuery('Ronde sudah berjalan atau game sudah selesai.', { show_alert: true });
     }
     if (!game.participants || game.participants.length === 0) {
       return ctx.answerCbQuery('Daftar peserta kosong.', { show_alert: true });
     }
+    const claimAgain = db.prepare(
+      "UPDATE dadu_games SET status = 'picking', updated_at = ? WHERE id = ? AND status = 'round_end' AND creator_id = ?"
+    ).run(Date.now(), Number(game.id), callerId);
+    if (claimAgain.changes !== 1) {
+      return ctx.answerCbQuery('Ronde sudah berjalan atau game sudah selesai.', { show_alert: true });
+    }
     await ctx.answerCbQuery('Mengacak pemain berikutnya...').catch(() => {});
     await ctx.editMessageReplyMarkup({ inline_keyboard: [] }).catch(() => {});
-    updateDaduGame(game.id, { status: 'picking' });
     await pickPlayerAndStartRound(ctx.telegram, getDaduGameById(game.id));
   } catch (err) {
     console.error(`[${formatWib()}] dadu_again error:`, sanitizeErr(err, ctx?.telegram?.token));
@@ -1222,11 +1231,20 @@ async function handleDaduEndCallback(ctx, gameId) {
   try {
     const game = getDaduGameById(gameId);
     if (!game) return ctx.answerCbQuery('Game dadu tidak ditemukan.', { show_alert: true });
+    const callerId = String(ctx.from?.id || '');
+    if (!callerId || callerId !== String(game.creator_id || '')) {
+      return ctx.answerCbQuery('Cuma pembuat game dadu ini yang bisa klik tombol Selesai ya!', { show_alert: true });
+    }
     if (game.status === 'finished' || game.status === 'cancelled') {
       return ctx.answerCbQuery('Game sudah berakhir.', { show_alert: true });
     }
+    const claimEnd = db.prepare(
+      "UPDATE dadu_games SET status = 'finished', round_ends_at = 0, updated_at = ? WHERE id = ? AND status NOT IN ('finished', 'cancelled') AND creator_id = ?"
+    ).run(Date.now(), Number(game.id), callerId);
+    if (claimEnd.changes !== 1) {
+      return ctx.answerCbQuery('Game sudah berakhir.', { show_alert: true });
+    }
     clearGameTimers(game.id);
-    updateDaduGame(game.id, { status: 'finished', round_ends_at: 0 });
     await ctx.answerCbQuery('Game dadu selesai!').catch(() => {});
     await ctx.editMessageReplyMarkup({ inline_keyboard: [] }).catch(() => {});
 
