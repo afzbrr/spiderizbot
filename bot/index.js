@@ -2608,8 +2608,8 @@ app.all('/api/cron/dadu', async (req, res) => {
         await ensureRemoteReady();
       }
       const result = await runDaduCronTick(bot.telegram, gameId, {
-        budgetMs: 35000,
-        intervalMs: 4000
+        budgetMs: 45000,
+        intervalMs: 2000
       });
       if (result && result.continueChain) {
         await triggerDaduCronNextHop(gameId, result.mode || mode).catch(() => {});
@@ -2711,9 +2711,6 @@ async function handleTelegramWebhook(req, res) {
         bot.handleUpdate(update),
         new Promise((resolve) => setTimeout(resolve, 48000))
       ]);
-      if (typeof checkActiveGiveawaysLoop === 'function') {
-        await checkActiveGiveawaysLoop().catch(() => {});
-      }
       if (isRemoteStoreConfigured()) {
         await Promise.race([
           flushDbToRemote().catch(() => {}),
@@ -2726,7 +2723,7 @@ async function handleTelegramWebhook(req, res) {
           const ok = await triggerDaduCronNextHop(item.gameId, item.mode || 'tick').catch(() => false);
           if (!ok) {
             const fallbackTask = async () => {
-              const r = await runDaduCronTick(bot.telegram, item.gameId, { budgetMs: 35000, intervalMs: 4000 });
+              const r = await runDaduCronTick(bot.telegram, item.gameId, { budgetMs: 45000, intervalMs: 2000 });
               if (r && r.continueChain) await triggerDaduCronNextHop(item.gameId, r.mode || 'tick').catch(() => {});
               else if (r && r.started && r.nextDelaySec) await triggerDaduCronNextHop(item.gameId, 'round').catch(() => {});
             };
@@ -2735,6 +2732,9 @@ async function handleTelegramWebhook(req, res) {
             }
           }
         }
+      }
+      if (typeof checkActiveGiveawaysLoop === 'function') {
+        await checkActiveGiveawaysLoop().catch(() => {});
       }
     })().catch((err) => {
       console.error(`[${formatWib()}] Async webhook task error:`, err && err.message ? err.message : err);

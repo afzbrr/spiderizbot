@@ -376,6 +376,7 @@ function initDb() {
       round_ends_at INTEGER DEFAULT 0,
       round_num INTEGER DEFAULT 0,
       winners_json TEXT DEFAULT '[]',
+      picked_ids_json TEXT DEFAULT '[]',
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
@@ -552,6 +553,7 @@ function initDb() {
   ensureColumn('giveaways', 'finish_pinned_at', 'INTEGER DEFAULT 0');
   ensureColumn('quizzes', 'poll_id', "TEXT DEFAULT ''");
   ensureColumn('dadu_games', 'winners_json', "TEXT DEFAULT '[]'");
+  ensureColumn('dadu_games', 'picked_ids_json', "TEXT DEFAULT '[]'");
   ensureColumn('giveaways', 'catatan', "TEXT DEFAULT ''");
   ensureColumn('daget_claims', 'claim_slot', 'INTEGER DEFAULT 0');
   ensureColumn('daget_claims', 'chat_id', "TEXT DEFAULT ''");
@@ -2573,12 +2575,12 @@ function importDbSnapshot(snap) {
       const stmt = db.prepare(`
         INSERT INTO dadu_games (
           id, creator_id, chat_id, chat_username, chat_title, chat_type, discussion_chat_id,
-          reg_message_id, announce_message_id, discussion_msg_id, participants_json, winners_json, duration_min,
+          reg_message_id, announce_message_id, discussion_msg_id, participants_json, winners_json, picked_ids_json, duration_min,
           reg_ends_at, status, current_player_id, current_player_name, current_player_username,
           target_number, attempts_left, round_ends_at, round_num, created_at, updated_at
         ) VALUES (
           @id, @creator_id, @chat_id, @chat_username, @chat_title, @chat_type, @discussion_chat_id,
-          @reg_message_id, @announce_message_id, @discussion_msg_id, @participants_json, @winners_json, @duration_min,
+          @reg_message_id, @announce_message_id, @discussion_msg_id, @participants_json, @winners_json, @picked_ids_json, @duration_min,
           @reg_ends_at, @status, @current_player_id, @current_player_name, @current_player_username,
           @target_number, @attempts_left, @round_ends_at, @round_num, @created_at, @updated_at
         )
@@ -2589,6 +2591,7 @@ function importDbSnapshot(snap) {
           discussion_msg_id = CASE WHEN excluded.updated_at >= dadu_games.updated_at AND excluded.discussion_msg_id > 0 THEN excluded.discussion_msg_id ELSE dadu_games.discussion_msg_id END,
           participants_json = CASE WHEN excluded.updated_at >= dadu_games.updated_at THEN excluded.participants_json ELSE dadu_games.participants_json END,
           winners_json = CASE WHEN excluded.updated_at >= dadu_games.updated_at AND excluded.winners_json != '[]' THEN excluded.winners_json WHEN dadu_games.winners_json IS NOT NULL AND dadu_games.winners_json != '[]' THEN dadu_games.winners_json ELSE excluded.winners_json END,
+          picked_ids_json = CASE WHEN excluded.updated_at >= dadu_games.updated_at THEN excluded.picked_ids_json ELSE dadu_games.picked_ids_json END,
           status = CASE WHEN dadu_games.status IN ('finished', 'cancelled') THEN dadu_games.status WHEN excluded.updated_at >= dadu_games.updated_at THEN excluded.status ELSE dadu_games.status END,
           current_player_id = CASE WHEN excluded.updated_at >= dadu_games.updated_at THEN excluded.current_player_id ELSE dadu_games.current_player_id END,
           current_player_name = CASE WHEN excluded.updated_at >= dadu_games.updated_at THEN excluded.current_player_name ELSE dadu_games.current_player_name END,
@@ -2614,6 +2617,7 @@ function importDbSnapshot(snap) {
           discussion_msg_id: Number(g.discussion_msg_id || 0),
           participants_json: String(g.participants_json || '[]'),
           winners_json: String(g.winners_json || '[]'),
+          picked_ids_json: String(g.picked_ids_json || '[]'),
           duration_min: Number(g.duration_min || 1),
           reg_ends_at: Number(g.reg_ends_at || 0),
           status: String(g.status || 'registering'),
@@ -3619,11 +3623,14 @@ function parseDaduGameRow(row) {
   if (!row) return null;
   let participants = [];
   let winners = [];
+  let picked_ids = [];
   try { participants = JSON.parse(row.participants_json || '[]'); } catch (_) {}
   try { winners = JSON.parse(row.winners_json || '[]'); } catch (_) {}
+  try { picked_ids = JSON.parse(row.picked_ids_json || '[]'); } catch (_) {}
   if (!Array.isArray(participants)) participants = [];
   if (!Array.isArray(winners)) winners = [];
-  return { ...row, participants, winners };
+  if (!Array.isArray(picked_ids)) picked_ids = [];
+  return { ...row, participants, winners, picked_ids };
 }
 
 function createDaduGame(data) {
@@ -3631,10 +3638,10 @@ function createDaduGame(data) {
   const info = db.prepare(`
     INSERT INTO dadu_games (
       creator_id, chat_id, chat_username, chat_title, chat_type, discussion_chat_id,
-      reg_message_id, announce_message_id, discussion_msg_id, participants_json, winners_json, duration_min,
+      reg_message_id, announce_message_id, discussion_msg_id, participants_json, winners_json, picked_ids_json, duration_min,
       reg_ends_at, status, current_player_id, current_player_name, current_player_username,
       target_number, attempts_left, round_ends_at, round_num, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, '[]', '[]', ?, ?, 'registering', '', '', '', 0, 3, 0, 0, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, '[]', '[]', '[]', ?, ?, 'registering', '', '', '', 0, 3, 0, 0, ?, ?)
   `).run(
     String(data.creator_id),
     String(data.chat_id),
@@ -3677,7 +3684,7 @@ function updateDaduGame(id, patch = {}) {
   const vals = [];
   const allowed = [
     'discussion_chat_id', 'reg_message_id', 'announce_message_id', 'discussion_msg_id',
-    'participants_json', 'winners_json', 'status', 'current_player_id', 'current_player_name',
+    'participants_json', 'winners_json', 'picked_ids_json', 'status', 'current_player_id', 'current_player_name',
     'current_player_username', 'target_number', 'attempts_left', 'round_ends_at', 'round_num'
   ];
   for (const k of allowed) {
@@ -3693,6 +3700,10 @@ function updateDaduGame(id, patch = {}) {
   if (patch.winners !== undefined) {
     fields.push('winners_json = ?');
     vals.push(JSON.stringify(patch.winners));
+  }
+  if (patch.picked_ids !== undefined) {
+    fields.push('picked_ids_json = ?');
+    vals.push(JSON.stringify(patch.picked_ids));
   }
   fields.push('updated_at = ?');
   vals.push(now);

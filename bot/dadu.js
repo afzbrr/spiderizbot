@@ -27,12 +27,14 @@ const {
 } = require('./db');
 
 const DADU_ROUND_DURATION_MS = 60 * 1000;
-const DADU_CLOCK_TICK_MS = 4 * 1000;
-const DADU_MIN_EDIT_GAP_MS = 3 * 1000;
+const DADU_CLOCK_TICK_MS = 2 * 1000;
+const DADU_MIN_EDIT_GAP_MS = 1500;
 const daduRegTimers = new Map();
 const daduRegIntervals = new Map();
 const daduRoundTimers = new Map();
 const daduLastEditAt = new Map();
+const daduLastRenderedText = new Map();
+const daduRetryAfterUntil = new Map();
 const pendingDaduStarts = [];
 let customWebhookUrlResolver = null;
 
@@ -267,6 +269,8 @@ function clearGameTimers(gameId) {
     clearTimeout(daduRoundTimers.get(key));
     daduRoundTimers.delete(key);
   }
+  daduLastRenderedText.delete(key);
+  daduRetryAfterUntil.delete(key);
 }
 
 async function editRegistrationClockTick(telegram, gameId, force = false) {
@@ -275,8 +279,17 @@ async function editRegistrationClockTick(telegram, gameId, force = false) {
   if (Date.now() >= Number(g.reg_ends_at || 0)) return false;
 
   const key = String(gameId);
+  const now = Date.now();
+  const retryUntil = Number(daduRetryAfterUntil.get(key) || 0);
+  if (now < retryUntil) return false;
+
   const lastAt = Number(daduLastEditAt.get(key) || 0);
-  if (!force && Date.now() - lastAt < DADU_MIN_EDIT_GAP_MS) {
+  if (!force && now - lastAt < DADU_MIN_EDIT_GAP_MS) {
+    return false;
+  }
+
+  const nextText = buildRegistrationText(g, false);
+  if (daduLastRenderedText.get(key) === nextText) {
     return false;
   }
 
@@ -285,12 +298,17 @@ async function editRegistrationClockTick(telegram, gameId, force = false) {
       g.chat_id,
       Number(g.reg_message_id),
       undefined,
-      buildRegistrationText(g, false),
+      nextText,
       buildJoinKeyboard(g.id)
     );
     daduLastEditAt.set(key, Date.now());
+    daduLastRenderedText.set(key, nextText);
     return true;
-  } catch (_) {
+  } catch (err) {
+    const retryAfterSec = Number(err?.response?.parameters?.retry_after || 0);
+    if (retryAfterSec > 0) {
+      daduRetryAfterUntil.set(key, Date.now() + retryAfterSec * 1000);
+    }
     return false;
   }
 }
@@ -301,6 +319,7 @@ function scheduleDaduRegTimer(telegram, game) {
   if (daduRegTimers.has(key)) clearTimeout(daduRegTimers.get(key));
   if (daduRegIntervals.has(key)) clearInterval(daduRegIntervals.get(key));
 
+  let tickInFlight = false;
   const iv = setInterval(() => {
     const cur = getDaduGameById(game.id);
     if (!cur || cur.status !== 'registering') {
@@ -314,7 +333,11 @@ function scheduleDaduRegTimer(telegram, game) {
       closeRegistrationAndStart(telegram, cur.id).catch(() => {});
       return;
     }
-    editRegistrationClockTick(telegram, cur.id).catch(() => {});
+    if (tickInFlight) return;
+    tickInFlight = true;
+    editRegistrationClockTick(telegram, cur.id).catch(() => {}).finally(() => {
+      tickInFlight = false;
+    });
   }, DADU_CLOCK_TICK_MS);
   if (iv.unref) iv.unref();
   daduRegIntervals.set(key, iv);
@@ -358,8 +381,26 @@ async function pickPlayerAndStartRound(telegram, game, skipDelay = false) {
     await sleep(3000);
   }
 
-  const pickedIdx = crypto.randomInt(list.length);
-  const player = list[pickedIdx];
+  // Fair shuffle-bag rotation: everyone plays once before repeating, and never back-to-back if 2+ players
+  const prevPlayerId = String(game.current_player_id || '');
+  const prevPickedIds = Array.isArray(game.picked_ids) ? game.picked_ids.map(String) : [];
+  const validIds = new Set(list.map((p) => String(p.id)));
+  let pickedSet = new Set(prevPickedIds.filter((id) => validIds.has(id)));
+  if (prevPlayerId && validIds.has(prevPlayerId)) pickedSet.add(prevPlayerId);
+
+  let candidates = list.filter((p) => !pickedSet.has(String(p.id)));
+  if (candidates.length === 0) {
+    pickedSet = new Set();
+    candidates = list.length > 1
+      ? list.filter((p) => String(p.id) !== prevPlayerId)
+      : list;
+  }
+
+  const pickedIdx = crypto.randomInt(candidates.length);
+  const player = candidates[pickedIdx];
+  pickedSet.add(String(player.id));
+  const nextPickedIds = Array.from(pickedSet);
+
   const targetNum = 1 + crypto.randomInt(6);
   const roundEndsAt = Date.now() + DADU_ROUND_DURATION_MS;
   const nextRoundNum = Number(game.round_num || 0) + 1;
@@ -390,6 +431,7 @@ async function pickPlayerAndStartRound(telegram, game, skipDelay = false) {
     current_player_id: String(player.id),
     current_player_name: String(player.first_name || 'Pemain'),
     current_player_username: String(player.username || '').replace(/^@+/, ''),
+    picked_ids_json: JSON.stringify(nextPickedIds),
     target_number: targetNum,
     attempts_left: 3,
     round_ends_at: roundEndsAt,
@@ -519,7 +561,7 @@ async function checkAndFinalizeExpiredDaduGames(botOrTelegram) {
 }
 
 async function runDaduCronTick(telegram, gameId, options = {}) {
-  const budgetMs = Number(options.budgetMs || 35000);
+  const budgetMs = Number(options.budgetMs || 45000);
   const intervalMs = Number(options.intervalMs || DADU_CLOCK_TICK_MS);
   const startedAt = Date.now();
   const gid = Number(gameId);
@@ -535,13 +577,8 @@ async function runDaduCronTick(telegram, gameId, options = {}) {
   }
 
   if (game.status === 'registering') {
-    let didFirstLoop = false;
     while (true) {
-      if (didFirstLoop && isRemoteStoreConfigured()) {
-        await hydrateDbFromRemote(true).catch(() => {});
-      }
-      didFirstLoop = true;
-
+      const tickStart = Date.now();
       game = getDaduGameById(gid);
       if (!game || game.status !== 'registering') {
         return { ok: true, done: true, status: game?.status || 'missing' };
@@ -570,8 +607,14 @@ async function runDaduCronTick(telegram, gameId, options = {}) {
         return { ok: true, continueChain: true, mode: 'tick', remainingMs };
       }
 
-      const sleepMs = Math.min(intervalMs, remainingMs + 150, Math.max(500, budgetMs - elapsed + 200));
-      await sleep(sleepMs);
+      // Drift-free wait overlapped with remote hydrate so Redis sync adds zero lag to the countdown
+      const targetWait = Math.max(250, intervalMs - (Date.now() - tickStart));
+      const sleepMs = Math.min(targetWait, remainingMs + 50, Math.max(250, budgetMs - elapsed + 100));
+      const waitTasks = [sleep(sleepMs)];
+      if (isRemoteStoreConfigured()) {
+        waitTasks.push(hydrateDbFromRemote(true).catch(() => {}));
+      }
+      await Promise.all(waitTasks);
     }
   }
 
@@ -954,14 +997,16 @@ async function handleDaduJoinCallback(ctx, gameId) {
 
     const g = res.game;
     if (g && g.reg_message_id) {
+      const joinText = buildRegistrationText(g, false);
       await ctx.telegram.editMessageText(
         g.chat_id,
         Number(g.reg_message_id),
         undefined,
-        buildRegistrationText(g, false),
+        joinText,
         buildJoinKeyboard(g.id)
       ).then(() => {
         daduLastEditAt.set(String(g.id), Date.now());
+        daduLastRenderedText.set(String(g.id), joinText);
       }).catch(() => {});
     }
 
