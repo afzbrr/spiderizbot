@@ -349,6 +349,8 @@ function initDb() {
       target_title TEXT DEFAULT '',
       target_type TEXT DEFAULT '',
       linked_chat_id TEXT DEFAULT '',
+      duration_min INTEGER DEFAULT 0,
+      claim_target TEXT DEFAULT '',
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
@@ -377,6 +379,8 @@ function initDb() {
       round_num INTEGER DEFAULT 0,
       winners_json TEXT DEFAULT '[]',
       picked_ids_json TEXT DEFAULT '[]',
+      max_rounds INTEGER DEFAULT 0,
+      claim_target TEXT DEFAULT '',
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
@@ -554,6 +558,10 @@ function initDb() {
   ensureColumn('quizzes', 'poll_id', "TEXT DEFAULT ''");
   ensureColumn('dadu_games', 'winners_json', "TEXT DEFAULT '[]'");
   ensureColumn('dadu_games', 'picked_ids_json', "TEXT DEFAULT '[]'");
+  ensureColumn('dadu_games', 'max_rounds', 'INTEGER DEFAULT 0');
+  ensureColumn('dadu_games', 'claim_target', "TEXT DEFAULT ''");
+  ensureColumn('dadu_drafts', 'duration_min', 'INTEGER DEFAULT 0');
+  ensureColumn('dadu_drafts', 'claim_target', "TEXT DEFAULT ''");
   ensureColumn('giveaways', 'catatan', "TEXT DEFAULT ''");
   ensureColumn('daget_claims', 'claim_slot', 'INTEGER DEFAULT 0');
   ensureColumn('daget_claims', 'chat_id', "TEXT DEFAULT ''");
@@ -2541,9 +2549,9 @@ function importDbSnapshot(snap) {
     if (Array.isArray(snap.dadu_drafts)) {
       const stmt = db.prepare(`
         INSERT INTO dadu_drafts (
-          user_id, step, target_chat_id, target_username, target_title, target_type, linked_chat_id, created_at, updated_at
+          user_id, step, target_chat_id, target_username, target_title, target_type, linked_chat_id, duration_min, claim_target, created_at, updated_at
         ) VALUES (
-          @user_id, @step, @target_chat_id, @target_username, @target_title, @target_type, @linked_chat_id, @created_at, @updated_at
+          @user_id, @step, @target_chat_id, @target_username, @target_title, @target_type, @linked_chat_id, @duration_min, @claim_target, @created_at, @updated_at
         )
         ON CONFLICT(user_id) DO UPDATE SET
           step = excluded.step,
@@ -2552,6 +2560,8 @@ function importDbSnapshot(snap) {
           target_title = excluded.target_title,
           target_type = excluded.target_type,
           linked_chat_id = excluded.linked_chat_id,
+          duration_min = excluded.duration_min,
+          claim_target = excluded.claim_target,
           updated_at = excluded.updated_at
         WHERE excluded.updated_at >= dadu_drafts.updated_at
       `);
@@ -2565,6 +2575,8 @@ function importDbSnapshot(snap) {
           target_title: String(d.target_title || ''),
           target_type: String(d.target_type || ''),
           linked_chat_id: String(d.linked_chat_id || ''),
+          duration_min: Number(d.duration_min || 0),
+          claim_target: String(d.claim_target || ''),
           created_at: Number(d.created_at || Date.now()),
           updated_at: Number(d.updated_at || Date.now())
         });
@@ -2575,12 +2587,12 @@ function importDbSnapshot(snap) {
       const stmt = db.prepare(`
         INSERT INTO dadu_games (
           id, creator_id, chat_id, chat_username, chat_title, chat_type, discussion_chat_id,
-          reg_message_id, announce_message_id, discussion_msg_id, participants_json, winners_json, picked_ids_json, duration_min,
+          reg_message_id, announce_message_id, discussion_msg_id, participants_json, winners_json, picked_ids_json, max_rounds, claim_target, duration_min,
           reg_ends_at, status, current_player_id, current_player_name, current_player_username,
           target_number, attempts_left, round_ends_at, round_num, created_at, updated_at
         ) VALUES (
           @id, @creator_id, @chat_id, @chat_username, @chat_title, @chat_type, @discussion_chat_id,
-          @reg_message_id, @announce_message_id, @discussion_msg_id, @participants_json, @winners_json, @picked_ids_json, @duration_min,
+          @reg_message_id, @announce_message_id, @discussion_msg_id, @participants_json, @winners_json, @picked_ids_json, @max_rounds, @claim_target, @duration_min,
           @reg_ends_at, @status, @current_player_id, @current_player_name, @current_player_username,
           @target_number, @attempts_left, @round_ends_at, @round_num, @created_at, @updated_at
         )
@@ -2592,6 +2604,8 @@ function importDbSnapshot(snap) {
           participants_json = CASE WHEN excluded.updated_at >= dadu_games.updated_at THEN excluded.participants_json ELSE dadu_games.participants_json END,
           winners_json = CASE WHEN excluded.updated_at >= dadu_games.updated_at AND excluded.winners_json != '[]' THEN excluded.winners_json WHEN dadu_games.winners_json IS NOT NULL AND dadu_games.winners_json != '[]' THEN dadu_games.winners_json ELSE excluded.winners_json END,
           picked_ids_json = CASE WHEN excluded.updated_at >= dadu_games.updated_at THEN excluded.picked_ids_json ELSE dadu_games.picked_ids_json END,
+          max_rounds = MAX(dadu_games.max_rounds, excluded.max_rounds),
+          claim_target = COALESCE(NULLIF(excluded.claim_target, ''), dadu_games.claim_target),
           status = CASE WHEN dadu_games.status IN ('finished', 'cancelled') THEN dadu_games.status WHEN excluded.updated_at >= dadu_games.updated_at THEN excluded.status ELSE dadu_games.status END,
           current_player_id = CASE WHEN excluded.updated_at >= dadu_games.updated_at THEN excluded.current_player_id ELSE dadu_games.current_player_id END,
           current_player_name = CASE WHEN excluded.updated_at >= dadu_games.updated_at THEN excluded.current_player_name ELSE dadu_games.current_player_name END,
@@ -2618,6 +2632,8 @@ function importDbSnapshot(snap) {
           participants_json: String(g.participants_json || '[]'),
           winners_json: String(g.winners_json || '[]'),
           picked_ids_json: String(g.picked_ids_json || '[]'),
+          max_rounds: Number(g.max_rounds || 0),
+          claim_target: String(g.claim_target || ''),
           duration_min: Number(g.duration_min || 1),
           reg_ends_at: Number(g.reg_ends_at || 0),
           status: String(g.status || 'registering'),
@@ -3586,13 +3602,15 @@ function saveDaduDraft(userId, patch = {}) {
     target_title: patch.target_title !== undefined ? String(patch.target_title) : String(prev.target_title || ''),
     target_type: patch.target_type !== undefined ? String(patch.target_type) : String(prev.target_type || ''),
     linked_chat_id: patch.linked_chat_id !== undefined ? String(patch.linked_chat_id) : String(prev.linked_chat_id || ''),
+    duration_min: patch.duration_min !== undefined ? Number(patch.duration_min || 0) : Number(prev.duration_min || 0),
+    claim_target: patch.claim_target !== undefined ? String(patch.claim_target || '') : String(prev.claim_target || ''),
     created_at: Number(prev.created_at || now),
     updated_at: now
   };
   db.prepare(`
     INSERT INTO dadu_drafts (
-      user_id, step, target_chat_id, target_username, target_title, target_type, linked_chat_id, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      user_id, step, target_chat_id, target_username, target_title, target_type, linked_chat_id, duration_min, claim_target, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(user_id) DO UPDATE SET
       step = excluded.step,
       target_chat_id = excluded.target_chat_id,
@@ -3600,6 +3618,8 @@ function saveDaduDraft(userId, patch = {}) {
       target_title = excluded.target_title,
       target_type = excluded.target_type,
       linked_chat_id = excluded.linked_chat_id,
+      duration_min = excluded.duration_min,
+      claim_target = excluded.claim_target,
       updated_at = excluded.updated_at
   `).run(
     next.user_id,
@@ -3609,6 +3629,8 @@ function saveDaduDraft(userId, patch = {}) {
     next.target_title,
     next.target_type,
     next.linked_chat_id,
+    next.duration_min,
+    next.claim_target,
     next.created_at,
     next.updated_at
   );
@@ -3638,10 +3660,10 @@ function createDaduGame(data) {
   const info = db.prepare(`
     INSERT INTO dadu_games (
       creator_id, chat_id, chat_username, chat_title, chat_type, discussion_chat_id,
-      reg_message_id, announce_message_id, discussion_msg_id, participants_json, winners_json, picked_ids_json, duration_min,
+      reg_message_id, announce_message_id, discussion_msg_id, participants_json, winners_json, picked_ids_json, max_rounds, claim_target, duration_min,
       reg_ends_at, status, current_player_id, current_player_name, current_player_username,
       target_number, attempts_left, round_ends_at, round_num, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, '[]', '[]', '[]', ?, ?, 'registering', '', '', '', 0, 3, 0, 0, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, '[]', '[]', '[]', ?, ?, ?, ?, 'registering', '', '', '', 0, 3, 0, 0, ?, ?)
   `).run(
     String(data.creator_id),
     String(data.chat_id),
@@ -3649,6 +3671,8 @@ function createDaduGame(data) {
     String(data.chat_title || ''),
     String(data.chat_type || 'supergroup'),
     String(data.discussion_chat_id || ''),
+    Number(data.max_rounds || 0),
+    String(data.claim_target || ''),
     Number(data.duration_min || 1),
     Number(data.reg_ends_at || (now + 60000)),
     now,
@@ -3684,7 +3708,7 @@ function updateDaduGame(id, patch = {}) {
   const vals = [];
   const allowed = [
     'discussion_chat_id', 'reg_message_id', 'announce_message_id', 'discussion_msg_id',
-    'participants_json', 'winners_json', 'picked_ids_json', 'status', 'current_player_id', 'current_player_name',
+    'participants_json', 'winners_json', 'picked_ids_json', 'max_rounds', 'claim_target', 'status', 'current_player_id', 'current_player_name',
     'current_player_username', 'target_number', 'attempts_left', 'round_ends_at', 'round_num'
   ];
   for (const k of allowed) {

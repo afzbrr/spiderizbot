@@ -387,6 +387,7 @@ const {
   handleDaduCancelCommand,
   handleDaduDraftInput,
   handleDaduDurationCallback,
+  handleDaduRoundsCallback,
   handleDaduJoinCallback,
   handleDaduDiceMessage,
   handleDaduAgainCallback,
@@ -6021,6 +6022,7 @@ if (bot) {
   bot.on('inline_query', async (ctx) => handleTapEmojiInlineQuery(ctx));
   bot.on('chosen_inline_result', async (ctx) => handleTapEmojiChosenInline(ctx));
   bot.action(/^dadu_dur:(\d+)$/, async (ctx) => handleDaduDurationCallback(ctx, ctx.match[1]));
+  bot.action(/^dadu_rounds:(\d+)$/, async (ctx) => handleDaduRoundsCallback(ctx, ctx.match[1]));
   bot.action(/^dadu_join:(\d+)$/, async (ctx) => handleDaduJoinCallback(ctx, ctx.match[1]));
   bot.action(/^dadu_again:(\d+)$/, async (ctx) => handleDaduAgainCallback(ctx, ctx.match[1]));
   bot.action(/^dadu_end:(\d+)$/, async (ctx) => handleDaduEndCallback(ctx, ctx.match[1]));

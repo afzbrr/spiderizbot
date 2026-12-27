@@ -202,6 +202,19 @@ function buildDurationKeyboard() {
   ]);
 }
 
+function buildRoundsKeyboard() {
+  return Markup.inlineKeyboard([
+    [
+      Markup.button.callback('5x', 'dadu_rounds:5'),
+      Markup.button.callback('10x', 'dadu_rounds:10')
+    ],
+    [
+      Markup.button.callback('15x', 'dadu_rounds:15'),
+      Markup.button.callback('20x', 'dadu_rounds:20')
+    ]
+  ]);
+}
+
 function buildJoinKeyboard(gameId) {
   return Markup.inlineKeyboard([
     [Markup.button.callback('Ikut Main 🙋', `dadu_join:${gameId}`)]
@@ -224,6 +237,10 @@ function buildRegistrationText(game, closed = false) {
     : '(Belum ada peserta)';
   const endClock = formatWibClock(Number(game.reg_ends_at || Date.now()));
   const remainMs = Number(game.reg_ends_at || 0) - Date.now();
+  const maxRounds = Number(game.max_rounds || 0);
+  const roundsLine = maxRounds > 0 ? `🎯 Total main: ${maxRounds}x ronde\n` : '';
+  const claimTarget = String(game.claim_target || '').trim();
+  const claimLine = claimTarget ? `🎁 Claim hadiah: ${claimTarget}\n` : '';
   const timeLines = closed
     ? `🔒 Pendaftaran DITUTUP! (${formatWibClock(Date.now())})`
     : `⏳ Sisa waktu pendaftaran: ${formatRemainingTime(remainMs)}\n⏰ Berakhir pukul: ${endClock}`;
@@ -231,6 +248,8 @@ function buildRegistrationText(game, closed = false) {
   return (
     `🎲 GAME DADU DIBUKA!\n\n` +
     `${timeLines}\n` +
+    `${roundsLine}` +
+    `${claimLine}` +
     `👥 Peserta (${list.length} orang):\n${listText}\n\n` +
     (closed
       ? `Menyiapkan ronde...`
@@ -359,7 +378,7 @@ function scheduleDaduRoundTimer(telegram, game) {
   if (!game || game.status !== 'playing' || IS_VERCEL) return;
   const key = String(game.id);
   if (daduRoundTimers.has(key)) clearTimeout(daduRoundTimers.get(key));
-  const delay = Math.max(300, Number(game.round_ends_at) - Date.now() + 250);
+  const delay = Math.max(100, Number(game.round_ends_at) - Date.now() + 50);
   const t = setTimeout(() => {
     daduRoundTimers.delete(key);
     finalizeRoundTimeout(telegram, game.id).catch(() => {});
@@ -372,13 +391,13 @@ async function pickPlayerAndStartRound(telegram, game, skipDelay = false) {
   const list = game.participants || [];
   if (list.length === 0) return;
 
-  // Post "🔍 Nyari pemain..." then pause 3 seconds
+  // Post "🔍 Nyari pemain..." with snappy 0.8s reveal delay
   try {
     await sendToGameChat(telegram, game, '🔍 Nyari pemain...');
   } catch (_) {}
 
   if (!skipDelay) {
-    await sleep(3000);
+    await sleep(800);
   }
 
   // Fair shuffle-bag rotation: everyone plays once before repeating, and never back-to-back if 2+ players
@@ -401,7 +420,10 @@ async function pickPlayerAndStartRound(telegram, game, skipDelay = false) {
   pickedSet.add(String(player.id));
   const nextPickedIds = Array.from(pickedSet);
 
-  const targetNum = 1 + crypto.randomInt(6);
+  // Never repeat the exact same target number back-to-back
+  const prevTarget = Number(game.target_number || 0);
+  const targetPool = [1, 2, 3, 4, 5, 6].filter((n) => n !== prevTarget);
+  const targetNum = targetPool[crypto.randomInt(targetPool.length)];
   const roundEndsAt = Date.now() + DADU_ROUND_DURATION_MS;
   const nextRoundNum = Number(game.round_num || 0) + 1;
 
@@ -410,7 +432,10 @@ async function pickPlayerAndStartRound(telegram, game, skipDelay = false) {
     ? 'Lempar dadunya di komen postingan ini!'
     : 'Lempar dadunya langsung di grup ini!';
 
+  const maxRounds = Number(game.max_rounds || 0);
+  const roundLabel = maxRounds > 0 ? `Ronde ${nextRoundNum}/${maxRounds}\n` : '';
   const challengeText =
+    `${roundLabel}` +
     `🎯 Terpilih: ${displayPlayer(player)}\n` +
     `Tantangan: Keluarkan angka ${targetNum} 🎲\n` +
     `Kesempatan: 3x lemparan\n` +
@@ -509,6 +534,65 @@ async function closeRegistrationAndStart(telegram, gameId) {
   return true;
 }
 
+async function finishDaduGameAndAnnounce(telegram, game, token = '') {
+  // Show ONLY the winners from this game session (exclude failed / timed-out / non-winning players)
+  const winners = (Array.isArray(game.winners) ? [...game.winners] : [])
+    .sort((a, b) => Number(b.wins || 0) - Number(a.wins || 0));
+
+  const maxRounds = Number(game.max_rounds || 0);
+  const headerLine = maxRounds > 0
+    ? `🏁 GAME DADU SELESAI! (${maxRounds}x main)`
+    : `🏁 GAME DADU SELESAI!`;
+
+  const boardText = winners.length > 0
+    ? `\n\n🏆 Daftar Pemenang:\n` + winners.map((w, i) => {
+        const count = Number(w.wins || 1);
+        return `${i + 1}. ${displayPlayer(w)} — ${count}x menang`;
+      }).join('\n')
+    : `\n\n😔 Belum ada pemenang di game kali ini.`;
+
+  const claimTarget = String(game.claim_target || '').trim();
+  const claimText = claimTarget ? `\n\n🎁 Claim hadiah ke: ${claimTarget}` : '';
+
+  await sendReplyWithFallback(
+    telegram,
+    game.chat_id,
+    `${headerLine}\nMakasih udah pada main 🎉${boardText}${claimText}`,
+    0,
+    {},
+    token || telegram?.token || ''
+  );
+}
+
+async function advanceOrFinishAfterRound(telegram, gameId, token = '') {
+  const g = getDaduGameById(gameId);
+  if (!g) return { mode: 'missing' };
+  const maxRounds = Number(g.max_rounds || 0);
+  if (maxRounds <= 0) return { mode: 'manual' };
+
+  if (Number(g.round_num || 0) >= maxRounds) {
+    const claimEnd = db.prepare(
+      "UPDATE dadu_games SET status = 'finished', round_ends_at = 0, updated_at = ? WHERE id = ? AND status = 'round_end'"
+    ).run(Date.now(), Number(g.id));
+    if (claimEnd.changes !== 1) return { mode: 'already_done' };
+    clearGameTimers(g.id);
+    await finishDaduGameAndAnnounce(telegram, g, token);
+    if (isRemoteStoreConfigured()) {
+      await flushDbToRemote().catch(() => {});
+    } else {
+      scheduleRemoteSync();
+    }
+    return { mode: 'finished' };
+  }
+
+  const claimNext = db.prepare(
+    "UPDATE dadu_games SET status = 'picking', updated_at = ? WHERE id = ? AND status = 'round_end'"
+  ).run(Date.now(), Number(g.id));
+  if (claimNext.changes !== 1) return { mode: 'already_picking' };
+  const updated = await pickPlayerAndStartRound(telegram, getDaduGameById(g.id));
+  return { mode: 'next_round', game: updated };
+}
+
 async function finalizeRoundTimeout(telegram, gameId) {
   const claimed = claimDaduRoundTimeoutAtomically(gameId);
   if (!claimed) return false;
@@ -522,19 +606,30 @@ async function finalizeRoundTimeout(telegram, gameId) {
     first_name: claimed.current_player_name,
     username: claimed.current_player_username
   });
+  const maxRounds = Number(claimed.max_rounds || 0);
+  const isAuto = maxRounds > 0;
+  const hasMoreRounds = isAuto && Number(claimed.round_num || 0) < maxRounds;
+  const footerLine = isAuto
+    ? (hasMoreRounds ? `Lanjut ke ronde ${Number(claimed.round_num || 0) + 1}/${maxRounds}...` : `Semua ${maxRounds} ronde selesai!`)
+    : `Lanjut ronde berikutnya atau selesai?`;
   const msg =
     `⏰ WAKTU HABIS! GAGAL 😢\n\n` +
     `${label} gagal mengeluarkan angka ${claimed.target_number} dalam 60 detik.\n` +
-    `Lanjut ronde berikutnya atau selesai?`;
+    footerLine;
 
   await sendReplyWithFallback(
     telegram,
     claimed.chat_id,
     msg,
     claimed.announce_message_id || 0,
-    buildRoundEndKeyboard(claimed.id),
+    isAuto ? {} : buildRoundEndKeyboard(claimed.id),
     telegram?.token || ''
   );
+
+  if (isAuto) {
+    await advanceOrFinishAfterRound(telegram, claimed.id, telegram?.token || '');
+    return true;
+  }
 
   if (isRemoteStoreConfigured()) {
     await flushDbToRemote().catch(() => {});
@@ -625,11 +720,16 @@ async function runDaduCronTick(telegram, gameId, options = {}) {
       if (isRemoteStoreConfigured()) {
         await flushDbToRemote().catch(() => {});
       }
+      const after = getDaduGameById(gid);
+      if (after && after.status === 'playing') {
+        const nextDelaySec = Math.max(1, Math.ceil((Number(after.round_ends_at || 0) - Date.now()) / 1000) + 1);
+        return { ok: true, timeout: true, started: true, nextDelaySec, mode: 'round' };
+      }
       return { ok: true, timeout: true, done: true };
     }
 
     if (remainingMs <= budgetMs) {
-      await sleep(remainingMs + 200);
+      await sleep(remainingMs + 50);
       if (isRemoteStoreConfigured()) {
         await hydrateDbFromRemote(true).catch(() => {});
       }
@@ -639,12 +739,27 @@ async function runDaduCronTick(telegram, gameId, options = {}) {
         if (isRemoteStoreConfigured()) {
           await flushDbToRemote().catch(() => {});
         }
+        const after = getDaduGameById(gid);
+        if (after && after.status === 'playing') {
+          const nextDelaySec = Math.max(1, Math.ceil((Number(after.round_ends_at || 0) - Date.now()) / 1000) + 1);
+          return { ok: true, timeout: true, started: true, nextDelaySec, mode: 'round' };
+        }
         return { ok: true, timeout: true, done: true };
       }
       return { ok: true, done: true, status: cur?.status || 'missing' };
     }
 
-    return { ok: true, continueChain: true, mode: 'round', remainingMs };
+    // Sleep cleanly before chaining so we never busy-loop on Vercel when remainingMs > budgetMs
+    const sleepBeforeHop = Math.max(1000, Math.min(budgetMs - 2000, remainingMs - 15000));
+    await sleep(sleepBeforeHop);
+    if (isRemoteStoreConfigured()) {
+      await hydrateDbFromRemote(true).catch(() => {});
+    }
+    const curCheck = getDaduGameById(gid);
+    if (!curCheck || curCheck.status !== 'playing') {
+      return { ok: true, done: true, status: curCheck?.status || 'missing' };
+    }
+    return { ok: true, continueChain: true, mode: 'round', remainingMs: Number(curCheck.round_ends_at || 0) - Date.now() };
   }
 
   return { ok: true, done: true };
@@ -798,12 +913,47 @@ async function validateDaduTarget(ctx, rawInput) {
   return { ok: true, chat };
 }
 
-async function launchDaduGameFromDraft(ctx, draft, minutes) {
+function parseClaimTargetInput(rawInput, ownBotUsername = 'spideriz_bot') {
+  const trimmed = String(rawInput || '').trim();
+  if (!trimmed) return { ok: false, reason: 'empty' };
+  if (/^(-|skip|tidak|no|kosong|none)$/i.test(trimmed)) {
+    return { ok: true, claimTarget: '' };
+  }
+  const clean = trimmed
+    .replace(/^https?:\/\/(?:www\.)?(?:t\.me|telegram\.me)\//i, '')
+    .split(/[/?#]/)[0]
+    .replace(/^@+/, '')
+    .trim();
+
+  if (!/^[A-Za-z0-9_]{5,32}$/.test(clean)) {
+    return { ok: false, reason: 'invalid' };
+  }
+
+  const lower = clean.toLowerCase();
+  const ownLower = String(ownBotUsername || 'spideriz_bot').replace(/^@+/, '').toLowerCase();
+  if (lower === 'spideriz_bot' || (ownLower && lower === ownLower)) {
+    return { ok: false, reason: 'self_bot' };
+  }
+
+  return { ok: true, claimTarget: `@${clean}` };
+}
+
+async function launchDaduGameFromDraft(ctx, draft, minutes, maxRounds = 0, claimTarget = '') {
   const mins = Number(minutes);
   if (!Number.isInteger(mins) || mins < 1 || mins > 120) {
+    saveDaduDraft(ctx.from.id, { step: 'duration', duration_min: 0 });
     return ctx.reply(
       'Masukkan angka menit yang valid ya (1 sampai 120), contoh: 10',
       buildDurationKeyboard()
+    );
+  }
+
+  const rounds = Number(maxRounds);
+  if (!Number.isInteger(rounds) || rounds < 1 || rounds > 100) {
+    saveDaduDraft(ctx.from.id, { step: 'rounds' });
+    return ctx.reply(
+      'Masukkan angka berapa kali main yang valid ya (1 sampai 100), contoh: 5x / 10x / 15x / 20x',
+      buildRoundsKeyboard()
     );
   }
 
@@ -817,6 +967,7 @@ async function launchDaduGameFromDraft(ctx, draft, minutes) {
 
   const regEndsAt = Date.now() + mins * 60 * 1000;
   const targetLabel = draft.target_username ? `@${draft.target_username}` : (draft.target_title || draft.target_chat_id);
+  const cleanClaim = String(claimTarget || '').trim();
 
   const game = createDaduGame({
     creator_id: ctx.from.id,
@@ -825,6 +976,8 @@ async function launchDaduGameFromDraft(ctx, draft, minutes) {
     chat_title: draft.target_title,
     chat_type: draft.target_type,
     discussion_chat_id: draft.linked_chat_id || '',
+    max_rounds: rounds,
+    claim_target: cleanClaim,
     duration_min: mins,
     reg_ends_at: regEndsAt
   });
@@ -849,13 +1002,51 @@ async function launchDaduGameFromDraft(ctx, draft, minutes) {
       const delaySec = Math.max(1, Math.ceil((regEndsAt - Date.now()) / 1000) + 1);
       scheduleDaduQStash(updated.id, delaySec, 'tick').catch(() => {});
     }
-    return ctx.reply(`Oke, game dadu dimulai di ${targetLabel}, pendaftaran dibuka selama ${mins} menit (selesai ${formatWibClock(regEndsAt)})`);
+    const claimInfo = cleanClaim ? `, claim hadiah ke ${cleanClaim}` : '';
+    return ctx.reply(`Oke, game dadu dimulai di ${targetLabel}, pendaftaran dibuka selama ${mins} menit, total ${rounds}x main${claimInfo} (selesai ${formatWibClock(regEndsAt)})`);
   } catch (err) {
     updateDaduGame(game.id, { status: 'cancelled' });
     deleteDaduDraft(ctx.from.id);
     console.error(`[${formatWib()}] .dadu post error:`, sanitizeErr(err, ctx?.telegram?.token));
     return ctx.reply('Gue belum jadi admin di sana. Jadiin admin dulu ya, terus ketik .dadu lagi.');
   }
+}
+
+async function promptDaduRoundsStep(ctx, minutes) {
+  const mins = Number(minutes);
+  if (!Number.isInteger(mins) || mins < 1 || mins > 120) {
+    return ctx.reply(
+      'Masukkan angka menit yang valid ya (1 sampai 120), contoh: 10',
+      buildDurationKeyboard()
+    );
+  }
+  saveDaduDraft(ctx.from.id, {
+    step: 'rounds',
+    duration_min: mins
+  });
+  scheduleRemoteSync();
+  return ctx.reply(
+    'Mau main berapa kali?\nPilih tombol di bawah atau ketik manual, contoh: 5x / 10x / 15x / 20x',
+    buildRoundsKeyboard()
+  );
+}
+
+async function promptDaduClaimStep(ctx, rounds) {
+  const r = Number(rounds);
+  if (!Number.isInteger(r) || r < 1 || r > 100) {
+    return ctx.reply(
+      'Masukkan angka berapa kali main yang valid ya (1 sampai 100), contoh: 5x / 10x / 15x / 20x',
+      buildRoundsKeyboard()
+    );
+  }
+  saveDaduDraft(ctx.from.id, {
+    step: `claim:${r}`,
+    claim_target: ''
+  });
+  scheduleRemoteSync();
+  return ctx.reply(
+    'Claim hadiah ke akun/bot Telegram mana?\nKirim username-nya, contoh: @username atau @namabot (bukan bot SPIDERIZ).\nKetik - kalau tanpa claim hadiah.'
+  );
 }
 
 async function handleDaduCommand(ctx, botUsername = 'spideriz_bot') {
@@ -875,7 +1066,9 @@ async function handleDaduCommand(ctx, botUsername = 'spideriz_bot') {
       target_username: '',
       target_title: '',
       target_type: '',
-      linked_chat_id: ''
+      linked_chat_id: '',
+      duration_min: 0,
+      claim_target: ''
     });
     scheduleRemoteSync();
     return ctx.reply('Mau main dadu di channel/grup mana? Kirim username-nya, contoh: @namachannel');
@@ -951,7 +1144,37 @@ async function handleDaduDraftInput(ctx, text) {
       return true;
     }
     const mins = parseInt(durMatch[1], 10);
-    await launchDaduGameFromDraft(ctx, draft, mins);
+    await promptDaduRoundsStep(ctx, mins);
+    return true;
+  }
+
+  if (draft.step === 'rounds') {
+    const roundMatch = trimmed.match(/^(\d+)\s*(?:x|kali|ronde|round|r)?$/i);
+    if (!roundMatch) {
+      await ctx.reply(
+        'Ketik mau main berapa kali ya (contoh: 5x, 10x, 15x, 20x), atau klik salah satu tombol di bawah:',
+        buildRoundsKeyboard()
+      );
+      return true;
+    }
+    const rounds = parseInt(roundMatch[1], 10);
+    await promptDaduClaimStep(ctx, rounds);
+    return true;
+  }
+
+  if (String(draft.step || '').startsWith('claim:')) {
+    const rounds = parseInt(String(draft.step).split(':')[1], 10) || 1;
+    const ownBotUsername = (ctx.botInfo && ctx.botInfo.username) || 'spideriz_bot';
+    const parsed = parseClaimTargetInput(trimmed, ownBotUsername);
+    if (!parsed.ok) {
+      if (parsed.reason === 'self_bot') {
+        await ctx.reply('Jangan pakai bot SPIDERIZ ya! Kirim username akun Telegram atau bot lain untuk claim hadiah, contoh: @username atau @namabot (atau ketik - untuk tanpa claim).');
+        return true;
+      }
+      await ctx.reply('Username tidak valid nih. Kirim username akun/bot Telegram (contoh: @username atau @namabot), atau ketik - untuk tanpa claim hadiah.');
+      return true;
+    }
+    await launchDaduGameFromDraft(ctx, draft, draft.duration_min || 1, rounds, parsed.claimTarget);
     return true;
   }
 
@@ -967,9 +1190,24 @@ async function handleDaduDurationCallback(ctx, minutesStr) {
     const mins = parseInt(minutesStr, 10);
     await ctx.answerCbQuery(`Dipilih: ${mins} menit`).catch(() => {});
     await ctx.editMessageReplyMarkup({ inline_keyboard: [] }).catch(() => {});
-    await launchDaduGameFromDraft(ctx, draft, mins);
+    await promptDaduRoundsStep(ctx, mins);
   } catch (err) {
     console.error(`[${formatWib()}] dadu_dur error:`, sanitizeErr(err, ctx?.telegram?.token));
+  }
+}
+
+async function handleDaduRoundsCallback(ctx, roundsStr) {
+  try {
+    const draft = getDaduDraft(ctx.from.id, true);
+    if (!draft || draft.expired || draft.step !== 'rounds') {
+      return ctx.answerCbQuery('Sesi setup dadu sudah tidak aktif. Ketik .dadu lagi ya.', { show_alert: true });
+    }
+    const rounds = parseInt(roundsStr, 10);
+    await ctx.answerCbQuery(`Dipilih: ${rounds}x main`).catch(() => {});
+    await ctx.editMessageReplyMarkup({ inline_keyboard: [] }).catch(() => {});
+    await promptDaduClaimStep(ctx, rounds);
+  } catch (err) {
+    console.error(`[${formatWib()}] dadu_rounds error:`, sanitizeErr(err, ctx?.telegram?.token));
   }
 }
 
@@ -1103,8 +1341,8 @@ async function handleDaduDiceMessage(ctx) {
     const game = resolvePlayingDaduGameForDice(msg, chatId, ctx.from.id);
     if (!game) return;
 
-    // Grace buffer of 3s so dice sent right before deadline isn't silently dropped
-    if (Number(game.round_ends_at || 0) > 0 && Date.now() > Number(game.round_ends_at) + 3000) {
+    // Tight 500ms grace buffer so expired rounds finalize promptly
+    if (Number(game.round_ends_at || 0) > 0 && Date.now() > Number(game.round_ends_at) + 500) {
       await finalizeRoundTimeout(ctx.telegram, game.id).catch(() => {});
       return;
     }
@@ -1150,31 +1388,37 @@ async function handleDaduDiceMessage(ctx) {
       }
       updateDaduGame(game.id, { winners_json: JSON.stringify(curWinners) });
 
+      const maxRounds = Number(game.max_rounds || 0);
+      const isAuto = maxRounds > 0;
+      const hasMoreRounds = isAuto && Number(game.round_num || 0) < maxRounds;
+      const footerLine = isAuto
+        ? (hasMoreRounds ? `Lanjut ke ronde ${Number(game.round_num || 0) + 1}/${maxRounds}...` : `Semua ${maxRounds} ronde selesai!`)
+        : `Lanjut ronde berikutnya atau selesai?`;
+
       const winText =
         `🎉 MENANG!\n\n` +
         `Keluar ${value}! ${playerLabel} berhasil dapetin angka ${target} 🎲\n` +
         `Jumlah menang: ${winCount}x menang\n\n` +
-        `Lanjut ronde berikutnya atau selesai?`;
+        footerLine;
 
       const targetChatId = isChannelGame ? game.chat_id : chatId;
       const targetReplyId = isChannelGame ? (game.announce_message_id || 0) : msg.message_id;
 
-      const tasks = [
-        sendReplyWithFallback(
-          ctx.telegram,
-          targetChatId,
-          winText,
-          targetReplyId,
-          buildRoundEndKeyboard(game.id),
-          token
-        )
-      ];
-      if (isRemoteStoreConfigured()) {
-        tasks.push(flushDbToRemote().catch(() => {}));
+      await sendReplyWithFallback(
+        ctx.telegram,
+        targetChatId,
+        winText,
+        targetReplyId,
+        isAuto ? {} : buildRoundEndKeyboard(game.id),
+        token
+      );
+      if (isAuto) {
+        await advanceOrFinishAfterRound(ctx.telegram, game.id, token);
+      } else if (isRemoteStoreConfigured()) {
+        await flushDbToRemote().catch(() => {});
       } else {
         scheduleRemoteSync();
       }
-      await Promise.all(tasks);
       return;
     }
 
@@ -1214,31 +1458,37 @@ async function handleDaduDiceMessage(ctx) {
     if (claimFail.changes !== 1) return;
 
     clearGameTimers(game.id);
+    const maxRoundsFail = Number(game.max_rounds || 0);
+    const isAutoFail = maxRoundsFail > 0;
+    const hasMoreFail = isAutoFail && Number(game.round_num || 0) < maxRoundsFail;
+    const failFooter = isAutoFail
+      ? (hasMoreFail ? `Lanjut ke ronde ${Number(game.round_num || 0) + 1}/${maxRoundsFail}...` : `Semua ${maxRoundsFail} ronde selesai!`)
+      : `Lanjut ronde berikutnya atau selesai?`;
+
     const failText =
       `😢 GAGAL!\n\n` +
       `Keluar ${value}, kesempatan 3x lemparan ${playerLabel} sudah habis (target: ${target} 🎲).\n\n` +
-      `Lanjut ronde berikutnya atau selesai?`;
+      failFooter;
 
     const failTargetChatId = isChannelGame ? game.chat_id : chatId;
     const failTargetReplyId = isChannelGame ? (game.announce_message_id || 0) : msg.message_id;
 
-    const failTasks = [
-      sendReplyWithFallback(
-        ctx.telegram,
-        failTargetChatId,
-        failText,
-        failTargetReplyId,
-        buildRoundEndKeyboard(game.id),
-        token
-      )
-    ];
+    await sendReplyWithFallback(
+      ctx.telegram,
+      failTargetChatId,
+      failText,
+      failTargetReplyId,
+      isAutoFail ? {} : buildRoundEndKeyboard(game.id),
+      token
+    );
 
-    if (isRemoteStoreConfigured()) {
-      failTasks.push(flushDbToRemote().catch(() => {}));
+    if (isAutoFail) {
+      await advanceOrFinishAfterRound(ctx.telegram, game.id, token);
+    } else if (isRemoteStoreConfigured()) {
+      await flushDbToRemote().catch(() => {});
     } else {
       scheduleRemoteSync();
     }
-    await Promise.all(failTasks);
   } catch (err) {
     console.error(`[${formatWib()}] dadu dice handler error:`, sanitizeErr(err, token));
   }
@@ -1293,25 +1543,7 @@ async function handleDaduEndCallback(ctx, gameId) {
     await ctx.answerCbQuery('Game dadu selesai!').catch(() => {});
     await ctx.editMessageReplyMarkup({ inline_keyboard: [] }).catch(() => {});
 
-    // Show ONLY the winners from this game session (exclude failed / timed-out / non-winning players)
-    const winners = (Array.isArray(game.winners) ? [...game.winners] : [])
-      .sort((a, b) => Number(b.wins || 0) - Number(a.wins || 0));
-
-    const boardText = winners.length > 0
-      ? `\n\n🏆 Daftar Pemenang:\n` + winners.map((w, i) => {
-          const count = Number(w.wins || 1);
-          return `${i + 1}. ${displayPlayer(w)} — ${count}x menang`;
-        }).join('\n')
-      : `\n\n😔 Belum ada pemenang di game kali ini.`;
-
-    await sendReplyWithFallback(
-      ctx.telegram,
-      game.chat_id,
-      `🏁 GAME DADU SELESAI!\nMakasih udah pada main 🎉${boardText}`,
-      0,
-      {},
-      ctx?.telegram?.token || ''
-    );
+    await finishDaduGameAndAnnounce(ctx.telegram, game, ctx?.telegram?.token || '');
 
     if (isRemoteStoreConfigured()) {
       await flushDbToRemote().catch(() => {});
@@ -1333,6 +1565,7 @@ module.exports = {
   handleDaduCancelCommand,
   handleDaduDraftInput,
   handleDaduDurationCallback,
+  handleDaduRoundsCallback,
   handleDaduJoinCallback,
   handleDaduDiceMessage,
   handleDaduAgainCallback,
