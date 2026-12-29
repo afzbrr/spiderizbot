@@ -1750,11 +1750,15 @@ async function handleStickerCommand(ctx, cmd, argsText) {
       }
       await sendProcessingReply(ctx);
       const timeText = getCurrentWibTimeDot();
-      const pngBuf = await createStikerTeksIpPhotoHD(text, timeText);
-      await ctx.replyWithPhoto(
-        { source: pngBuf, filename: 'fototeksip.png' },
-        { caption: '' }
-      );
+      let pngBuf;
+      try {
+        pngBuf = await createStikerTeksIpPhotoHD(text, timeText);
+      } catch (hdErr) {
+        console.warn('[FOTOTEKSIP] HD 2.5x render failed, fallback ke 2x:', sanitizeErrorMessage(hdErr, resolveBotToken(ctx)));
+        const { png } = await renderStikerTeksIpFlatPng(text, timeText, 2);
+        pngBuf = png;
+      }
+      await sendPhotoFile(ctx, pngBuf, 'fototeksip.png');
       return true;
     }
 
