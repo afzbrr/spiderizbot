@@ -2821,13 +2821,28 @@ async function acquireRemoteLock(lockKey, ttlSec = 120) {
   try {
     const baseUrl = process.env.UPSTASH_REDIS_REST_URL.replace(/\/+$/, '');
     const token = process.env.UPSTASH_REDIS_REST_TOKEN;
-    const res = await axios.get(`${baseUrl}/set/${encodeURIComponent(lockKey)}/1/EX/${Math.max(10, Number(ttlSec) || 120)}/NX`, {
+    const res = await axios.get(`${baseUrl}/set/${encodeURIComponent(lockKey)}/1/EX/${Math.max(5, Number(ttlSec) || 120)}/NX`, {
+      headers: { Authorization: `Bearer ${token}` },
+      timeout: 3500
+    });
+    return Boolean(res.data && res.data.result === 'OK');
+  } catch (_) {
+    return true;
+  }
+}
+
+async function releaseRemoteLock(lockKey) {
+  if (!isRemoteStoreConfigured()) return true;
+  try {
+    const baseUrl = process.env.UPSTASH_REDIS_REST_URL.replace(/\/+$/, '');
+    const token = process.env.UPSTASH_REDIS_REST_TOKEN;
+    await axios.get(`${baseUrl}/del/${encodeURIComponent(lockKey)}`, {
       headers: { Authorization: `Bearer ${token}` },
       timeout: 2500
     });
-    return res.data && res.data.result === 'OK';
-  } catch (_) {
     return true;
+  } catch (_) {
+    return false;
   }
 }
 
@@ -3957,6 +3972,7 @@ module.exports = {
   hydrateDbFromRemote,
   flushDbToRemote,
   acquireRemoteLock,
+  releaseRemoteLock,
   scheduleRemoteSync,
   getGiveawayDraft,
   resetGiveawayDraft,

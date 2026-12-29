@@ -175,44 +175,60 @@ function buildWinnerAnnouncementHtml(quiz) {
 }
 
 async function sendReplyToQuizPost(telegram, quiz, { text, html }) {
-  const isChannel = quiz.chat_type === 'channel';
-  let destChatId = quiz.chat_id;
-  let replyMsgId = Number(quiz.message_id) || undefined;
+  const destChatId = quiz.chat_id;
+  const replyMsgId = Number(quiz.message_id) > 0 ? Number(quiz.message_id) : undefined;
+  const content = html || text;
+  const plainText = text || String(html || '').replace(/<[^>]+>/g, '');
 
-  if (isChannel) {
-    if (quiz.discussion_chat_id) {
-      destChatId = quiz.discussion_chat_id;
-      replyMsgId = Number(quiz.discussion_msg_id) > 0 ? Number(quiz.discussion_msg_id) : undefined;
-    } else {
-      replyMsgId = undefined;
+  const attempts = [];
+  if (replyMsgId) {
+    attempts.push({
+      body: content,
+      opts: {
+        parse_mode: html ? 'HTML' : undefined,
+        reply_parameters: { message_id: replyMsgId, allow_sending_without_reply: true }
+      }
+    });
+  }
+  attempts.push({
+    body: content,
+    opts: {
+      parse_mode: html ? 'HTML' : undefined
     }
+  });
+  if (html && plainText && plainText !== content) {
+    attempts.push({
+      body: plainText,
+      opts: replyMsgId
+        ? { reply_parameters: { message_id: replyMsgId, allow_sending_without_reply: true } }
+        : {}
+    });
+    attempts.push({
+      body: plainText,
+      opts: {}
+    });
   }
 
-  const baseOpts = {
-    parse_mode: html ? 'HTML' : undefined,
-    reply_parameters: replyMsgId ? { message_id: replyMsgId, allow_sending_without_reply: true } : undefined
-  };
-
-  try {
-    await telegram.sendMessage(destChatId, html || text, baseOpts);
-    return true;
-  } catch (_) {
-    if (isChannel && destChatId !== quiz.chat_id) {
-      try {
-        await telegram.sendMessage(quiz.chat_id, html || text, {
-          parse_mode: html ? 'HTML' : undefined
-        });
-        return true;
-      } catch (_2) {}
+  let lastErr = null;
+  for (const attempt of attempts) {
+    try {
+      await telegram.sendMessage(destChatId, attempt.body, attempt.opts);
+      return true;
+    } catch (err) {
+      lastErr = err;
     }
   }
+  console.error(
+    `[${formatWib()}] Quiz sendReplyToQuizPost failed (chat=${destChatId}, msg=${replyMsgId || 0}):`,
+    sanitizeQuizErr(lastErr, telegram?.token)
+  );
   return false;
 }
 
 // Text-only winner announcement (NO profile photo; avatars appear natively inside Telegram poll choices!)
 async function announceQuizWinner(telegram, quiz) {
   const html = buildWinnerAnnouncementHtml(quiz);
-  await sendReplyToQuizPost(telegram, quiz, { html });
+  const postedToTarget = await sendReplyToQuizPost(telegram, quiz, { html });
 
   try {
     const uname = String(quiz.winner_username || '').replace(/^@+/, '').trim();
@@ -221,13 +237,16 @@ async function announceQuizWinner(telegram, quiz) {
       ? escapeHtml(quiz.winner_name || 'Pemenang')
       : `<a href="tg://user?id=${quiz.winner_id}">${escapeHtml(quiz.winner_name || 'Pemenang')}</a>`;
     const targetDisp = quiz.chat_username ? `@${quiz.chat_username}` : (quiz.chat_title || quiz.chat_id);
+    const statusNote = postedToTarget
+      ? ''
+      : '\n\n⚠️ Gagal mengirim pengumuman ke channel/grup. Pastikan bot masih admin dengan izin kirim pesan.';
 
     await telegram.sendMessage(
       Number(quiz.creator_id),
       `🏆 Quiz kamu di ${escapeHtml(targetDisp)} sudah ada pemenangnya!\n\n` +
       `Nama: ${creatorNameDisplay}\n` +
       `Username: ${uname ? `@${escapeHtml(uname)}` : '-'}\n` +
-      `Timer jawab: ${timerStr}`,
+      `Timer jawab: ${timerStr}${statusNote}`,
       { parse_mode: 'HTML' }
     );
   } catch (_) {}

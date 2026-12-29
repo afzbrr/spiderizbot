@@ -2612,6 +2612,7 @@ app.all('/api/cron/dadu', async (req, res) => {
         budgetMs: 45000,
         intervalMs: 2000
       });
+      consumePendingDaduStarts(gameId);
       if (result && result.continueChain) {
         await triggerDaduCronNextHop(gameId, result.mode || mode).catch(() => {});
       } else if (result && result.started && result.nextDelaySec) {
@@ -2651,6 +2652,14 @@ async function handleTelegramWebhook(req, res) {
     }
     if (!update || typeof update !== 'object') {
       return res.status(200).json({ ok: true });
+    }
+
+    // Deduplicate retried Telegram webhook deliveries across Vercel instances
+    if (IS_VERCEL && isRemoteStoreConfigured() && typeof update.update_id === 'number') {
+      const claimedUpdate = await acquireRemoteLock(`tg_upd:${update.update_id}`, 120);
+      if (!claimedUpdate) {
+        return res.status(200).json({ ok: true, dedup: true });
+      }
     }
 
     // Fast-path Tap Emoji inline_query, chosen_inline_result, and te: callback_query (no full DB snapshot lag!)

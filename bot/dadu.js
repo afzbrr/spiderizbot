@@ -8,6 +8,8 @@ const {
   scheduleRemoteSync,
   flushDbToRemote,
   hydrateDbFromRemote,
+  acquireRemoteLock,
+  releaseRemoteLock,
   getSetting,
   isRemoteStoreConfigured,
   getDaduDraft,
@@ -35,6 +37,8 @@ const daduRoundTimers = new Map();
 const daduLastEditAt = new Map();
 const daduLastRenderedText = new Map();
 const daduRetryAfterUntil = new Map();
+const daduLocalOnce = new Map();
+const daduLocalLeases = new Set();
 const pendingDaduStarts = [];
 let customWebhookUrlResolver = null;
 
@@ -42,8 +46,55 @@ function setDaduWebhookUrlResolver(fn) {
   customWebhookUrlResolver = typeof fn === 'function' ? fn : null;
 }
 
-function consumePendingDaduStarts() {
-  return pendingDaduStarts.splice(0, pendingDaduStarts.length);
+function consumePendingDaduStarts(onlyGameId = null) {
+  if (onlyGameId === null || onlyGameId === undefined) {
+    return pendingDaduStarts.splice(0, pendingDaduStarts.length);
+  }
+  const target = String(onlyGameId);
+  const matched = [];
+  for (let i = pendingDaduStarts.length - 1; i >= 0; i--) {
+    if (String(pendingDaduStarts[i].gameId) === target) {
+      matched.unshift(pendingDaduStarts.splice(i, 1)[0]);
+    }
+  }
+  return matched;
+}
+
+function pruneLocalOnce(now = Date.now()) {
+  if (daduLocalOnce.size < 200) return;
+  for (const [k, exp] of daduLocalOnce.entries()) {
+    if (exp <= now) daduLocalOnce.delete(k);
+  }
+}
+
+async function claimDaduOnce(key, ttlSec = 60) {
+  const fullKey = `dadu_once:${key}`;
+  const now = Date.now();
+  pruneLocalOnce(now);
+  const existingExp = Number(daduLocalOnce.get(fullKey) || 0);
+  if (existingExp > now) return false;
+  daduLocalOnce.set(fullKey, now + Math.max(5, Number(ttlSec) || 60) * 1000);
+  const ok = await acquireRemoteLock(fullKey, ttlSec);
+  if (!ok) return false;
+  return true;
+}
+
+async function tryAcquireDaduLease(key, ttlSec = 50) {
+  const fullKey = `dadu_lease:${key}`;
+  if (daduLocalLeases.has(fullKey)) return false;
+  daduLocalLeases.add(fullKey);
+  const ok = await acquireRemoteLock(fullKey, ttlSec);
+  if (!ok) {
+    daduLocalLeases.delete(fullKey);
+    return false;
+  }
+  return true;
+}
+
+async function releaseDaduLease(key) {
+  const fullKey = `dadu_lease:${key}`;
+  daduLocalLeases.delete(fullKey);
+  await releaseRemoteLock(fullKey).catch(() => {});
 }
 
 function sleep(ms) {
@@ -390,13 +441,33 @@ function scheduleDaduRoundTimer(telegram, game) {
   daduRoundTimers.set(key, t);
 }
 
-async function pickPlayerAndStartRound(telegram, game, skipDelay = false) {
-  const list = game.participants || [];
-  if (list.length === 0) return;
+async function pickPlayerAndStartRound(telegram, game, optionsOrSkip = false) {
+  const opts = typeof optionsOrSkip === 'object' && optionsOrSkip !== null
+    ? optionsOrSkip
+    : { skipDelay: Boolean(optionsOrSkip), skipPendingPush: false };
+  const skipDelay = Boolean(opts.skipDelay);
+  const skipPendingPush = Boolean(opts.skipPendingPush);
+
+  const freshBefore = getDaduGameById(game.id) || game;
+  const list = freshBefore.participants || [];
+  if (list.length === 0) return null;
+
+  const nextRoundNum = Number(freshBefore.round_num || 0) + 1;
+  // Distributed one-shot lock: strictly ONE player & ONE announcement per round number!
+  const gotStartLock = await claimDaduOnce(`${freshBefore.id}:start_r${nextRoundNum}`, 90);
+  if (!gotStartLock) return null;
+
+  // Double-check DB after lock in case another worker already started this round
+  const freshAfterLock = getDaduGameById(freshBefore.id);
+  if (!freshAfterLock) return null;
+  if (freshAfterLock.status === 'finished' || freshAfterLock.status === 'cancelled') return null;
+  if (freshAfterLock.status === 'playing' && Number(freshAfterLock.round_num || 0) >= nextRoundNum) {
+    return null;
+  }
 
   // Post "🔍 Nyari pemain..." with snappy 0.8s reveal delay
   try {
-    await sendToGameChat(telegram, game, '🔍 Nyari pemain...');
+    await sendToGameChat(telegram, freshAfterLock, '🔍 Nyari pemain...');
   } catch (_) {}
 
   if (!skipDelay) {
@@ -404,18 +475,19 @@ async function pickPlayerAndStartRound(telegram, game, skipDelay = false) {
   }
 
   // Fair shuffle-bag rotation: everyone plays once before repeating, and never back-to-back if 2+ players
-  const prevPlayerId = String(game.current_player_id || '');
-  const prevPickedIds = Array.isArray(game.picked_ids) ? game.picked_ids.map(String) : [];
-  const validIds = new Set(list.map((p) => String(p.id)));
+  const curPlayers = freshAfterLock.participants || list;
+  const prevPlayerId = String(freshAfterLock.current_player_id || '');
+  const prevPickedIds = Array.isArray(freshAfterLock.picked_ids) ? freshAfterLock.picked_ids.map(String) : [];
+  const validIds = new Set(curPlayers.map((p) => String(p.id)));
   let pickedSet = new Set(prevPickedIds.filter((id) => validIds.has(id)));
   if (prevPlayerId && validIds.has(prevPlayerId)) pickedSet.add(prevPlayerId);
 
-  let candidates = list.filter((p) => !pickedSet.has(String(p.id)));
+  let candidates = curPlayers.filter((p) => !pickedSet.has(String(p.id)));
   if (candidates.length === 0) {
     pickedSet = new Set();
-    candidates = list.length > 1
-      ? list.filter((p) => String(p.id) !== prevPlayerId)
-      : list;
+    candidates = curPlayers.length > 1
+      ? curPlayers.filter((p) => String(p.id) !== prevPlayerId)
+      : curPlayers;
   }
 
   const pickedIdx = crypto.randomInt(candidates.length);
@@ -424,18 +496,17 @@ async function pickPlayerAndStartRound(telegram, game, skipDelay = false) {
   const nextPickedIds = Array.from(pickedSet);
 
   // Never repeat the exact same target number back-to-back
-  const prevTarget = Number(game.target_number || 0);
+  const prevTarget = Number(freshAfterLock.target_number || 0);
   const targetPool = [1, 2, 3, 4, 5, 6].filter((n) => n !== prevTarget);
   const targetNum = targetPool[crypto.randomInt(targetPool.length)];
   const roundEndsAt = Date.now() + DADU_ROUND_DURATION_MS;
-  const nextRoundNum = Number(game.round_num || 0) + 1;
 
-  const isChannel = game.chat_type === 'channel';
+  const isChannel = freshAfterLock.chat_type === 'channel';
   const whereText = isChannel
     ? 'Lempar dadunya di komen postingan ini!'
     : 'Lempar dadunya langsung di grup ini!';
 
-  const maxRounds = Number(game.max_rounds || 0);
+  const maxRounds = Number(freshAfterLock.max_rounds || 0);
   const roundLabel = maxRounds > 0 ? `Ronde ${nextRoundNum}/${maxRounds}\n` : '';
   const challengeText =
     `${roundLabel}` +
@@ -447,14 +518,14 @@ async function pickPlayerAndStartRound(telegram, game, skipDelay = false) {
 
   let sentAnnounce = null;
   try {
-    sentAnnounce = await telegram.sendMessage(game.chat_id, challengeText);
+    sentAnnounce = await telegram.sendMessage(freshAfterLock.chat_id, challengeText);
   } catch (_) {
     try {
-      sentAnnounce = await sendToGameChat(telegram, game, challengeText);
+      sentAnnounce = await sendToGameChat(telegram, freshAfterLock, challengeText);
     } catch (_2) {}
   }
 
-  const updated = updateDaduGame(game.id, {
+  const updated = updateDaduGame(freshAfterLock.id, {
     status: 'playing',
     current_player_id: String(player.id),
     current_player_name: String(player.first_name || 'Pemain'),
@@ -470,7 +541,9 @@ async function pickPlayerAndStartRound(telegram, game, skipDelay = false) {
 
   scheduleDaduRoundTimer(telegram, updated);
   if (IS_VERCEL) {
-    pendingDaduStarts.push({ gameId: updated.id, mode: 'round' });
+    if (!skipPendingPush) {
+      pendingDaduStarts.push({ gameId: updated.id, mode: 'round' });
+    }
     scheduleDaduQStash(updated.id, Math.max(1, Math.ceil(DADU_ROUND_DURATION_MS / 1000) + 1), 'round').catch(() => {});
   }
   if (isRemoteStoreConfigured()) {
@@ -481,9 +554,20 @@ async function pickPlayerAndStartRound(telegram, game, skipDelay = false) {
   return updated;
 }
 
-async function closeRegistrationAndStart(telegram, gameId) {
+async function closeRegistrationAndStart(telegram, gameId, fromCron = false) {
+  const gotLock = await claimDaduOnce(`${gameId}:close_reg`, 90);
+  if (!gotLock) return false;
+
+  if (isRemoteStoreConfigured()) {
+    await hydrateDbFromRemote(true, true).catch(() => {});
+  }
+
   const claimed = claimDaduRegistrationCloseAtomically(gameId);
   if (!claimed) return false;
+
+  if (isRemoteStoreConfigured()) {
+    await flushDbToRemote().catch(() => {});
+  }
 
   if (daduRegTimers.has(String(gameId))) {
     clearTimeout(daduRegTimers.get(String(gameId)));
@@ -533,11 +617,14 @@ async function closeRegistrationAndStart(telegram, gameId) {
     return true;
   }
 
-  await pickPlayerAndStartRound(telegram, claimed);
+  await pickPlayerAndStartRound(telegram, claimed, { skipPendingPush: fromCron });
   return true;
 }
 
 async function finishDaduGameAndAnnounce(telegram, game, token = '') {
+  const gotFinishLock = await claimDaduOnce(`${game.id}:finish`, 120);
+  if (!gotFinishLock) return false;
+
   // Show ONLY the winners from this game session (exclude failed / timed-out / non-winning players)
   const winners = (Array.isArray(game.winners) ? [...game.winners] : [])
     .sort((a, b) => Number(b.wins || 0) - Number(a.wins || 0));
@@ -569,40 +656,64 @@ async function finishDaduGameAndAnnounce(telegram, game, token = '') {
     {},
     token || telegram?.token || ''
   );
+  return true;
 }
 
-async function advanceOrFinishAfterRound(telegram, gameId, token = '') {
+async function advanceOrFinishAfterRound(telegram, gameId, token = '', fromCron = false) {
   const g = getDaduGameById(gameId);
   if (!g) return { mode: 'missing' };
   const maxRounds = Number(g.max_rounds || 0);
   if (maxRounds <= 0) return { mode: 'manual' };
+  const curRoundNum = Number(g.round_num || 0);
 
-  if (Number(g.round_num || 0) >= maxRounds) {
+  if (curRoundNum >= maxRounds) {
     const claimEnd = db.prepare(
-      "UPDATE dadu_games SET status = 'finished', round_ends_at = 0, updated_at = ? WHERE id = ? AND status = 'round_end'"
-    ).run(Date.now(), Number(g.id));
+      "UPDATE dadu_games SET status = 'finished', round_ends_at = 0, updated_at = ? WHERE id = ? AND status = 'round_end' AND round_num = ?"
+    ).run(Date.now(), Number(g.id), curRoundNum);
     if (claimEnd.changes !== 1) return { mode: 'already_done' };
     clearGameTimers(g.id);
-    await finishDaduGameAndAnnounce(telegram, g, token);
     if (isRemoteStoreConfigured()) {
       await flushDbToRemote().catch(() => {});
-    } else {
+    }
+    await finishDaduGameAndAnnounce(telegram, g, token);
+    if (!isRemoteStoreConfigured()) {
       scheduleRemoteSync();
     }
     return { mode: 'finished' };
   }
 
   const claimNext = db.prepare(
-    "UPDATE dadu_games SET status = 'picking', updated_at = ? WHERE id = ? AND status = 'round_end'"
-  ).run(Date.now(), Number(g.id));
+    "UPDATE dadu_games SET status = 'picking', updated_at = ? WHERE id = ? AND status = 'round_end' AND round_num = ?"
+  ).run(Date.now(), Number(g.id), curRoundNum);
   if (claimNext.changes !== 1) return { mode: 'already_picking' };
-  const updated = await pickPlayerAndStartRound(telegram, getDaduGameById(g.id));
+  if (isRemoteStoreConfigured()) {
+    await flushDbToRemote().catch(() => {});
+  }
+  const updated = await pickPlayerAndStartRound(telegram, getDaduGameById(g.id), { skipPendingPush: fromCron });
   return { mode: 'next_round', game: updated };
 }
 
-async function finalizeRoundTimeout(telegram, gameId) {
+async function finalizeRoundTimeout(telegram, gameId, fromCron = false) {
+  const pre = getDaduGameById(gameId);
+  if (!pre || pre.status !== 'playing') return false;
+  const rNum = Number(pre.round_num || 0);
+
+  const gotEndLock = await claimDaduOnce(`${gameId}:end_r${rNum}`, 90);
+  if (!gotEndLock) return false;
+
+  if (isRemoteStoreConfigured()) {
+    await hydrateDbFromRemote(true, true).catch(() => {});
+  }
+
+  const cur = getDaduGameById(gameId);
+  if (!cur || cur.status !== 'playing' || Number(cur.round_num || 0) !== rNum) return false;
+
   const claimed = claimDaduRoundTimeoutAtomically(gameId);
   if (!claimed) return false;
+
+  if (isRemoteStoreConfigured()) {
+    await flushDbToRemote().catch(() => {});
+  }
 
   if (daduRoundTimers.has(String(gameId))) {
     clearTimeout(daduRoundTimers.get(String(gameId)));
@@ -634,13 +745,11 @@ async function finalizeRoundTimeout(telegram, gameId) {
   );
 
   if (isAuto) {
-    await advanceOrFinishAfterRound(telegram, claimed.id, telegram?.token || '');
+    await advanceOrFinishAfterRound(telegram, claimed.id, telegram?.token || '', fromCron);
     return true;
   }
 
-  if (isRemoteStoreConfigured()) {
-    await flushDbToRemote().catch(() => {});
-  } else {
+  if (!isRemoteStoreConfigured()) {
     scheduleRemoteSync();
   }
   return true;
@@ -670,7 +779,7 @@ async function runDaduCronTick(telegram, gameId, options = {}) {
   if (!gid || !telegram) return { ok: false, reason: 'invalid_args' };
 
   if (isRemoteStoreConfigured()) {
-    await hydrateDbFromRemote(true).catch(() => {});
+    await hydrateDbFromRemote(true, true).catch(() => {});
   }
 
   let game = getDaduGameById(gid);
@@ -679,70 +788,67 @@ async function runDaduCronTick(telegram, gameId, options = {}) {
   }
 
   if (game.status === 'registering') {
-    while (true) {
-      const tickStart = Date.now();
-      game = getDaduGameById(gid);
-      if (!game || game.status !== 'registering') {
-        return { ok: true, done: true, status: game?.status || 'missing' };
-      }
+    const leaseKey = `${gid}:reg_tick`;
+    const gotLease = await tryAcquireDaduLease(leaseKey, Math.ceil(budgetMs / 1000) + 10);
+    if (!gotLease) {
+      return { ok: true, skipped: true, reason: 'reg_tick_busy' };
+    }
+    try {
+      while (true) {
+        const tickStart = Date.now();
+        game = getDaduGameById(gid);
+        if (!game || game.status !== 'registering') {
+          return { ok: true, done: true, status: game?.status || 'missing' };
+        }
 
-      const remainingMs = Number(game.reg_ends_at || 0) - Date.now();
-      if (remainingMs <= 0) {
-        await closeRegistrationAndStart(telegram, gid).catch(() => {});
+        const remainingMs = Number(game.reg_ends_at || 0) - Date.now();
+        if (remainingMs <= 0) {
+          await closeRegistrationAndStart(telegram, gid, true).catch(() => {});
+          if (isRemoteStoreConfigured()) {
+            await flushDbToRemote().catch(() => {});
+          }
+          const after = getDaduGameById(gid);
+          if (after && after.status === 'playing') {
+            const nextDelaySec = Math.max(1, Math.ceil((Number(after.round_ends_at || 0) - Date.now()) / 1000) + 1);
+            return { ok: true, closed: true, started: true, nextDelaySec, mode: 'round' };
+          }
+          return { ok: true, closed: true, done: true };
+        }
+
+        if (options.updateClock !== false) {
+          await editRegistrationClockTick(telegram, gid, true).catch(() => {});
+        }
+
+        const elapsed = Date.now() - startedAt;
+        if (elapsed >= budgetMs) {
+          return { ok: true, continueChain: true, mode: 'tick', remainingMs };
+        }
+
+        // Drift-free wait overlapped with remote hydrate so Redis sync adds zero lag to the countdown
+        const targetWait = Math.max(250, intervalMs - (Date.now() - tickStart));
+        const sleepMs = Math.min(targetWait, remainingMs + 50, Math.max(250, budgetMs - elapsed + 100));
+        const waitTasks = [sleep(sleepMs)];
         if (isRemoteStoreConfigured()) {
-          await flushDbToRemote().catch(() => {});
+          waitTasks.push(hydrateDbFromRemote(true).catch(() => {}));
         }
-        const after = getDaduGameById(gid);
-        if (after && after.status === 'playing') {
-          const nextDelaySec = Math.max(1, Math.ceil((Number(after.round_ends_at || 0) - Date.now()) / 1000) + 1);
-          return { ok: true, closed: true, started: true, nextDelaySec, mode: 'round' };
-        }
-        return { ok: true, closed: true, done: true };
+        await Promise.all(waitTasks);
       }
-
-      if (options.updateClock !== false) {
-        await editRegistrationClockTick(telegram, gid, true).catch(() => {});
-      }
-
-      const elapsed = Date.now() - startedAt;
-      if (elapsed >= budgetMs) {
-        return { ok: true, continueChain: true, mode: 'tick', remainingMs };
-      }
-
-      // Drift-free wait overlapped with remote hydrate so Redis sync adds zero lag to the countdown
-      const targetWait = Math.max(250, intervalMs - (Date.now() - tickStart));
-      const sleepMs = Math.min(targetWait, remainingMs + 50, Math.max(250, budgetMs - elapsed + 100));
-      const waitTasks = [sleep(sleepMs)];
-      if (isRemoteStoreConfigured()) {
-        waitTasks.push(hydrateDbFromRemote(true).catch(() => {}));
-      }
-      await Promise.all(waitTasks);
+    } finally {
+      await releaseDaduLease(leaseKey);
     }
   }
 
   if (game.status === 'playing') {
-    const remainingMs = Number(game.round_ends_at || 0) - Date.now();
-    if (remainingMs <= 0) {
-      await finalizeRoundTimeout(telegram, gid).catch(() => {});
-      if (isRemoteStoreConfigured()) {
-        await flushDbToRemote().catch(() => {});
-      }
-      const after = getDaduGameById(gid);
-      if (after && after.status === 'playing') {
-        const nextDelaySec = Math.max(1, Math.ceil((Number(after.round_ends_at || 0) - Date.now()) / 1000) + 1);
-        return { ok: true, timeout: true, started: true, nextDelaySec, mode: 'round' };
-      }
-      return { ok: true, timeout: true, done: true };
+    const startRoundNum = Number(game.round_num || 0);
+    const roundLeaseKey = `${gid}:round_tick_${startRoundNum}`;
+    const gotLease = await tryAcquireDaduLease(roundLeaseKey, Math.ceil(budgetMs / 1000) + 10);
+    if (!gotLease) {
+      return { ok: true, skipped: true, reason: 'round_tick_busy' };
     }
-
-    if (remainingMs <= budgetMs) {
-      await sleep(remainingMs + 50);
-      if (isRemoteStoreConfigured()) {
-        await hydrateDbFromRemote(true).catch(() => {});
-      }
-      const cur = getDaduGameById(gid);
-      if (cur && cur.status === 'playing' && Date.now() >= Number(cur.round_ends_at || 0)) {
-        await finalizeRoundTimeout(telegram, gid).catch(() => {});
+    try {
+      const remainingMs = Number(game.round_ends_at || 0) - Date.now();
+      if (remainingMs <= 0) {
+        await finalizeRoundTimeout(telegram, gid, true).catch(() => {});
         if (isRemoteStoreConfigured()) {
           await flushDbToRemote().catch(() => {});
         }
@@ -753,20 +859,47 @@ async function runDaduCronTick(telegram, gameId, options = {}) {
         }
         return { ok: true, timeout: true, done: true };
       }
-      return { ok: true, done: true, status: cur?.status || 'missing' };
-    }
 
-    // Sleep cleanly before chaining so we never busy-loop on Vercel when remainingMs > budgetMs
-    const sleepBeforeHop = Math.max(1000, Math.min(budgetMs - 2000, remainingMs - 15000));
-    await sleep(sleepBeforeHop);
-    if (isRemoteStoreConfigured()) {
-      await hydrateDbFromRemote(true).catch(() => {});
+      if (remainingMs <= budgetMs) {
+        await sleep(remainingMs + 50);
+        if (isRemoteStoreConfigured()) {
+          await hydrateDbFromRemote(true, true).catch(() => {});
+        }
+        const cur = getDaduGameById(gid);
+        if (
+          cur &&
+          cur.status === 'playing' &&
+          Number(cur.round_num || 0) === startRoundNum &&
+          Date.now() >= Number(cur.round_ends_at || 0)
+        ) {
+          await finalizeRoundTimeout(telegram, gid, true).catch(() => {});
+          if (isRemoteStoreConfigured()) {
+            await flushDbToRemote().catch(() => {});
+          }
+          const after = getDaduGameById(gid);
+          if (after && after.status === 'playing') {
+            const nextDelaySec = Math.max(1, Math.ceil((Number(after.round_ends_at || 0) - Date.now()) / 1000) + 1);
+            return { ok: true, timeout: true, started: true, nextDelaySec, mode: 'round' };
+          }
+          return { ok: true, timeout: true, done: true };
+        }
+        return { ok: true, done: true, status: cur?.status || 'missing' };
+      }
+
+      // Sleep cleanly before chaining so we never busy-loop on Vercel when remainingMs > budgetMs
+      const sleepBeforeHop = Math.max(1000, Math.min(budgetMs - 2000, remainingMs - 15000));
+      await sleep(sleepBeforeHop);
+      if (isRemoteStoreConfigured()) {
+        await hydrateDbFromRemote(true, true).catch(() => {});
+      }
+      const curCheck = getDaduGameById(gid);
+      if (!curCheck || curCheck.status !== 'playing' || Number(curCheck.round_num || 0) !== startRoundNum) {
+        return { ok: true, done: true, status: curCheck?.status || 'missing' };
+      }
+      return { ok: true, continueChain: true, mode: 'round', remainingMs: Number(curCheck.round_ends_at || 0) - Date.now() };
+    } finally {
+      await releaseDaduLease(roundLeaseKey);
     }
-    const curCheck = getDaduGameById(gid);
-    if (!curCheck || curCheck.status !== 'playing') {
-      return { ok: true, done: true, status: curCheck?.status || 'missing' };
-    }
-    return { ok: true, continueChain: true, mode: 'round', remainingMs: Number(curCheck.round_ends_at || 0) - Date.now() };
   }
 
   return { ok: true, done: true };
@@ -1419,6 +1552,14 @@ async function handleDaduDiceMessage(ctx) {
     // ONLY count dice from the currently selected player!
     if (String(ctx.from.id) !== String(game.current_player_id)) return;
 
+    // Deduplicate identical Telegram dice messages across webhook retries
+    if (msg.message_id) {
+      const gotDice = await claimDaduOnce(`${game.id}:dice_${msg.message_id}`, 120);
+      if (!gotDice) return;
+    }
+
+    const curRoundNum = Number(game.round_num || 0);
+    const curPlayerId = String(game.current_player_id || '');
     const value = Number(msg.dice.value || 0);
     const target = Number(game.target_number || 0);
     const playerLabel = displayPlayer({
@@ -1427,12 +1568,15 @@ async function handleDaduDiceMessage(ctx) {
     });
     const isChannelGame = game.chat_type === 'channel';
 
-    console.log(`[${formatWib()}] [DADU] game=${game.id} chat=${chatId} from=${ctx.from.id} dice=${value} target=${target} left=${game.attempts_left}`);
+    console.log(`[${formatWib()}] [DADU] game=${game.id} r=${curRoundNum} chat=${chatId} from=${ctx.from.id} dice=${value} target=${target} left=${game.attempts_left}`);
 
     if (value === target) {
+      const gotEndLock = await claimDaduOnce(`${game.id}:end_r${curRoundNum}`, 90);
+      if (!gotEndLock) return;
+
       const claimWin = db.prepare(
-        "UPDATE dadu_games SET status = 'round_end', round_ends_at = 0, updated_at = ? WHERE id = ? AND status = 'playing'"
-      ).run(Date.now(), Number(game.id));
+        "UPDATE dadu_games SET status = 'round_end', round_ends_at = 0, updated_at = ? WHERE id = ? AND status = 'playing' AND round_num = ? AND current_player_id = ?"
+      ).run(Date.now(), Number(game.id), curRoundNum, curPlayerId);
       if (claimWin.changes !== 1) return;
 
       clearGameTimers(game.id);
@@ -1456,12 +1600,15 @@ async function handleDaduDiceMessage(ctx) {
         });
       }
       updateDaduGame(game.id, { winners_json: JSON.stringify(curWinners) });
+      if (isRemoteStoreConfigured()) {
+        await flushDbToRemote().catch(() => {});
+      }
 
       const maxRounds = Number(game.max_rounds || 0);
       const isAuto = maxRounds > 0;
-      const hasMoreRounds = isAuto && Number(game.round_num || 0) < maxRounds;
+      const hasMoreRounds = isAuto && curRoundNum < maxRounds;
       const footerLine = isAuto
-        ? (hasMoreRounds ? `Lanjut ke ronde ${Number(game.round_num || 0) + 1}/${maxRounds}...` : `Semua ${maxRounds} ronde selesai!`)
+        ? (hasMoreRounds ? `Lanjut ke ronde ${curRoundNum + 1}/${maxRounds}...` : `Semua ${maxRounds} ronde selesai!`)
         : `Lanjut ronde berikutnya atau selesai?`;
 
       const winText =
@@ -1483,9 +1630,7 @@ async function handleDaduDiceMessage(ctx) {
       );
       if (isAuto) {
         await advanceOrFinishAfterRound(ctx.telegram, game.id, token);
-      } else if (isRemoteStoreConfigured()) {
-        await flushDbToRemote().catch(() => {});
-      } else {
+      } else if (!isRemoteStoreConfigured()) {
         scheduleRemoteSync();
       }
       return;
@@ -1493,8 +1638,8 @@ async function handleDaduDiceMessage(ctx) {
 
     // Atomic decrement so rapid consecutive dice throws always count accurately toward 3x limit
     const dec = db.prepare(
-      "UPDATE dadu_games SET attempts_left = MAX(0, attempts_left - 1), updated_at = ? WHERE id = ? AND status = 'playing'"
-    ).run(Date.now(), Number(game.id));
+      "UPDATE dadu_games SET attempts_left = MAX(0, attempts_left - 1), updated_at = ? WHERE id = ? AND status = 'playing' AND round_num = ? AND current_player_id = ?"
+    ).run(Date.now(), Number(game.id), curRoundNum, curPlayerId);
     if (dec.changes !== 1) return;
 
     const afterRoll = getDaduGameById(game.id);
@@ -1521,17 +1666,24 @@ async function handleDaduDiceMessage(ctx) {
     }
 
     // All 3 rolls failed! Atomically close round and send GAGAL directly in the channel/group.
+    const gotEndLock = await claimDaduOnce(`${game.id}:end_r${curRoundNum}`, 90);
+    if (!gotEndLock) return;
+
     const claimFail = db.prepare(
-      "UPDATE dadu_games SET status = 'round_end', attempts_left = 0, round_ends_at = 0, updated_at = ? WHERE id = ? AND status = 'playing'"
-    ).run(Date.now(), Number(game.id));
+      "UPDATE dadu_games SET status = 'round_end', attempts_left = 0, round_ends_at = 0, updated_at = ? WHERE id = ? AND status = 'playing' AND round_num = ? AND current_player_id = ?"
+    ).run(Date.now(), Number(game.id), curRoundNum, curPlayerId);
     if (claimFail.changes !== 1) return;
+
+    if (isRemoteStoreConfigured()) {
+      await flushDbToRemote().catch(() => {});
+    }
 
     clearGameTimers(game.id);
     const maxRoundsFail = Number(game.max_rounds || 0);
     const isAutoFail = maxRoundsFail > 0;
-    const hasMoreFail = isAutoFail && Number(game.round_num || 0) < maxRoundsFail;
+    const hasMoreFail = isAutoFail && curRoundNum < maxRoundsFail;
     const failFooter = isAutoFail
-      ? (hasMoreFail ? `Lanjut ke ronde ${Number(game.round_num || 0) + 1}/${maxRoundsFail}...` : `Semua ${maxRoundsFail} ronde selesai!`)
+      ? (hasMoreFail ? `Lanjut ke ronde ${curRoundNum + 1}/${maxRoundsFail}...` : `Semua ${maxRoundsFail} ronde selesai!`)
       : `Lanjut ronde berikutnya atau selesai?`;
 
     const failText =
@@ -1553,9 +1705,7 @@ async function handleDaduDiceMessage(ctx) {
 
     if (isAutoFail) {
       await advanceOrFinishAfterRound(ctx.telegram, game.id, token);
-    } else if (isRemoteStoreConfigured()) {
-      await flushDbToRemote().catch(() => {});
-    } else {
+    } else if (!isRemoteStoreConfigured()) {
       scheduleRemoteSync();
     }
   } catch (err) {
@@ -1577,11 +1727,19 @@ async function handleDaduAgainCallback(ctx, gameId) {
     if (!game.participants || game.participants.length === 0) {
       return ctx.answerCbQuery('Daftar peserta kosong.', { show_alert: true });
     }
+    const curRoundNum = Number(game.round_num || 0);
+    const gotAgainLock = await claimDaduOnce(`${game.id}:again_r${curRoundNum}`, 60);
+    if (!gotAgainLock) {
+      return ctx.answerCbQuery('Ronde sudah berjalan atau game sudah selesai.', { show_alert: true });
+    }
     const claimAgain = db.prepare(
-      "UPDATE dadu_games SET status = 'picking', updated_at = ? WHERE id = ? AND status = 'round_end' AND creator_id = ?"
-    ).run(Date.now(), Number(game.id), callerId);
+      "UPDATE dadu_games SET status = 'picking', updated_at = ? WHERE id = ? AND status = 'round_end' AND round_num = ? AND creator_id = ?"
+    ).run(Date.now(), Number(game.id), curRoundNum, callerId);
     if (claimAgain.changes !== 1) {
       return ctx.answerCbQuery('Ronde sudah berjalan atau game sudah selesai.', { show_alert: true });
+    }
+    if (isRemoteStoreConfigured()) {
+      await flushDbToRemote().catch(() => {});
     }
     await ctx.answerCbQuery('Mengacak pemain berikutnya...').catch(() => {});
     await ctx.editMessageReplyMarkup({ inline_keyboard: [] }).catch(() => {});
